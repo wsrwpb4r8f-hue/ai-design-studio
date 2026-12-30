@@ -649,6 +649,17 @@ def _windows_impl(args: argparse.Namespace) -> int:  # pragma: no cover - Window
         }
 
         # ---- 4) run child inside AppContainer + Job, parent wall clock outside ----
+        # Use the BASE interpreter directly: the venv's Scripts\\python.exe is a
+        # launcher that spawns the base python.exe as a second process, which the
+        # Job Object's ActiveProcessLimit=1 (and AppContainer process creation)
+        # rejects (venv launcher then exits 101 "Unable to create process").
+        # The probe only uses the stdlib, and the venv ACL/hardlink contract is
+        # still exercised above.
+        base_python = Path(sys.base_prefix) / "python.exe"
+        if not base_python.is_file():
+            base_python = Path(sys.executable)
+        report["child_python"] = str(base_python)
+
         def run_in_appcontainer(probe_args: list[str], wall_seconds: float, tag: str) -> dict[str, Any]:
             """Launch the child; returns launch/kill/exit-code + captured stdout/stderr."""
             res: dict[str, Any] = {
@@ -667,7 +678,7 @@ def _windows_impl(args: argparse.Namespace) -> int:  # pragma: no cover - Window
             err_handle = ctypes.c_void_p(msvcrt.get_osfhandle(err_fd))
             try:
                 cmdline = subprocess.list2cmdline(
-                    [str(venv / "Scripts" / "python.exe"), "-I", "-B", str(workdir / "probe.py"), *probe_args]
+                    [str(base_python), "-I", "-B", str(workdir / "probe.py"), *probe_args]
                 )
                 cmd_buf = ctypes.create_unicode_buffer(cmdline)
 
