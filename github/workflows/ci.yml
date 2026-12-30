@@ -1,0 +1,146 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  # FreeCAD 26.3 pinned official Linux x86_64 AppImage (sha256 from the official release assets page)
+  FREECAD_VERSION: "26.3"
+  FREECAD_APPIMAGE: "FreeCAD_26.3-Linux-x86_64.AppImage"
+  FREECAD_APPIMAGE_URL: "https://github.com/FreeCAD/FreeCAD/releases/download/26.3/FreeCAD_26.3-Linux-x86_64.AppImage"
+  FREECAD_APPIMAGE_SHA256: "e2028091b1e4168ce75f62f49e9a6694932f7865911a712efed1368ee96c39b2"
+  QT_QPA_PLATFORM: "offscreen"
+
+jobs:
+  test-and-compliance:
+    name: pytest + PartSpec schema + license scan (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Use a large TMPDIR (build123d wheels need ~100+ MB temp space)
+        run: echo "TMPDIR=${RUNNER_TEMP}" >> "$GITHUB_ENV"
+
+      - name: Install package + dev dependencies (pinned build123d 0.15.* / nanocct 8.0.*)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: PartSpec v1.0 schema validation (structure + semantic self-tests)
+        run: python docs/schema/validate.py
+
+      - name: License scan + SBOM (zero GPL/AGPL strong copyleft in main dependencies)
+        run: python scripts/license_scan.py --json license_scan_report.json
+
+      - name: Deterministic regression — public 10 parts + 20 parameter edits + all pytest
+        run: pytest -q
+
+      - name: Upload license scan / SBOM report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: license-scan-sbom-report
+          path: license_scan_report.json
+          if-no-files-found: warn
+
+  freecad-a3:
+    name: FreeCAD A3 reconciliation (pinned 26.3 AppImage, --appimage-extract, offscreen)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Cache pinned FreeCAD AppImage + extracted squashfs-root
+        id: cache-freecad
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ci/freecad/${{ env.FREECAD_APPIMAGE }}
+            .ci/freecad/squashfs-root
+          key: freecad-${{ env.FREECAD_VERSION }}-linux-x86_64-${{ env.FREECAD_APPIMAGE_SHA256 }}
+
+      - name: Download pinned FreeCAD AppImage, verify SHA-256, extract without FUSE
+        if: steps.cache-freecad.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p .ci/freecad
+          cd .ci/freecad
+          curl -fL --retry 3 --retry-delay 5 -o "$FREECAD_APPIMAGE" "$FREECAD_APPIMAGE_URL"
+          echo "$FREECAD_APPIMAGE_SHA256  $FREECAD_APPIMAGE" | sha256sum -c -
+          chmod +x "$FREECAD_APPIMAGE"
+          ./"$FREECAD_APPIMAGE" --appimage-extract > /dev/null
+          rm -f "$FREECAD_APPIMAGE"
+
+      - name: Resolve freecadcmd path (extracted AppImage) and install package
+        run: |
+          set -euo pipefail
+          cd .ci/freecad
+          BIN="$(find squashfs-root -maxdepth 4 -type f -iname 'freecadcmd' | head -n 1 || true)"
+          if [ -z "$BIN" ] && [ -x squashfs-root/AppRun ]; then BIN="squashfs-root/AppRun"; fi
+          if [ -z "$BIN" ]; then echo "freecadcmd not found in extracted AppImage"; ls -la squashfs-root/usr/bin || true; exit 1; fi
+          echo "FREECADCMD=$(pwd)/$BIN" >> "$GITHUB_ENV"
+          echo "Resolved FREECADCMD=$(pwd)/$BIN"
+          cd "$GITHUB_WORKSPACE"
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: FreeCAD A3 check (bbox <= 0.01 mm on every axis, volume <= 0.1 %, solid count strictly equal)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python scripts/freecad_a3_check.py --freecadcmd "$FREECADCMD" --out freecad_a3_report.json --json
+
+      - name: Upload FreeCAD A3 report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: freecad-a3-report
+          path: freecad_a3_report.json
+          if-no-files-found: warn
+
+  windows-appcontainer-spike:
+    name: Windows AppContainer + Job Object spike (CI Windows runner ONLY)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Create throw-away venv under the runner user profile (ACL + hardlink detection target)
+        shell: pwsh
+        run: |
+          python -m venv "$env:USERPROFILE\ais-spike-venv"
+          & "$env:USERPROFILE\ais-spike-venv\Scripts\python.exe" -m pip install --upgrade pip
+
+      - name: Run AppContainer + Job Object spike (JOBOBJECT_EXTENDED_LIMIT_INFORMATION class 9, outer wall clock, DNS/localhost/child-process negative tests)
+        shell: pwsh
+        run: |
+          python scripts/spike_windows_appcontainer.py --venv "$env:USERPROFILE\ais-spike-venv" --report spike_windows_report.json
+
+      - name: Upload Windows spike report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-appcontainer-spike-report
+          path: spike_windows_report.json
+          if-no-files-found: warn
