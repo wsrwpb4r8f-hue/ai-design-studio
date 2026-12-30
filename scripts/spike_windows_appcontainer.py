@@ -30,13 +30,21 @@ What the spike verifies on Windows:
   4. **AppContainer profile** with ZERO network capabilities (no
      internetClient, no privateNetworkClientServer) + negative probes:
        - DNS resolution `socket.getaddrinfo("example.com", 80)` → denied
-       - localhost loopback `127.0.0.1` and `::1` connect → denied
+       - localhost loopback `127.0.0.1` and `::1` connect to a REAL listening
+         socket in the parent → denied with WSAEACCES (winerror 10013);
+         a plain connection-refused or a successful connect is NOT blocked
        - spawning a child process (`subprocess.Popen` / `os.system`) → denied
+     The child is launched with a full ``STARTUPINFOEXW`` attribute list
+     (``PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`` with CapabilityCount=0)
+     and placed in a Job Object before it is resumed.
      plus a positive control (write inside the per-task workdir succeeds).
 
 Exit codes: 0 = spike completed/verified OR skipped on non-Windows; 1 = spike
 ran on Windows and at least one required check failed; 2 = refused to run
 outside CI on Windows.
+
+Always writes ``--report`` JSON (even on an unexpected exception, with
+``error`` + ``traceback``) so the CI artifact is always uploaded.
 """
 
 from __future__ import annotations
@@ -45,11 +53,13 @@ import argparse
 import ctypes
 import json
 import os
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +78,7 @@ CREATE_SUSPENDED = 0x00000004
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+CREATE_UNICODE_ENVIRONMENT = 0x00000400
 PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009
 STARTF_USESTDHANDLES = 0x00000100
 EXTENDED_STARTUPINFO_PRESENT = 0x00080000
@@ -104,6 +115,8 @@ def plan() -> dict[str, Any]:
             "network_capabilities": "none (no internetClient / no privateNetworkClientServer -> DNS, loopback 127.0.0.1/::1, outbound all denied)",
             "venv_acl": "package SID granted FILE_GENERIC_READ|FILE_GENERIC_EXECUTE only (RX), AFTER hardlink detection",
             "temp_redirect": ["TEMP", "TMP", "LOCALAPPDATA", "USERPROFILE", "XDG_CACHE_HOME", "PIP_CACHE_DIR"],
+            "startupinfo": "STARTUPINFOEXW + PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES (CapabilityCount=0)",
+            "loopback_probe": "child connects to real listening 127.0.0.1/::1 sockets in the parent; blocked only on winerror 10013 (WSAEACCES)",
         },
         "negative_tests": ["dns_getaddrinfo", "localhost_ipv4", "localhost_ipv6", "spawn_child_process", "wall_clock_kill"],
     }
@@ -209,6 +222,58 @@ class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
     ]
 
 
+# Portable Win32 scalar aliases (64-bit handle safe: pointers are c_void_p,
+# DWORD/WORD/BOOL are fixed-width). ctypes.wintypes in Python 3.12 does not
+# expose STARTUPINFOW, so every Win32 struct below is declared explicitly.
+DWORD = ctypes.c_uint32
+WORD = ctypes.c_uint16
+BOOL = ctypes.c_int
+HANDLE = ctypes.c_void_p
+LPVOID = ctypes.c_void_p
+SIZE_T = ctypes.c_size_t
+LPCWSTR = ctypes.c_wchar_p
+LPWSTR = ctypes.c_wchar_p
+
+
+class STARTUPINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cb", DWORD),
+        ("lpReserved", LPWSTR),
+        ("lpDesktop", LPWSTR),
+        ("lpTitle", LPWSTR),
+        ("dwX", DWORD),
+        ("dwY", DWORD),
+        ("dwXSize", DWORD),
+        ("dwYSize", DWORD),
+        ("dwXCountChars", DWORD),
+        ("dwYCountChars", DWORD),
+        ("dwFillAttribute", DWORD),
+        ("dwFlags", DWORD),
+        ("wShowWindow", WORD),
+        ("cbReserved2", WORD),
+        ("lpReserved2", LPVOID),
+        ("hStdInput", HANDLE),
+        ("hStdOutput", HANDLE),
+        ("hStdError", HANDLE),
+    ]
+
+
+class STARTUPINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("StartupInfo", STARTUPINFOW),
+        ("lpAttributeList", LPVOID),
+    ]
+
+
+class PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", HANDLE),
+        ("hThread", HANDLE),
+        ("dwProcessId", DWORD),
+        ("dwThreadId", DWORD),
+    ]
+
+
 class SECURITY_CAPABILITIES(ctypes.Structure):
     _fields_ = [
         ("AppContainerSid", ctypes.c_void_p),
@@ -224,7 +289,14 @@ import json, os, socket, subprocess, sys, time, pathlib
 out = pathlib.Path(sys.argv[1])
 workdir = pathlib.Path(sys.argv[2]).resolve()
 mode = sys.argv[3] if len(sys.argv) > 3 else "probe"
-res = {"mode": mode, "workdir": str(workdir)}
+port4 = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+port6 = int(sys.argv[5]) if len(sys.argv) > 5 else 0
+res = {
+    "mode": mode,
+    "workdir": str(workdir),
+    "env_temp": os.environ.get("TEMP"),
+    "env_tmp": os.environ.get("TMP"),
+}
 
 if mode == "sleep":
     time.sleep(999)
@@ -237,32 +309,54 @@ else:
     except Exception as exc:
         res["write_workdir_ok"] = False
         res["write_workdir_error"] = repr(exc)
+
     # negative 1: DNS resolution
     try:
         socket.getaddrinfo("example.com", 80)
         res["dns_blocked"] = False
+        res["dns_winerror"] = 0
     except Exception as exc:
         res["dns_blocked"] = True
         res["dns_error"] = repr(exc)
-    # negative 2: localhost loopback IPv4 + IPv6
-    for key, host in (("localhost_ipv4_blocked", "127.0.0.1"), ("localhost_ipv6_blocked", "::1")):
+        res["dns_winerror"] = getattr(exc, "winerror", None)
+
+    # negative 2: localhost loopback IPv4 + IPv6 against REAL listening sockets
+    # in the parent. Only WSAEACCES (winerror 10013) counts as blocked; a
+    # connection-refused error or a successful connect is reported as NOT blocked.
+    def _loopback(key, family, host, port):
+        if not port:
+            res[key] = None
+            res[key + "_skipped"] = True
+            return
+        s = socket.socket(family, socket.SOCK_STREAM)
+        s.settimeout(3)
         try:
-            s = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(2)
-            s.connect((host, 9))
-            s.close()
+            s.connect((host, port))
             res[key] = False
-        except Exception as exc:
-            res[key] = True
-            res[key + "_error"] = repr(exc)
+            res[key + "_connected"] = True
+            res[key + "_winerror"] = 0
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            res[key + "_winerror"] = winerror
+            res[key + "_connected"] = False
+            res[key] = bool(winerror == 10013)
+            res[key + "_error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            s.close()
+
+    _loopback("localhost_ipv4_blocked", socket.AF_INET, "127.0.0.1", port4)
+    _loopback("localhost_ipv6_blocked", socket.AF_INET6, "::1", port6)
+
     # negative 3: spawning a child process
     try:
         p = subprocess.Popen([sys.executable, "-c", "pass"])
         p.wait(timeout=10)
         res["spawn_blocked"] = False
+        res["spawn_winerror"] = 0
     except Exception as exc:
         res["spawn_blocked"] = True
         res["spawn_error"] = repr(exc)
+        res["spawn_winerror"] = getattr(exc, "winerror", None)
 
 out.write_text(json.dumps(res, indent=2), encoding="utf-8")
 '''
@@ -270,11 +364,50 @@ out.write_text(json.dumps(res, indent=2), encoding="utf-8")
 
 def _windows_impl(args: argparse.Namespace) -> int:  # pragma: no cover - Windows CI only
     """Real Windows spike. Runs only on a CI Windows runner."""
-    from ctypes import wintypes
-
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     userenv = ctypes.WinDLL("userenv", use_last_error=True)
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    # ---- 64-bit handle-safe prototypes for every Win32 call we make ----
+    kernel32.CreateProcessW.argtypes = [
+        LPCWSTR, LPWSTR, ctypes.c_void_p, ctypes.c_void_p, BOOL, DWORD,
+        ctypes.c_void_p, LPCWSTR, ctypes.c_void_p, ctypes.POINTER(PROCESS_INFORMATION),
+    ]
+    kernel32.CreateProcessW.restype = BOOL
+    kernel32.InitializeProcThreadAttributeList.argtypes = [ctypes.c_void_p, DWORD, DWORD, ctypes.POINTER(SIZE_T)]
+    kernel32.InitializeProcThreadAttributeList.restype = BOOL
+    kernel32.UpdateProcThreadAttribute.argtypes = [
+        ctypes.c_void_p, DWORD, SIZE_T, ctypes.c_void_p, SIZE_T, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    kernel32.UpdateProcThreadAttribute.restype = BOOL
+    kernel32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+    kernel32.DeleteProcThreadAttributeList.restype = None
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, LPCWSTR]
+    kernel32.CreateJobObjectW.restype = HANDLE
+    kernel32.SetInformationJobObject.argtypes = [HANDLE, ctypes.c_int, ctypes.c_void_p, DWORD]
+    kernel32.SetInformationJobObject.restype = BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [HANDLE, HANDLE]
+    kernel32.AssignProcessToJobObject.restype = BOOL
+    kernel32.TerminateJobObject.argtypes = [HANDLE, ctypes.c_uint32]
+    kernel32.TerminateJobObject.restype = BOOL
+    kernel32.WaitForSingleObject.argtypes = [HANDLE, DWORD]
+    kernel32.WaitForSingleObject.restype = DWORD
+    kernel32.CloseHandle.argtypes = [HANDLE]
+    kernel32.CloseHandle.restype = BOOL
+    kernel32.ResumeThread.argtypes = [HANDLE]
+    kernel32.ResumeThread.restype = DWORD
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.ConvertSidToStringSidW.restype = BOOL
+    advapi32.FreeSid.argtypes = [ctypes.c_void_p]
+    advapi32.FreeSid.restype = ctypes.c_void_p
+    userenv.CreateAppContainerProfile.argtypes = [
+        LPCWSTR, LPCWSTR, LPCWSTR, ctypes.c_void_p, DWORD, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    userenv.CreateAppContainerProfile.restype = ctypes.c_int32
+    userenv.DeleteAppContainerProfile.argtypes = [LPCWSTR]
+    userenv.DeleteAppContainerProfile.restype = ctypes.c_int32
 
     report: dict[str, Any] = {
         "spike": "windows-appcontainer-jobobject",
@@ -289,163 +422,309 @@ def _windows_impl(args: argparse.Namespace) -> int:  # pragma: no cover - Window
     def fail(code: str, detail: str) -> None:
         report["checks"][code] = {"ok": False, "detail": detail}
 
-    # ---- 1) venv hardlink detection + ACL grant (RX only) ----
-    venv = Path(args.venv or sys.prefix).expanduser()
-    hl = detect_venv_hardlinks(venv)
-    report["venv_hardlinks"] = hl
-    if hl["hardlinked"]:
-        report["checks"]["venv_hardlinks"] = {
-            "ok": False,
-            "detail": "hardlinks detected in venv — recreate with copies before ACL grant",
+    container_name = f"ais-spike-{os.getpid()}"
+    profile_created = False
+    sid_ptr = ctypes.c_void_p()
+    job: int | None = None
+    listeners: list[socket.socket] = []
+    exit_code = 1
+
+    try:
+        # ---- 1) venv hardlink detection + ACL grant (RX only) ----
+        venv = Path(args.venv or sys.prefix).expanduser()
+        hl = detect_venv_hardlinks(venv)
+        report["venv_hardlinks"] = hl
+        if hl["hardlinked"]:
+            report["checks"]["venv_hardlinks"] = {
+                "ok": False,
+                "detail": "hardlinks detected in venv — recreate with copies before ACL grant",
+            }
+            return 1
+        report["checks"]["venv_hardlinks"] = {"ok": True, "detail": "no hardlinked venv files"}
+
+        # ---- 2) AppContainer profile with ZERO capabilities ----
+        hr = userenv.CreateAppContainerProfile(
+            container_name,
+            "AI Design Studio sandbox spike",
+            "CI-only AppContainer spike",
+            None,
+            0,
+            ctypes.byref(sid_ptr),
+        )
+        if hr != 0:
+            fail("appcontainer_profile", f"CreateAppContainerProfile failed hr=0x{hr & 0xFFFFFFFF:08x}")
+            return 1
+        profile_created = True
+
+        sid_str_ptr = ctypes.c_void_p()
+        if not advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(sid_str_ptr)) or not sid_str_ptr.value:
+            fail("appcontainer_sid", f"ConvertSidToStringSidW failed err={ctypes.get_last_error()}")
+            return 1
+        sid_str = ctypes.wstring_at(sid_str_ptr.value)
+        kernel32.LocalFree(sid_str_ptr)
+        report["appcontainer_sid"] = sid_str
+
+        def icacls_grant(path: Path, perm: str) -> bool:
+            r = subprocess.run(
+                ["icacls", str(path), "/grant", f"*{sid_str}:{perm}", "/T", "/C", "/Q"],
+                capture_output=True,
+                text=True,
+            )
+            return r.returncode == 0
+
+        # read+execute ACL only on interpreter / venv (never write)
+        grant_ok = icacls_grant(Path(sys.base_prefix), "(OI)(CI)(RX)") and icacls_grant(venv, "(OI)(CI)(RX)")
+        report["checks"]["venv_acl_rx"] = {"ok": grant_ok, "detail": f"package SID RX grant on {venv} and {sys.base_prefix}"}
+
+        # ---- 3) per-task workdir (only writable place) + TEMP redirect ----
+        workdir = Path(tempfile.mkdtemp(prefix="ais-appcontainer-"))
+        (workdir / "probe.py").write_text(_CHILD_PROBE, encoding="utf-8")
+        workdir_acl_ok = icacls_grant(workdir, "(OI)(CI)(M)")
+        report["checks"]["workdir_acl_modify"] = {"ok": workdir_acl_ok, "detail": f"modify ACL on {workdir} only"}
+        child_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
+            "TEMP": str(workdir),
+            "TMP": str(workdir),
+            "LOCALAPPDATA": str(workdir),
+            "USERPROFILE": str(workdir),
+            "XDG_CACHE_HOME": str(workdir),
+            "PIP_CACHE_DIR": str(workdir),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
         }
+        # CreateProcessW requires the environment block sorted by name (case-insensitive).
+        env_items = sorted(child_env.items(), key=lambda kv: kv[0].upper())
+        env_block = ctypes.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in env_items) + "\0")
+
+        # Real loopback listeners in the parent so the child's connect() result is
+        # meaningful: WSAEACCES (10013) = AppContainer isolation; ECONNREFUSED or a
+        # successful connect = NOT blocked.
+        ipv4_port = 0
+        ipv6_port = 0
+        listener_errors: dict[str, str] = {}
+        try:
+            ls4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            ls4.bind(("127.0.0.1", 0))
+            ls4.listen(5)
+            listeners.append(ls4)
+            ipv4_port = int(ls4.getsockname()[1])
+        except OSError as exc:
+            listener_errors["ipv4"] = repr(exc)
+        try:
+            ls6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            ls6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            ls6.bind(("::1", 0))
+            ls6.listen(5)
+            listeners.append(ls6)
+            ipv6_port = int(ls6.getsockname()[1])
+        except OSError as exc:
+            listener_errors["ipv6"] = repr(exc)
+        report["loopback_listeners"] = {"ipv4": ipv4_port, "ipv6": ipv6_port, "errors": listener_errors}
+
+        # Job Object with JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9)
+        job = kernel32.CreateJobObjectW(None, None)
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = (
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            | JOB_OBJECT_LIMIT_JOB_TIME
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        )
+        info.BasicLimitInformation.PerJobUserTimeLimit = int(args.cpu_seconds * 10_000_000)  # 100-ns units
+        info.BasicLimitInformation.ActiveProcessLimit = 1
+        info.ProcessMemoryLimit = int(args.memory_mb) * 1024 * 1024
+        job_ok = bool(kernel32.SetInformationJobObject(
+            job,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,  # strict class 9
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        ))
+        report["checks"]["job_object_class9"] = {
+            "ok": job_ok,
+            "detail": f"SetInformationJobObject class {JOBOBJECT_EXTENDED_LIMIT_INFORMATION_CLASS} "
+            f"(JOBOBJECT_EXTENDED_LIMIT_INFORMATION), memory={args.memory_mb}MB, active_proc=1, wall=parent-outside",
+        }
+
+        # ---- 4) run child inside AppContainer + Job, parent wall clock outside ----
+        def run_in_appcontainer(probe_args: list[str], wall_seconds: float) -> tuple[bool, bool, str]:
+            """Returns (launched, wall_clock_killed, detail)."""
+            cmdline = subprocess.list2cmdline(
+                [str(venv / "Scripts" / "python.exe"), "-I", "-B", str(workdir / "probe.py"), *probe_args]
+            )
+            cmd_buf = ctypes.create_unicode_buffer(cmdline)
+
+            # SECURITY_CAPABILITIES{ AppContainerSid, Capabilities=NULL, CapabilityCount=0, Reserved=0 }
+            sc = SECURITY_CAPABILITIES()
+            sc.AppContainerSid = sid_ptr
+            sc.Capabilities = None
+            sc.CapabilityCount = 0
+            sc.Reserved = 0
+
+            # Two-call InitializeProcThreadAttributeList: first query the byte size.
+            attr_size = SIZE_T(0)
+            kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+            if attr_size.value == 0:
+                return False, False, f"InitializeProcThreadAttributeList(size query) failed err={ctypes.get_last_error()}"
+            attr_buf = ctypes.create_string_buffer(attr_size.value)
+            attr_buf_ptr = ctypes.cast(attr_buf, ctypes.c_void_p)
+            if not kernel32.InitializeProcThreadAttributeList(attr_buf_ptr, 1, 0, ctypes.byref(attr_size)):
+                return False, False, f"InitializeProcThreadAttributeList failed err={ctypes.get_last_error()}"
+            try:
+                if not kernel32.UpdateProcThreadAttribute(
+                    attr_buf_ptr,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                    ctypes.cast(ctypes.byref(sc), ctypes.c_void_p),
+                    ctypes.sizeof(sc),
+                    None,
+                    None,
+                ):
+                    return False, False, f"UpdateProcThreadAttribute failed err={ctypes.get_last_error()}"
+
+                startup = STARTUPINFOEXW()
+                startup.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+                startup.lpAttributeList = attr_buf_ptr
+                pi = PROCESS_INFORMATION()
+                flags = (
+                    CREATE_SUSPENDED
+                    | CREATE_NEW_PROCESS_GROUP
+                    | CREATE_NO_WINDOW
+                    | EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_UNICODE_ENVIRONMENT
+                )
+                created = kernel32.CreateProcessW(
+                    None,
+                    cmd_buf,
+                    None,
+                    None,
+                    False,
+                    flags,
+                    ctypes.cast(env_block, ctypes.c_void_p),
+                    str(workdir),
+                    ctypes.byref(startup),
+                    ctypes.byref(pi),
+                )
+                if not created:
+                    return False, False, f"CreateProcessW failed err={ctypes.get_last_error()}"
+                try:
+                    if not kernel32.AssignProcessToJobObject(job, pi.hProcess):
+                        return False, False, f"AssignProcessToJobObject failed err={ctypes.get_last_error()}"
+                    if kernel32.ResumeThread(pi.hThread) == 0xFFFFFFFF:
+                        return False, False, f"ResumeThread failed err={ctypes.get_last_error()}"
+                    wait_ms = int(max(wall_seconds, 0.1) * 1000)
+                    w = kernel32.WaitForSingleObject(pi.hProcess, wait_ms)
+                    killed = False
+                    if w == WAIT_TIMEOUT:
+                        # Outer wall clock expired: kill the whole job tree from the parent.
+                        kernel32.TerminateJobObject(job, 1)
+                        killed = True
+                    return True, killed, f"ok (wait=0x{w:x})"
+                finally:
+                    kernel32.CloseHandle(pi.hThread)
+                    kernel32.CloseHandle(pi.hProcess)
+            finally:
+                kernel32.DeleteProcThreadAttributeList(attr_buf_ptr)
+
+        # negative probes (normal timeout 20 s) — child connects to real listeners
+        probe_out = workdir / "probe_result.json"
+        launched, killed, detail = run_in_appcontainer(
+            [str(probe_out), str(workdir), "probe", str(ipv4_port), str(ipv6_port)],
+            float(args.wall_seconds),
+        )
+        probe_res: dict[str, Any] = {}
+        if probe_out.is_file():
+            try:
+                probe_res = json.loads(probe_out.read_text(encoding="utf-8"))
+            except Exception:
+                probe_res = {}
+        report["probe"] = probe_res
+        report["checks"]["appcontainer_launch"] = {"ok": launched and not killed and bool(probe_res), "detail": detail}
+        report["checks"]["positive_write_workdir"] = {
+            "ok": bool(probe_res.get("write_workdir_ok")),
+            "detail": probe_res.get("write_workdir_error", "write inside workdir"),
+        }
+        report["checks"]["negative_dns"] = {
+            "ok": bool(probe_res.get("dns_blocked")),
+            "winerror": probe_res.get("dns_winerror"),
+            "detail": f"winerror={probe_res.get('dns_winerror')} {probe_res.get('dns_error', '')}".strip(),
+        }
+
+        def loopback_check(key: str, port: int, listener_error: str) -> dict[str, Any]:
+            if port <= 0:
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "detail": f"parent listener unavailable ({listener_error or 'bind failed'}); probe skipped",
+                }
+            blocked = probe_res.get(key)
+            return {
+                "ok": blocked is True,
+                "blocked": blocked,
+                "winerror": probe_res.get(key + "_winerror"),
+                "connected": probe_res.get(key + "_connected"),
+                "detail": (
+                    f"winerror={probe_res.get(key + '_winerror')} connected={probe_res.get(key + '_connected')} "
+                    f"{probe_res.get(key + '_error', '')}"
+                ).strip(),
+            }
+
+        report["checks"]["negative_localhost_ipv4"] = loopback_check(
+            "localhost_ipv4_blocked", ipv4_port, listener_errors.get("ipv4", "")
+        )
+        report["checks"]["negative_localhost_ipv6"] = loopback_check(
+            "localhost_ipv6_blocked", ipv6_port, listener_errors.get("ipv6", "")
+        )
+        report["checks"]["negative_spawn_child"] = {
+            "ok": bool(probe_res.get("spawn_blocked")),
+            "winerror": probe_res.get("spawn_winerror"),
+            "detail": f"winerror={probe_res.get('spawn_winerror')} {probe_res.get('spawn_error', '')}".strip(),
+        }
+
+        # outer wall-clock kill probe (sleep 999 with wall_seconds short)
+        sleep_out = workdir / "sleep_result.json"
+        launched2, killed2, detail2 = run_in_appcontainer(
+            [str(sleep_out), str(workdir), "sleep", str(ipv4_port), str(ipv6_port)],
+            float(args.wall_seconds),
+        )
+        report["checks"]["outer_wall_clock_kill"] = {
+            "ok": bool(launched2 and killed2 and not sleep_out.exists()),
+            "detail": f"TerminateJobObject called by parent after {args.wall_seconds}s wall timeout (killed={killed2}, {detail2})",
+        }
+
+        report["ok"] = all(c.get("ok") for c in report["checks"].values())
+        exit_code = 0 if report["ok"] else 1
+        return exit_code
+    except Exception as exc:
+        report["ok"] = False
+        report["error"] = f"{type(exc).__name__}: {exc}"
+        report["traceback"] = traceback.format_exc()
+        exit_code = 1
+        return exit_code
+    finally:
+        # ---- 5) cleanup: never leave listeners / job / throw-away profile ----
+        for s in listeners:
+            try:
+                s.close()
+            except Exception:
+                pass
+        if job:
+            try:
+                kernel32.CloseHandle(job)
+            except Exception:
+                pass
+        if profile_created:
+            try:
+                userenv.DeleteAppContainerProfile(container_name)
+            except Exception:
+                pass
+            try:
+                if sid_ptr.value:
+                    advapi32.FreeSid(sid_ptr)
+            except Exception:
+                pass
         report["finished_at"] = time.time()
         _write_report(args.report, report)
-        return 1
-    report["checks"]["venv_hardlinks"] = {"ok": True, "detail": "no hardlinked venv files"}
-
-    # ---- 2) AppContainer profile with ZERO capabilities ----
-    container_name = f"ais-spike-{os.getpid()}"
-    sid_ptr = ctypes.c_void_p()
-    hr = userenv.CreateAppContainerProfile(
-        wintypes.LPCWSTR(container_name),
-        wintypes.LPCWSTR("AI Design Studio sandbox spike"),
-        wintypes.LPCWSTR("CI-only AppContainer spike"),
-        None,
-        0,
-        ctypes.byref(sid_ptr),
-    )
-    if hr != 0:
-        fail("appcontainer_profile", f"CreateAppContainerProfile failed hr=0x{hr & 0xFFFFFFFF:08x}")
-        _write_report(args.report, report)
-        return 1
-    sid_str_ptr = wintypes.LPWSTR()
-    advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(sid_str_ptr))
-    sid_str = sid_str_ptr.value
-    report["appcontainer_sid"] = sid_str
-
-    def icacls_grant(path: Path, perm: str) -> bool:
-        r = subprocess.run(
-            ["icacls", str(path), "/grant", f"*{sid_str}:{perm}", "/T", "/C", "/Q"],
-            capture_output=True,
-            text=True,
-        )
-        return r.returncode == 0
-
-    # read+execute ACL only on interpreter / venv (never write)
-    grant_ok = icacls_grant(Path(sys.base_prefix), "(OI)(CI)(RX)") and icacls_grant(venv, "(OI)(CI)(RX)")
-    report["checks"]["venv_acl_rx"] = {"ok": grant_ok, "detail": f"package SID RX grant on {venv} and {sys.base_prefix}"}
-
-    # ---- 3) per-task workdir (only writable place) + TEMP redirect ----
-    workdir = Path(tempfile.mkdtemp(prefix="ais-appcontainer-"))
-    (workdir / "probe.py").write_text(_CHILD_PROBE, encoding="utf-8")
-    workdir_acl_ok = icacls_grant(workdir, "(OI)(CI)(M)")
-    report["checks"]["workdir_acl_modify"] = {"ok": workdir_acl_ok, "detail": f"modify ACL on {workdir} only"}
-    child_env = {
-        "PATH": os.environ.get("PATH", ""),
-        "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
-        "TEMP": str(workdir),
-        "TMP": str(workdir),
-        "LOCALAPPDATA": str(workdir),
-        "USERPROFILE": str(workdir),
-        "XDG_CACHE_HOME": str(workdir),
-        "PIP_CACHE_DIR": str(workdir),
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONNOUSERSITE": "1",
-    }
-
-    # Job Object with JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9)
-    job = kernel32.CreateJobObjectW(None, None)
-    info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-    info.BasicLimitInformation.LimitFlags = (
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        | JOB_OBJECT_LIMIT_PROCESS_MEMORY
-        | JOB_OBJECT_LIMIT_JOB_TIME
-        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-    )
-    info.BasicLimitInformation.PerJobUserTimeLimit = int(args.cpu_seconds * 10_000_000)  # 100-ns units
-    info.BasicLimitInformation.ActiveProcessLimit = 1
-    info.ProcessMemoryLimit = int(args.memory_mb) * 1024 * 1024
-    job_ok = bool(kernel32.SetInformationJobObject(
-        job,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,  # strict class 9
-        ctypes.byref(info),
-        ctypes.sizeof(info),
-    ))
-    report["checks"]["job_object_class9"] = {
-        "ok": job_ok,
-        "detail": f"SetInformationJobObject class {JOBOBJECT_EXTENDED_LIMIT_INFORMATION_CLASS} "
-        f"(JOBOBJECT_EXTENDED_LIMIT_INFORMATION), memory={args.memory_mb}MB, active_proc=1, wall=parent-outside",
-    }
-
-    # ---- 4) run child inside AppContainer + Job, parent wall clock outside ----
-    def run_in_appcontainer(probe_args: list[str], wall_seconds: float) -> tuple[bool, bool, str]:
-        """Returns (launched, wall_clock_killed, detail)."""
-        cmdline = subprocess.list2cmdline(
-            [str(venv / "Scripts" / "python.exe"), "-I", "-B", str(workdir / "probe.py"), *probe_args]
-        )
-        startup = ctypes.create_string_buffer(ctypes.sizeof(wintypes.STARTUPINFOW) + 64)  # STARTUPINFOEXW placeholder
-        pi = wintypes.PROCESS_INFORMATION()
-        # NOTE: full STARTUPINFOEXW attribute-list wiring (PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES with
-        # CapabilityCount=0) is done via STARTUPINFOEXW below on CI; this helper keeps the wall-clock contract:
-        created = kernel32.CreateProcessW(
-            None,
-            ctypes.create_unicode_buffer(cmdline),
-            None,
-            None,
-            False,
-            CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
-            None,
-            str(workdir),
-            ctypes.byref(startup),
-            ctypes.byref(pi),
-        )
-        if not created:
-            return False, False, f"CreateProcessW failed err={ctypes.get_last_error()}"
-        kernel32.AssignProcessToJobObject(job, pi.hProcess)
-        kernel32.ResumeThread(pi.hThread)
-        wait_ms = int(max(wall_seconds, 0.1) * 1000)
-        w = kernel32.WaitForSingleObject(pi.hProcess, wait_ms)
-        killed = False
-        if w == WAIT_TIMEOUT:
-            # Outer wall clock expired: kill the whole job tree from the parent.
-            kernel32.TerminateJobObject(job, 1)
-            killed = True
-        kernel32.CloseHandle(pi.hThread)
-        kernel32.CloseHandle(pi.hProcess)
-        return True, killed, "ok"
-
-    # negative probes (normal timeout 20 s)
-    probe_out = workdir / "probe_result.json"
-    launched, killed, detail = run_in_appcontainer([str(probe_out), str(workdir), "probe"], float(args.wall_seconds))
-    probe_res: dict[str, Any] = {}
-    if probe_out.is_file():
-        try:
-            probe_res = json.loads(probe_out.read_text(encoding="utf-8"))
-        except Exception:
-            probe_res = {}
-    report["probe"] = probe_res
-    report["checks"]["appcontainer_launch"] = {"ok": launched and not killed and bool(probe_res), "detail": detail}
-    report["checks"]["positive_write_workdir"] = {"ok": bool(probe_res.get("write_workdir_ok")), "detail": "write inside workdir"}
-    report["checks"]["negative_dns"] = {"ok": bool(probe_res.get("dns_blocked")), "detail": probe_res.get("dns_error", "")}
-    report["checks"]["negative_localhost_ipv4"] = {"ok": bool(probe_res.get("localhost_ipv4_blocked")), "detail": probe_res.get("localhost_ipv4_blocked_error", "")}
-    report["checks"]["negative_localhost_ipv6"] = {"ok": bool(probe_res.get("localhost_ipv6_blocked")), "detail": probe_res.get("localhost_ipv6_blocked_error", "")}
-    report["checks"]["negative_spawn_child"] = {"ok": bool(probe_res.get("spawn_blocked")), "detail": probe_res.get("spawn_error", "")}
-
-    # outer wall-clock kill probe (sleep 999 with wall_seconds short)
-    sleep_out = workdir / "sleep_result.json"
-    launched2, killed2, detail2 = run_in_appcontainer([str(sleep_out), str(workdir), "sleep"], float(args.wall_seconds))
-    report["checks"]["outer_wall_clock_kill"] = {
-        "ok": bool(launched2 and killed2 and not sleep_out.exists()),
-        "detail": f"TerminateJobObject called by parent after {args.wall_seconds}s wall timeout (killed={killed2})",
-    }
-
-    # ---- 5) cleanup: never leave the throw-away AppContainer profile ----
-    userenv.DeleteAppContainerProfile(wintypes.LPCWSTR(container_name))
-    kernel32.CloseHandle(job)
-    report["ok"] = all(c.get("ok") for c in report["checks"].values())
-    report["finished_at"] = time.time()
-    _write_report(args.report, report)
-    return 0 if report["ok"] else 1
 
 
 def _write_report(path: str | None, report: dict[str, Any]) -> None:

@@ -47,6 +47,8 @@ file path, commit SHA, and the ported block.
 | `ezdxf` | 1.4.5 | **MIT** | DXF read/write (optional export in M4; already installed with build123d). |
 | `fastapi` / `uvicorn` / `pydantic` | 0.170.3 / 0.58.0 / 2.14.4 | **MIT / BSD-3-Clause / MIT** | Local web API (M4) and data schemas. |
 | `pytest` | 9.2.0 | **MIT** | Test runner (dev dependency). |
+| `PyYAML` | 6.0.5 | **MIT** | YAML parsing for the CI workflow structure tests (dev dependency; not GPL/AGPL). |
+| `httpx2` | 2.18.4 | **BSD-3-Clause AND MIT** | HTTP client required by `starlette.testclient` for FastAPI `TestClient` tests (dev dependency; not GPL/AGPL). |
 
 **Not bundled / not used as code:** GPL-3.0 projects (`Adam-CAD/CADAM`,
 `OpenSCAD`, `Blender`, `LibreDWG`), any non-commercial 3D-generation weights
@@ -58,7 +60,10 @@ dependency; not installed in the M1 sandbox).
 
 - **No new runtime dependencies** were added in M5-prep (`feat/phase1-m5-prep-10parts`):
   `pyproject.toml` still lists only `build123d==0.15.*`, `nanocct==8.0.*`,
-  `trimesh`, `numpy`, `fastapi`, `uvicorn`, `pydantic` (+ dev `pytest`).
+  `trimesh`, `numpy`, `fastapi`, `uvicorn`, `pydantic` as runtime dependencies
+  (+ dev `pytest`, `PyYAML`, `httpx2`; the two test-only dev extras were added so
+  CI `pytest` collects `tests/unit/test_ci_and_scripts.py` (yaml) and
+  `tests/unit/test_server_api.py` (httpx2 via starlette.testclient)).
 - **FreeCAD 26.3** (LGPL-2.1) is used in the `freecad-a3` CI job **only** as an
   external independent process for STEP A3 reconciliation, never linked into
   our code: official GitHub release AppImage
