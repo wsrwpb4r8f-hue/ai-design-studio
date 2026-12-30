@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI Design Studio — 本地 CAD 工作台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">◆</span>
+      <span class="brand-name">AI DESIGN STUDIO</span>
+      <span class="brand-sub">Phase 1 · M3+M4 · 本地离线 · PartSpec → build123d → 沙箱 → C1–C5</span>
+    </div>
+    <div class="top-status">
+      <span id="health-engine" class="pill">引擎 …</span>
+      <span id="health-llm" class="pill">LLM …</span>
+      <span id="health-sandbox" class="pill">沙箱 …</span>
+    </div>
+  </header>
+
+  <main class="workbench">
+    <!-- 左栏：项目 / 版本历史 / 下载 -->
+    <aside class="panel left">
+      <section class="block">
+        <h2>项目</h2>
+        <form id="new-project-form" class="row gap6">
+          <input id="new-project-title" type="text" placeholder="新项目名称…" maxlength="120" autocomplete="off" />
+          <button type="submit" class="tool">新建</button>
+        </form>
+        <ul id="project-list" class="project-list"></ul>
+      </section>
+      <section class="block grow">
+        <h2>版本历史 <span id="version-current-label" class="muted small"></span></h2>
+        <p class="muted small">点击任意版本 = 只读回退查看（旧版本与失败尝试都保留，不覆盖）。</p>
+        <ul id="version-list" class="version-list"></ul>
+      </section>
+      <section class="block">
+        <h2>导出 / 下载</h2>
+        <div id="download-links" class="download-links"></div>
+      </section>
+    </aside>
+
+    <!-- 中栏：3D 实时预览 -->
+    <section class="panel center">
+      <div class="viewer-toolbar">
+        <span id="viewer-title" class="viewer-title">3D 预览 — 未加载</span>
+        <span class="spacer"></span>
+        <button id="btn-wireframe" class="tool" type="button">线框</button>
+        <button id="btn-reset-view" class="tool" type="button">重置视角</button>
+        <span id="viewer-backend" class="pill subtle">渲染器 …</span>
+      </div>
+      <div class="viewport-wrap">
+        <canvas id="viewport"></canvas>
+        <div id="viewport-empty" class="viewport-empty">选择项目并生成，或点击左侧版本查看 3D 预览</div>
+        <div id="viewport-stats" class="viewport-stats"></div>
+        <div class="viewport-hint">左键拖拽旋转 · 滚轮缩放 · 双击重置 · 原生离线渲染（无 CDN）</div>
+      </div>
+    </section>
+
+    <!-- 右栏：设计输入 / 追问 / 动态参数面板 / 自检 / repair_log -->
+    <aside class="panel right">
+      <section class="block">
+        <h2>文字设计输入</h2>
+        <textarea id="design-text" rows="4" placeholder="描述零件，例如：100×60×8 安装板，四角 4×Ø6 通孔（孔心距边 10），四角 R5 圆角"></textarea>
+        <div class="row gap6">
+          <button id="btn-generate" class="primary" type="button">生成（单 Agent 闭环）</button>
+        </div>
+        <div id="run-status" class="status-line"></div>
+      </section>
+
+      <section id="clarify-section" class="block hidden">
+        <h2>追问确认 <span class="badge warn">需要确认</span></h2>
+        <p class="muted small">仅在缺少关键尺寸或 critical 级 ai_default 未确认时出现（≤3 个问题）；确认后解锁 SPEC_READY 与代码生成。</p>
+        <div id="clarify-list"></div>
+        <button id="btn-confirm" class="primary" type="button">确认并继续生成</button>
+      </section>
+
+      <section class="block">
+        <h2>PartSpec 参数 <span id="params-source" class="muted small"></span></h2>
+        <p class="muted small">参数面板完全由 PartSpec.parameters 动态渲染；改参提交走 /params（0-LLM 确定性重算：写回 PartSpec → 语义校验 → 沙箱 → C1–C5）。</p>
+        <div id="params-list" class="params-list"><div class="muted small">尚无 PartSpec</div></div>
+        <div class="row gap6 wrap">
+          <button id="btn-apply-params" class="primary" type="button" disabled>应用改参（0-LLM 重算）</button>
+          <button id="btn-reset-params" class="tool" type="button" disabled>还原</button>
+        </div>
+        <div id="params-status" class="status-line"></div>
+      </section>
+
+      <section class="block">
+        <h2>硬门禁自检 C1–C5 <span id="checks-version" class="muted small"></span></h2>
+        <div id="checks-table"></div>
+      </section>
+
+      <section class="block">
+        <details id="repair-details">
+          <summary>修复记录 repair_log.json <span id="repair-count" class="muted small"></span></summary>
+          <div id="repair-log"></div>
+        </details>
+      </section>
+    </aside>
+  </main>
+
+  <script src="/static/viewer.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

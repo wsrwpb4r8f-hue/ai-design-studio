@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "part_type": "enclosure",
+  "title": "矩形开口外壳",
+  "summary": "120×80×40 mm 顶部开口外壳，壁厚 3 mm（底面同厚），底部 4×Ø4 通孔距两边各 10 mm",
+  "parameters": [
+    {"name": "length", "value": 120, "unit": "mm", "min": 10, "max": 500, "description": "外形长 X", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "width", "value": 80, "unit": "mm", "min": 10, "max": 500, "description": "外形宽 Y", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "height", "value": 40, "unit": "mm", "min": 5, "max": 300, "description": "外形高 Z", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "wall_thickness", "value": 3, "unit": "mm", "min": 0.5, "max": 20, "description": "侧壁与底板厚度（声明壁厚，C5 硬门禁）", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_d", "value": 4, "unit": "mm", "min": 1, "max": 20, "description": "底部通孔直径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_inset", "value": 10, "unit": "mm", "min": 1, "max": 40, "description": "孔中心距相邻两边距离", "source": "user", "confirmed": true, "criticality": "critical"}
+  ],
+  "constraints": [
+    {"id": "min_wall", "kind": "min_wall", "value": 1.0, "unit": "mm", "source": "ai_default", "confirmed": false}
+  ],
+  "features": [
+    {"id": "F1", "type": "box", "params": {"length": {"param": "length"}, "width": {"param": "width"}, "height": {"param": "height"}}},
+    {"id": "F2", "type": "through_hole", "params": {"diameter": {"param": "hole_d"}}, "positions": {"kind": "corners", "inset_param": "hole_inset"}}
+  ],
+  "assumptions": [
+    {"id": "A1", "text": "未指定最小壁厚要求，采用默认 min_wall=1.0 mm（次要默认约束，留痕不阻塞）", "source": "ai_default", "affects": ["min_wall"]},
+    {"id": "A2", "text": "顶部开口：内腔从底板上表面（z=wall_thickness）向上开口；PartSpec v1.0 无壳体切除特征，脚本按声明壁厚确定性构建", "source": "ai_default", "affects": ["F1", "wall_thickness"]}
+  ],
+  "open_questions": []
+}

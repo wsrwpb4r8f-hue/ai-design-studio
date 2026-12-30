@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "part_type": "counterbored_plate",
+  "title": "带沉孔连接板",
+  "summary": "100×50×10 mm 连接板，2 个 Ø6.6 通孔位于 (25,25)(75,25)，上表面各 Ø11 深 4 mm 沉孔",
+  "parameters": [
+    {"name": "length", "value": 100, "unit": "mm", "min": 10, "max": 500, "description": "板长 X", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "width", "value": 50, "unit": "mm", "min": 10, "max": 500, "description": "板宽 Y", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "thickness", "value": 10, "unit": "mm", "min": 1, "max": 100, "description": "板厚 Z", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_d", "value": 6.6, "unit": "mm", "min": 1, "max": 30, "description": "通孔直径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "counterbore_d", "value": 11, "unit": "mm", "min": 2, "max": 40, "description": "沉孔直径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "counterbore_depth", "value": 4, "unit": "mm", "min": 0.5, "max": 50, "description": "沉孔深度（自上表面）", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_x1", "value": 25, "unit": "mm", "min": 0, "max": 100, "description": "第一个孔 X 坐标", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_x2", "value": 75, "unit": "mm", "min": 0, "max": 100, "description": "第二个孔 X 坐标", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_y", "value": 25, "unit": "mm", "min": 0, "max": 50, "description": "两孔 Y 坐标", "source": "user", "confirmed": true, "criticality": "critical"}
+  ],
+  "constraints": [
+    {"id": "min_wall", "kind": "min_wall", "value": 1.0, "unit": "mm", "source": "ai_default", "confirmed": false}
+  ],
+  "features": [
+    {"id": "F1", "type": "box", "params": {"length": {"param": "length"}, "width": {"param": "width"}, "height": {"param": "thickness"}}},
+    {"id": "F2", "type": "counterbored_hole", "params": {"diameter": {"param": "hole_d"}, "counterbore_diameter": {"param": "counterbore_d"}, "counterbore_depth": {"param": "counterbore_depth"}}, "positions": {"kind": "explicit_xy", "points": [{"x": {"param": "hole_x1"}, "y": {"param": "hole_y"}}, {"x": {"param": "hole_x2"}, "y": {"param": "hole_y"}}]}}
+  ],
+  "assumptions": [
+    {"id": "A1", "text": "未指定最小壁厚要求，采用默认 min_wall=1.0 mm（次要默认约束，留痕不阻塞）", "source": "ai_default", "affects": ["min_wall"]},
+    {"id": "A2", "text": "沉孔位于上表面（+z 端面），孔坐标相对包围盒最小角（原点）", "source": "ai_default", "affects": ["F2"]}
+  ],
+  "open_questions": []
+}

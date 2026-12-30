@@ -1,0 +1,406 @@
+"""M4 FastAPI 后端（本地优先，默认仅绑定 127.0.0.1）。
+
+路由（docs/ARCHITECTURE.md §11、Phase 1 M4）：
+  GET  /api/health                                          版本/引擎/沙箱 4 要素/双大脑模式/key_configured（不泄露 Key）
+  GET  /api/projects                                        项目列表
+  POST /api/projects                                        新建项目
+  GET  /api/projects/{pid}                                  项目详情（spec、当前版本、版本历史）
+  GET  /api/projects/{pid}/versions                         版本列表（含每个版本 meta）
+  GET  /api/projects/{pid}/versions/{v}                     单版本只读完整视图（回退查看）
+  POST /api/projects/{pid}/generate                         文字 → 单 Agent 闭环
+  POST /api/projects/{pid}/confirm                          用户确认追问 / critical ai_default
+  POST /api/projects/{pid}/params                           0-LLM 改参重算（非法值进沙箱前 400）
+  GET  /api/projects/{pid}/versions/{v}/artifacts/{kind}    白名单产物下载：step/stl/measure/check/repair_log/spec/script/meta
+  GET  /api/approvals                                       只读查看待批红线请求（data/audit/approvals.jsonl）
+
+安全约束：
+  * 默认只绑 ``127.0.0.1``（``ais serve --host`` 可改，但默认不对外暴露）。
+  * 零硬编码 Key：Key 只从本地 ``.env`` / 环境变量读取；``/api/health`` 只给
+    ``key_configured`` 布尔值与 ``safe_dict()``（不含 api_key）。
+  * 产物下载严格白名单（``ProjectStore.ARTIFACT_FILES``）+ 版本目录边界校验，
+    路径穿越一律 400/404。
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from ais import __version__
+from ais.config import Settings, load_settings
+from ais.engines.build123d_adapter import ENGINE_AVAILABLE, ENGINE_VERSION
+from ais.llm.client import LLMClient, LLMConfig
+from ais.llm.prompts import PROMPT_VERSION, prompt_hashes
+from ais.pipeline import (
+    AgentConfigError,
+    AgentError,
+    AgentLLMContractError,
+    AgentStateError,
+    LLMBudgetExceeded,
+    SingleAgentOrchestrator,
+)
+from ais.sandbox import SandboxConfig, get_backend
+from ais.spec import SpecEditError
+from ais.spec.schema import validator_backend
+from ais.storage import ProjectStore
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8000
+
+WEB_DIR = Path(__file__).resolve().parent / "web"
+
+_SAFE_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_\-]{0,63}$")
+
+_MEDIA_TYPES = {
+    "step": "model/step",
+    "stl": "model/stl",
+    "measure": "application/json",
+    "check": "application/json",
+    "repair_log": "application/json",
+    "spec": "application/json",
+    "meta": "application/json",
+    "script": "text/plain; charset=utf-8",
+}
+
+
+def _pkg_version(name: str) -> str:
+    try:
+        mod = importlib.import_module(name)
+        return str(getattr(mod, "__version__", "installed"))
+    except Exception:
+        return "not installed"
+
+
+def _error(status: int, code: str, message: str, **extra: Any) -> HTTPException:
+    detail: dict[str, Any] = {"code": code, "message": message}
+    detail.update(extra)
+    return HTTPException(status_code=status, detail=detail)
+
+
+class ProjectCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    project_id: str | None = None
+
+
+class GenerateIn(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class ConfirmIn(BaseModel):
+    answers: dict[str, Any] = Field(default_factory=dict)
+    generate: bool = True
+
+
+class ParamsIn(BaseModel):
+    edits: dict[str, Any] = Field(default_factory=dict)
+
+
+def create_app(
+    *,
+    data_dir: str | Path | None = None,
+    settings: Settings | None = None,
+    store: ProjectStore | None = None,
+    client: LLMClient | None = None,
+    llm_config: LLMConfig | None = None,
+    sandbox_config: SandboxConfig | None = None,
+) -> FastAPI:
+    """Build the FastAPI app. All collaborators can be injected (tests use a MockLLM client)."""
+    settings = settings or load_settings()
+    if data_dir is not None:
+        settings.data_dir = Path(data_dir)
+    if llm_config is not None:
+        settings.llm = llm_config
+    if sandbox_config is not None:
+        settings.sandbox = sandbox_config
+    store = store or ProjectStore(settings.data_dir)
+    client = client if client is not None else LLMClient(settings.llm)
+    sb_cfg = settings.sandbox
+
+    app = FastAPI(
+        title="AI Design Studio",
+        version=__version__,
+        description="Local-first AI CAD studio — PartSpec → build123d → sandbox → C1–C5 self-check (Phase 1 M3+M4)",
+        docs_url="/api/docs",
+        redoc_url=None,
+        openapi_url="/api/openapi.json",
+    )
+    app.state.settings = settings
+    app.state.store = store
+    app.state.client = client
+    app.state.sandbox_config = sb_cfg
+
+    def make_orchestrator() -> SingleAgentOrchestrator:
+        return SingleAgentOrchestrator(
+            client,
+            store,
+            sandbox_config=sb_cfg,
+            max_repair=settings.max_repair_attempts,
+            max_llm_calls=settings.max_llm_calls,
+            max_clarify_questions=settings.max_clarify_questions,
+        )
+
+    def require_project(pid: str) -> dict[str, Any]:
+        if not isinstance(pid, str) or not _SAFE_ID.match(pid):
+            raise _error(400, "INVALID_PROJECT_ID", f"invalid project id {pid!r}")
+        if not store.project_exists(pid):
+            raise _error(404, "PROJECT_NOT_FOUND", f"project {pid} not found")
+        return store.load_project(pid)
+
+    # ------------------------------------------------------------------ UI
+    if WEB_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+    @app.get("/", include_in_schema=False)
+    def index() -> FileResponse:
+        index_path = WEB_DIR / "index.html"
+        if not index_path.exists():  # pragma: no cover
+            raise _error(404, "WEB_UI_MISSING", "web UI not found")
+        return FileResponse(index_path, media_type="text/html; charset=utf-8")
+
+    # -------------------------------------------------------------- health
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        backend = get_backend(sb_cfg)
+        sb = backend.describe()
+        cfg_summary = client.config.safe_dict() if client is not None else settings.llm.safe_dict()
+        return {
+            "status": "ok",
+            "ais_version": __version__,
+            "engine": {
+                "name": "build123d",
+                "available": ENGINE_AVAILABLE,
+                "build123d": ENGINE_VERSION if ENGINE_AVAILABLE else "not installed",
+                "nanocct": _pkg_version("nanocct"),
+                "trimesh": _pkg_version("trimesh"),
+            },
+            "sandbox": {
+                "sandbox_mode": sb.get("sandbox_mode"),
+                "platform": sb.get("platform"),
+                "S1_isolation": sb.get("S1_isolation"),
+                "S2_network": sb.get("S2_network"),
+                "S3_fs_write": sb.get("S3_fs_write"),
+                "S4_limits": sb.get("S4_limits"),
+                "limitations": sb.get("limitations"),
+            },
+            "llm": cfg_summary,  # mode/provider/base_url/model/key_configured only — never the key
+            "limits": {
+                "max_repair_attempts": settings.max_repair_attempts,
+                "max_llm_calls": settings.max_llm_calls,
+                "max_clarify_questions": settings.max_clarify_questions,
+                "max_script_bytes": settings.max_script_bytes,
+            },
+            "prompt_version": PROMPT_VERSION,
+            "prompt_hashes": prompt_hashes(),
+            "part_spec_validator": validator_backend(),
+            "web_ui": "/",
+        }
+
+    # ------------------------------------------------------------ projects
+    @app.get("/api/projects")
+    def list_projects() -> dict[str, Any]:
+        projects = store.list_projects()
+        return {"projects": projects, "count": len(projects)}
+
+    @app.post("/api/projects", status_code=201)
+    def create_project(payload: ProjectCreate) -> dict[str, Any]:
+        title = payload.title.strip()
+        if not title:
+            raise _error(400, "INVALID_TITLE", "title must not be blank")
+        pid = payload.project_id
+        if pid is not None and not _SAFE_ID.match(pid):
+            raise _error(400, "INVALID_PROJECT_ID", f"invalid project id {pid!r}")
+        if pid is not None and store.project_exists(pid):
+            raise _error(409, "PROJECT_EXISTS", f"project {pid} already exists")
+        meta = store.create_project(title, project_id=pid)
+        return {"project": meta}
+
+    @app.get("/api/projects/{pid}")
+    def get_project(pid: str) -> dict[str, Any]:
+        meta = require_project(pid)
+        cur = int(meta.get("current_version", 0))
+        current = store.version_view(pid, cur) if cur >= 1 and store.version_exists(pid, cur) else None
+        latest = int(meta.get("latest_version", 0))
+        latest_view_meta = store.version_meta(pid, latest) if latest >= 1 and store.version_exists(pid, latest) else None
+        return {
+            "project": meta,
+            "spec": store.read_spec(pid),
+            "current_version": cur,
+            "last_good_version": int(meta.get("last_good_version", 0)),
+            "current": current,
+            "latest_version_meta": latest_view_meta,
+            "versions": store.list_version_meta(pid),
+        }
+
+    @app.get("/api/projects/{pid}/versions")
+    def list_versions(pid: str) -> dict[str, Any]:
+        meta = require_project(pid)
+        versions = store.list_version_meta(pid)
+        return {
+            "project_id": pid,
+            "current_version": int(meta.get("current_version", 0)),
+            "last_good_version": int(meta.get("last_good_version", 0)),
+            "latest_version": int(meta.get("latest_version", 0)),
+            "count": len(versions),
+            "versions": versions,
+        }
+
+    @app.get("/api/projects/{pid}/versions/{version}")
+    def get_version(pid: str, version: int) -> dict[str, Any]:
+        require_project(pid)
+        if version < 1:
+            raise _error(400, "INVALID_VERSION", f"invalid version {version}")
+        if not store.version_exists(pid, version):
+            raise _error(404, "VERSION_NOT_FOUND", f"version v{version} not found in project {pid}")
+        return store.version_view(pid, version)
+
+    # ------------------------------------------------------------ generate
+    def _run_agent(fn) -> dict[str, Any]:
+        try:
+            res = fn()
+        except LLMBudgetExceeded as exc:
+            raise _error(429, "LLM_BUDGET_EXCEEDED", str(exc)) from None
+        except AgentConfigError as exc:
+            raise _error(400, "LLM_CONFIG_ERROR", str(exc)) from None
+        except AgentLLMContractError as exc:
+            raise _error(502, "LLM_CONTRACT_ERROR", str(exc)) from None
+        except AgentStateError as exc:
+            raise _error(400, exc.code, str(exc)) from None
+        except SpecEditError as exc:
+            raise _error(
+                400,
+                "INVALID_PARAMETER_EDIT",
+                str(exc),
+                error_codes=exc.error_codes,
+                issues=[i.to_dict() for i in exc.semantic.errors],
+            ) from None
+        except AgentError as exc:
+            raise _error(400, exc.code, str(exc)) from None
+        return res.to_dict()
+
+    @app.post("/api/projects/{pid}/generate")
+    def generate(pid: str, payload: GenerateIn) -> dict[str, Any]:
+        require_project(pid)
+        orch = make_orchestrator()
+        return _run_agent(lambda: orch.generate(pid, payload.text))
+
+    @app.post("/api/projects/{pid}/confirm")
+    def confirm(pid: str, payload: ConfirmIn) -> dict[str, Any]:
+        require_project(pid)
+        orch = make_orchestrator()
+
+        def _do():
+            try:
+                return orch.confirm(pid, payload.answers, generate=payload.generate)
+            except KeyError as exc:
+                raise _error(400, "UNKNOWN_CONFIRMATION_TARGET", str(exc)) from None
+            except ValueError as exc:
+                if isinstance(exc, AgentError):
+                    raise
+                raise _error(400, "INVALID_ANSWER", str(exc)) from None
+
+        return _run_agent(_do)
+
+    # ---------------------------------------------------------------- params
+    @app.post("/api/projects/{pid}/params")
+    def edit_params(pid: str, payload: ParamsIn) -> dict[str, Any]:
+        require_project(pid)
+        if not payload.edits:
+            raise _error(400, "EMPTY_EDITS", "edits must be a non-empty object {parameter: number}")
+        clean: dict[str, float | int] = {}
+        for name, val in payload.edits.items():
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise _error(400, "INVALID_EDIT", f"edit for {name!r} must be numeric, got {val!r}")
+            clean[name] = val
+        orch = make_orchestrator()
+        return _run_agent(lambda: orch.edit_params(pid, clean))
+
+    # ------------------------------------------------------------- artifacts
+    @app.get("/api/projects/{pid}/versions/{version}/artifacts/{kind:path}")
+    def get_artifact(pid: str, version: int, kind: str):
+        require_project(pid)
+        if version < 1:
+            raise _error(400, "INVALID_VERSION", f"invalid version {version}")
+        try:
+            path = store.artifact_path(pid, version, kind)
+        except ValueError as exc:
+            raise _error(400, "INVALID_ARTIFACT_REQUEST", str(exc)) from None
+        if not store.version_exists(pid, version):
+            raise _error(404, "VERSION_NOT_FOUND", f"version v{version} not found in project {pid}")
+        if not path.exists():
+            raise _error(404, "ARTIFACT_NOT_FOUND", f"artifact {kind!r} not present in v{version}")
+        headers = {"X-Content-Type-Options": "nosniff"}
+        if kind in ("step", "stl"):
+            return FileResponse(
+                path,
+                media_type=_MEDIA_TYPES.get(kind, "application/octet-stream"),
+                filename=f"{pid}_v{version}_{path.name}",
+                headers=headers,
+            )
+        return FileResponse(path, media_type=_MEDIA_TYPES.get(kind, "application/octet-stream"), headers=headers)
+
+    # ------------------------------------------------------------- approvals
+    @app.get("/api/approvals")
+    def approvals() -> dict[str, Any]:
+        """Read-only view of red-line requests still pending (from the append-only audit JSONL)."""
+        audit_path = settings.audit_path
+        latest: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        if audit_path.exists():
+            for line in audit_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:  # pragma: no cover - skip corrupt line, never deleted
+                    continue
+                rid = rec.get("request_id")
+                if not rid:
+                    continue
+                if rid not in latest:
+                    order.append(rid)
+                latest[rid] = rec
+        pending = []
+        for rid in order:
+            rec = latest[rid]
+            if rec.get("status") == "pending" and rec.get("event") in ("request", "blocked"):
+                pending.append(
+                    {
+                        "request_id": rid,
+                        "action": rec.get("action"),
+                        "reason": rec.get("reason"),
+                        "payload": rec.get("payload"),
+                        "payload_sha256": rec.get("payload_sha256"),
+                        "status": "pending",
+                        "created_at": rec.get("ts"),
+                        "decided_at": rec.get("decided_at"),
+                        "decided_by": rec.get("decided_by"),
+                    }
+                )
+        return {"pending": pending, "count": len(pending), "read_only": True}
+
+    return app
+
+
+def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, *, data_dir: str | None = None) -> None:
+    """Start uvicorn bound to 127.0.0.1 by default (never exposes the service by default)."""
+    import uvicorn
+
+    app = create_app(data_dir=data_dir)
+    uvicorn.run(app, host=host, port=int(port), log_level="info")
+
+
+# Module-level app for `uvicorn ais.server:app` convenience (lazy-free, no network calls at import).
+app = create_app()
+
+
+__all__ = ["DEFAULT_HOST", "DEFAULT_PORT", "WEB_DIR", "app", "create_app", "run_server"]

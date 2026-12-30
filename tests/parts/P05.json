@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.0",
+  "part_type": "shaft",
+  "title": "阶梯轴",
+  "summary": "总长 100 mm 阶梯轴：中段 Ø20×60 mm，两端各 Ø12×20 mm，同轴",
+  "parameters": [
+    {"name": "total_length", "value": 100, "unit": "mm", "min": 10, "max": 500, "description": "阶梯轴总长（沿 X）", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "middle_d", "value": 20, "unit": "mm", "min": 2, "max": 200, "description": "中段直径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "middle_length", "value": 60, "unit": "mm", "min": 2, "max": 400, "description": "中段长度", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "end_d", "value": 12, "unit": "mm", "min": 1, "max": 150, "description": "两端直径", "source": "user", "confirmed": true, "criticality": "critical"}
+  ],
+  "constraints": [
+    {"id": "min_wall", "kind": "min_wall", "value": 1.0, "unit": "mm", "source": "ai_default", "confirmed": false}
+  ],
+  "features": [
+    {"id": "F1", "type": "cylinder", "axis": "x", "params": {"diameter": {"param": "middle_d"}, "height": {"param": "total_length"}}},
+    {"id": "F2", "type": "cylinder", "axis": "x", "params": {"diameter": {"param": "end_d"}, "height": {"literal": 20}}}
+  ],
+  "assumptions": [
+    {"id": "A1", "text": "未指定最小壁厚要求，采用默认 min_wall=1.0 mm（次要默认约束，留痕不阻塞）", "source": "ai_default", "affects": ["min_wall"]},
+    {"id": "A2", "text": "PartSpec v1.0 无阶梯轴特征：F1 记录包络总长（沿 X）与最大直径（中段），F2 记录两端直径；两端段长度由 (总长−中段长)/2 推导", "source": "ai_default", "affects": ["F1", "F2"]}
+  ],
+  "open_questions": []
+}

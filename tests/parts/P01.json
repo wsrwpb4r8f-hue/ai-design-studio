@@ -1,0 +1,128 @@
+{
+  "schema_version": "1.0",
+  "part_type": "mounting_plate",
+  "title": "带孔安装板",
+  "summary": "100×60×8 mm 安装板，四角 4×Ø6 通孔（孔中心距两边 10 mm），四角 R5 圆角",
+  "parameters": [
+    {
+      "name": "length",
+      "value": 100,
+      "unit": "mm",
+      "min": 10,
+      "max": 500,
+      "description": "板长 X",
+      "source": "user",
+      "confirmed": true,
+      "criticality": "critical"
+    },
+    {
+      "name": "width",
+      "value": 60,
+      "unit": "mm",
+      "min": 10,
+      "max": 500,
+      "description": "板宽 Y",
+      "source": "user",
+      "confirmed": true,
+      "criticality": "critical"
+    },
+    {
+      "name": "thickness",
+      "value": 8,
+      "unit": "mm",
+      "min": 1,
+      "max": 100,
+      "description": "板厚 Z",
+      "source": "user",
+      "confirmed": true,
+      "criticality": "critical"
+    },
+    {
+      "name": "hole_d",
+      "value": 6,
+      "unit": "mm",
+      "min": 1,
+      "max": 20,
+      "description": "四角通孔直径",
+      "source": "user",
+      "confirmed": true,
+      "criticality": "critical"
+    },
+    {
+      "name": "hole_inset",
+      "value": 10,
+      "unit": "mm",
+      "min": 0,
+      "max": 50,
+      "description": "孔中心距相邻两边的距离",
+      "source": "user",
+      "confirmed": true,
+      "criticality": "critical"
+    },
+    {
+      "name": "corner_r",
+      "value": 5,
+      "unit": "mm",
+      "min": 0,
+      "max": 20,
+      "description": "四角竖直棱圆角半径",
+      "source": "user",
+      "confirmed": true,
+      "criticality": "secondary"
+    }
+  ],
+  "constraints": [
+    {
+      "id": "min_wall",
+      "kind": "min_wall",
+      "value": 1.0,
+      "unit": "mm",
+      "source": "ai_default",
+      "confirmed": false
+    }
+  ],
+  "features": [
+    {
+      "id": "F1",
+      "type": "box",
+      "params": {
+        "length": { "param": "length" },
+        "width": { "param": "width" },
+        "height": { "param": "thickness" }
+      }
+    },
+    {
+      "id": "F2",
+      "type": "through_hole",
+      "params": {
+        "diameter": { "param": "hole_d" }
+      },
+      "positions": {
+        "kind": "corners",
+        "inset_param": "hole_inset"
+      }
+    },
+    {
+      "id": "F3",
+      "type": "corner_fillet",
+      "params": {
+        "radius": { "param": "corner_r" }
+      }
+    }
+  ],
+  "assumptions": [
+    {
+      "id": "A1",
+      "text": "未注公差按名义尺寸建模",
+      "source": "ai_default",
+      "affects": ["length", "width", "thickness"]
+    },
+    {
+      "id": "A2",
+      "text": "未指定最小壁厚要求，采用默认 min_wall=1.0 mm（次要默认约束，留痕不阻塞）",
+      "source": "ai_default",
+      "affects": ["min_wall"]
+    }
+  ],
+  "open_questions": []
+}

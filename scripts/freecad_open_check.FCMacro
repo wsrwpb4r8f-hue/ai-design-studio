@@ -1,0 +1,56 @@
+# FreeCAD macro for A3 STEP reconciliation (docs/ROADMAP.md §3.4).
+#
+# Invoked by scripts/freecad_a3_check.py as:
+#   AIS_FREECAD_STEP=<part.step> AIS_FREECAD_OUT=<out.json> QT_QPA_PLATFORM=offscreen \
+#       freecadcmd scripts/freecad_open_check.FCMacro
+#
+# Reads the STEP file with FreeCAD's own Part reader and writes a JSON record:
+#   {solids, valid, volume, bbox_min, bbox_max, freecad_version}
+# The host script then checks the A3 three-way criteria:
+#   (1) bounding box difference <= 0.01 mm on every axis
+#   (2) volume relative difference <= 0.1 %
+#   (3) solid count strictly equal (and valid == True, solids >= 1)
+#
+# FreeCAD is an external independent process for A3 only (LGPL-2.1, not a
+# library dependency of AI Design Studio). This macro never writes to the repo.
+
+import json
+import os
+import sys
+
+import FreeCAD  # noqa: F401 - provided by FreeCADCmd
+import Part  # noqa: F401 - provided by FreeCADCmd
+
+step_path = os.environ.get("AIS_FREECAD_STEP")
+out_path = os.environ.get("AIS_FREECAD_OUT")
+if not step_path and len(sys.argv) > 1:
+    step_path = sys.argv[-1]
+
+if not step_path:
+    raise SystemExit("freecad_open_check: no STEP path (set AIS_FREECAD_STEP)")
+
+shape = Part.Shape()
+shape.read(step_path)
+solids = shape.Solids
+bb = shape.BoundBox
+try:
+    fc_version = list(FreeCAD.Version())[:4]
+except Exception:
+    fc_version = []
+
+info = {
+    "step": step_path,
+    "solids": int(len(solids)),
+    "valid": bool(shape.isValid()),
+    "volume": float(shape.Volume),
+    "bbox_min": [float(bb.XMin), float(bb.YMin), float(bb.ZMin)],
+    "bbox_max": [float(bb.XMax), float(bb.YMax), float(bb.ZMax)],
+    "bbox_size": [float(bb.XLength), float(bb.YLength), float(bb.ZLength)],
+    "freecad_version": fc_version,
+}
+
+if out_path:
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(info, fh, indent=2)
+
+print("FREECAD_CHECK_JSON " + json.dumps(info))

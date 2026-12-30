@@ -1,0 +1,8 @@
+# ais-heldout-manifest-v1
+# Public SHA-256 manifest template for the private held-out set (docs/ROADMAP.md §3.5).
+# THIS TEMPLATE HAS NO ENTRIES ON PURPOSE: the held-out set is not in this repository.
+# The reviewer populates one line per private file after the private dir is ready:
+#   <64-hex sha256>  <relative-path-under-heldout-dir>
+# Example paths (no content): prompts.json, <PART_ID>.json, scripts/<PART_ID>.py, param_edits.json
+# eval/run_benchmark.py --suite heldout --heldout-dir <private> verifies every line and
+# refuses to run while this manifest has no entries.

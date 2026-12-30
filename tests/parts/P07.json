@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0",
+  "part_type": "bushing",
+  "title": "法兰轴套",
+  "summary": "管身 Ø30 mm、总长 40 mm（从底面算）；一端法兰 Ø45×6 mm；中心 Ø18 通孔贯穿全件",
+  "parameters": [
+    {"name": "body_d", "value": 30, "unit": "mm", "min": 5, "max": 300, "description": "管身外径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "flange_d", "value": 45, "unit": "mm", "min": 5, "max": 400, "description": "法兰外径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "flange_thickness", "value": 6, "unit": "mm", "min": 1, "max": 100, "description": "法兰厚度", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "total_length", "value": 40, "unit": "mm", "min": 2, "max": 300, "description": "从底面算总长（含法兰）", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "bore_d", "value": 18, "unit": "mm", "min": 1, "max": 200, "description": "中心通孔直径", "source": "user", "confirmed": true, "criticality": "critical"}
+  ],
+  "constraints": [
+    {"id": "min_wall", "kind": "min_wall", "value": 1.0, "unit": "mm", "source": "ai_default", "confirmed": false}
+  ],
+  "features": [
+    {"id": "F1", "type": "tube", "params": {"outer_diameter": {"param": "body_d"}, "inner_diameter": {"param": "bore_d"}, "height": {"param": "total_length"}}},
+    {"id": "F2", "type": "cylinder", "params": {"diameter": {"param": "flange_d"}, "height": {"param": "flange_thickness"}}}
+  ],
+  "assumptions": [
+    {"id": "A1", "text": "未指定最小壁厚要求，采用默认 min_wall=1.0 mm（次要默认约束，留痕不阻塞）", "source": "ai_default", "affects": ["min_wall"]},
+    {"id": "A2", "text": "PartSpec v1.0 无法兰特征：F1 记录管身外径/孔径/总长，F2 记录法兰外径/厚度；法兰位于 z=0..flange_thickness 端，管身从法兰顶面延伸到 total_length", "source": "ai_default", "affects": ["F1", "F2"]}
+  ],
+  "open_questions": []
+}

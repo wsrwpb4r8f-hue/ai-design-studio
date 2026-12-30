@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0",
+  "part_type": "heat_sink",
+  "title": "散热底座",
+  "summary": "60×60×5 mm 底板 + 5 片 60×2×20 mm 散热鳍片沿 Y 等距分布，最外侧鳍片外侧面距底板边缘 5 mm（中心距 12 mm）",
+  "parameters": [
+    {"name": "base_length", "value": 60, "unit": "mm", "min": 10, "max": 500, "description": "底板长 X", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "base_width", "value": 60, "unit": "mm", "min": 10, "max": 500, "description": "底板宽 Y", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "base_height", "value": 5, "unit": "mm", "min": 1, "max": 100, "description": "底板厚 Z", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "fin_length", "value": 60, "unit": "mm", "min": 5, "max": 500, "description": "单片鳍片长 X", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "fin_width", "value": 2, "unit": "mm", "min": 0.5, "max": 50, "description": "单片鳍片厚（沿 Y）", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "fin_height", "value": 20, "unit": "mm", "min": 1, "max": 200, "description": "鳍片高 Z", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "fin_pitch", "value": 12, "unit": "mm", "min": 4, "max": 60, "description": "相邻鳍片中心距（5 片 2 mm 宽、最外侧距底板边缘 5 mm → 12 mm）", "source": "user", "confirmed": true, "criticality": "critical"}
+  ],
+  "constraints": [
+    {"id": "min_wall", "kind": "min_wall", "value": 1.0, "unit": "mm", "source": "ai_default", "confirmed": false}
+  ],
+  "features": [
+    {"id": "F1", "type": "box", "params": {"length": {"param": "base_length"}, "width": {"param": "base_width"}, "height": {"param": "base_height"}}},
+    {"id": "F2", "type": "box_array", "params": {"length": {"param": "fin_length"}, "width": {"param": "fin_width"}, "height": {"param": "fin_height"}}, "positions": {"kind": "linear_array", "axis": "y", "count": 5, "pitch_param": "fin_pitch", "centered": true}}
+  ],
+  "assumptions": [
+    {"id": "A1", "text": "未指定最小壁厚要求，采用默认 min_wall=1.0 mm（次要默认约束，留痕不阻塞）", "source": "ai_default", "affects": ["min_wall"]},
+    {"id": "A2", "text": "提示语「最外侧两片的外侧面与底板边缘留 5 mm」按 5 片宽 2 mm、中心对称等距推导：中心距 = (60 − 2*5 − 2)/4 = 12 mm，中心 y = −24,−12,0,12,24；鳍片与底板同轴居中叠放于底板上表面", "source": "ai_default", "affects": ["F2", "fin_pitch"]}
+  ],
+  "open_questions": []
+}

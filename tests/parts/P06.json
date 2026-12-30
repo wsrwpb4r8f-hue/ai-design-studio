@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "part_type": "disk",
+  "title": "带四孔圆盘",
+  "summary": "Ø80×10 mm 圆盘，中心 Ø20 通孔，4×Ø8 通孔均布在 Ø60 分度圆上（0°/90°/180°/270°）",
+  "parameters": [
+    {"name": "outer_d", "value": 80, "unit": "mm", "min": 10, "max": 500, "description": "圆盘外径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "thickness", "value": 10, "unit": "mm", "min": 1, "max": 100, "description": "圆盘厚度", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "bore_d", "value": 20, "unit": "mm", "min": 1, "max": 200, "description": "中心通孔直径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "bolt_d", "value": 8, "unit": "mm", "min": 1, "max": 30, "description": "螺栓孔直径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "bolt_pcd", "value": 60, "unit": "mm", "min": 10, "max": 400, "description": "螺栓孔分度圆直径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "start_angle", "value": 0, "unit": "deg", "min": -360, "max": 360, "description": "首个螺栓孔起始角（0° 为 +x）", "source": "user", "confirmed": true, "criticality": "critical"}
+  ],
+  "constraints": [
+    {"id": "min_wall", "kind": "min_wall", "value": 1.0, "unit": "mm", "source": "ai_default", "confirmed": false}
+  ],
+  "features": [
+    {"id": "F1", "type": "tube", "params": {"outer_diameter": {"param": "outer_d"}, "inner_diameter": {"param": "bore_d"}, "height": {"param": "thickness"}}},
+    {"id": "F2", "type": "through_hole", "params": {"diameter": {"param": "bolt_d"}}, "positions": {"kind": "polar_array", "count": 4, "pcd_param": "bolt_pcd", "start_angle_param": "start_angle"}}
+  ],
+  "assumptions": [
+    {"id": "A1", "text": "未指定最小壁厚要求，采用默认 min_wall=1.0 mm（次要默认约束，留痕不阻塞）", "source": "ai_default", "affects": ["min_wall"]},
+    {"id": "A2", "text": "4 个 Ø8 通孔竖直贯穿，均布在 Ø60 分度圆上，首孔位于 0°（+x 方向）", "source": "ai_default", "affects": ["F2"]}
+  ],
+  "open_questions": []
+}

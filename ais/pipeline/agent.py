@@ -1,0 +1,1032 @@
+"""M3 单 Agent 闭环状态机（docs/ARCHITECTURE.md §3.3、§6.1–6.2）。
+
+    IDLE → CLARIFYING（缺关键尺寸/未确认 critical ai_default → ≤3 个带建议值追问）
+         → SPEC_READY（PartSpec 结构 + S1–S12 语义双通过且 blocks_codegen=false）
+         → GENERATED（CodeGen LLM）
+         → EXECUTED（沙箱）
+         → CHECKED（B-rep 测量 + 硬编码 C1–C5）
+         → PREVIEW_READY（全部硬门禁通过；warning 不阻塞）
+         → REPAIRING → GENERATED ……（最多 MAX_REPAIR=3 轮；每轮写 repair_log.json）
+         → NEEDS_HUMAN（3 轮后仍失败；保留上一可用版本，绝不静默重试/放宽断言）
+
+硬约束：
+  * ``MAX_REPAIR = 3``、``MAX_LLM_CALLS = 8``（每个请求；3 类调用点：Clarify/Spec 1、
+    CodeGen 1、Repair ≤3、严格 JSON 解析/瞬时错误重试余量 3）。
+  * 语义校验未通过或 ``blocks_codegen=true`` 时**绝不调用 CodeGen LLM**（Spec-First 门禁）。
+  * 每轮修复把 ``failed[]``（只含硬门禁失败项）与 ≤20 行 ``traceback_excerpt`` 传给
+    Repair Prompt；不传宿主敏感信息（Key / 环境变量）。
+  * 版本存储：``versions/v{n}/`` 完整落盘 ``spec.json, script.py, part.step,
+    part.stl, measure.json, check.json, repair_log.json, version_meta.json``；
+    失败尝试也保留（``advance_current=False``），上一可用版本永不覆盖。
+
+注意：测试使用 MockLLM（``AIS_LLM_PROVIDER=mock``）只验证管线；不是真实 LLM 基准分。
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import tempfile
+import time
+from dataclasses import asdict, dataclass, field
+from enum import Enum
+from typing import Any
+
+from ais.engines.base import LLM_BUDGET_EXCEEDED
+from ais.llm.client import LLMClient, LLMConfigError, LLMError, LLMJsonContractError, LLMJsonResult
+from ais.llm.prompts import (
+    PROMPT_VERSION,
+    build_clarify_messages,
+    build_codegen_messages,
+    build_repair_messages,
+    prompt_hashes,
+    sanitize_failed,
+    traceback_excerpt,
+)
+from ais.pipeline.parametric import PartRunResult, recompute_with_edits, run_part
+from ais.spec import SpecEditError, SpecValidationError, confirm_parameter, validate_spec
+from ais.storage.project_store import ProjectStore
+
+MAX_REPAIR = 3
+MAX_LLM_CALLS = 8
+MAX_CLARIFY_QUESTIONS = 3
+JSON_CALL_MAX_ATTEMPTS = 2  # 连续 2 次解析/传输失败 → 该调用点失败（§6.1）
+
+
+class AgentState(str, Enum):
+    IDLE = "IDLE"
+    CLARIFYING = "CLARIFYING"
+    SPEC_READY = "SPEC_READY"
+    GENERATED = "GENERATED"
+    EXECUTED = "EXECUTED"
+    CHECKED = "CHECKED"
+    REPAIRING = "REPAIRING"
+    PREVIEW_READY = "PREVIEW_READY"
+    NEEDS_HUMAN = "NEEDS_HUMAN"
+    SPEC_INVALID = "SPEC_INVALID"
+    AWAITING_APPROVAL = "AWAITING_APPROVAL"
+
+
+class AgentError(RuntimeError):
+    def __init__(self, message: str, code: str = "AGENT_ERROR"):
+        super().__init__(message)
+        self.code = code
+
+
+class LLMBudgetExceeded(AgentError):
+    """Raised when a request would exceed MAX_LLM_CALLS."""
+
+    def __init__(self, message: str = ""):
+        super().__init__(
+            message or f"LLM call budget exceeded (MAX_LLM_CALLS={MAX_LLM_CALLS}); request refused",
+            code=LLM_BUDGET_EXCEEDED,
+        )
+
+
+class AgentLLMContractError(AgentError):
+    def __init__(self, message: str):
+        super().__init__(message, code="LLM_CONTRACT_ERROR")
+
+
+class AgentConfigError(AgentError):
+    def __init__(self, message: str):
+        super().__init__(message, code="LLM_CONFIG_ERROR")
+
+
+class AgentStateError(AgentError):
+    pass
+
+
+@dataclass
+class AgentRunResult:
+    project_id: str
+    state: str
+    outcome: str | None  # first_pass | post_repair | needs_human | clarifying | spec_invalid | param_edit
+    version: int | None = None
+    passed: bool = False
+    repair_rounds: int = 0
+    llm_calls: int = 0
+    json_repair_attempts: int = 0
+    questions: list[dict[str, Any]] = field(default_factory=list)
+    spec: dict[str, Any] | None = None
+    script: str | None = None
+    checks: list[dict[str, Any]] = field(default_factory=list)
+    measurement: dict[str, Any] | None = None
+    build: dict[str, Any] | None = None
+    repair_log: list[dict[str, Any]] = field(default_factory=list)
+    versions: list[dict[str, Any]] = field(default_factory=list)
+    state_history: list[dict[str, Any]] = field(default_factory=list)
+    validation_errors: list[dict[str, Any]] = field(default_factory=list)
+    contract_records: list[dict[str, Any]] = field(default_factory=list)
+    error_code: str | None = None
+    error_message: str | None = None
+    prompt_version: str = PROMPT_VERSION
+    prompt_hashes: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _compact_measure(measurement: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not measurement:
+        return None
+    return {
+        "bbox_size": [round(float(x), 4) for x in measurement.get("bbox_size", [])],
+        "volume": round(float(measurement.get("volume", 0.0)), 4),
+        "solid_count": measurement.get("solid_count"),
+        "shape_valid": measurement.get("shape_valid"),
+        "holes": [
+            {
+                "diameter": round(float(h.get("diameter", 0.0)), 4),
+                "axis_name": h.get("axis_name"),
+                "center": [round(float(c), 3) for c in h.get("center", [])],
+                "depth": round(float(h["depth"]), 4) if h.get("depth") is not None else None,
+            }
+            for h in measurement.get("holes", [])
+        ],
+    }
+
+
+def _failed_items(run: PartRunResult, gate_fail: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    if not run.build.get("ok"):
+        items.append(
+            {
+                "id": "BUILD",
+                "title": "沙箱构建/执行失败",
+                "status": "fail",
+                "severity": "gate",
+                "error_code": run.build.get("error_code"),
+                "message": run.build.get("message", ""),
+            }
+        )
+    for c in gate_fail:
+        items.append(
+            {
+                k: c.get(k)
+                for k in ("id", "title", "status", "severity", "expected", "actual", "tolerance", "method", "message")
+                if c.get(k) is not None
+            }
+        )
+    return items
+
+
+def _failure_reason(run: PartRunResult, gate_fail: list[dict[str, Any]], error_code: str | None) -> str:
+    if not run.build.get("ok"):
+        return f"{error_code}: {run.build.get('message', '')}"[:500]
+    parts = [f"{c.get('id')} {c.get('title', '')}: {c.get('message', '')}" for c in gate_fail]
+    return "; ".join(parts)[:500]
+
+
+class SingleAgentOrchestrator:
+    """Phase 1 单 Agent 闭环编排器（3 类 LLM 调用点 + 确定性工具）。"""
+
+    def __init__(
+        self,
+        client: LLMClient | None,
+        store: ProjectStore,
+        *,
+        sandbox_config: Any | None = None,
+        adapter: Any | None = None,
+        analytic_volume: float | None = None,
+        max_repair: int = MAX_REPAIR,
+        max_llm_calls: int = MAX_LLM_CALLS,
+        max_clarify_questions: int = MAX_CLARIFY_QUESTIONS,
+    ):
+        self.client = client
+        self.store = store
+        self.sandbox_config = sandbox_config
+        self.adapter = adapter
+        self.analytic_volume = analytic_volume
+        self.max_repair = int(max_repair)
+        self.max_llm_calls = int(max_llm_calls)
+        self.max_clarify_questions = int(max_clarify_questions)
+        # per-request counters (reset at the start of every generate / confirm request)
+        self.llm_calls = 0
+        self.contract_records: list[dict[str, Any]] = []
+        self.state_history: list[dict[str, Any]] = []
+        self.state: str = AgentState.IDLE.value
+
+    # ------------------------------------------------------------------
+    # LLM call plumbing: budget + strict-JSON retry (2 attempts per call site)
+    # ------------------------------------------------------------------
+    def _reset_request(self) -> None:
+        self.llm_calls = 0
+        self.contract_records = []
+        self.state_history = []
+        self.state = AgentState.IDLE.value
+
+    def _count_llm_call(self) -> None:
+        if self.llm_calls >= self.max_llm_calls:
+            raise LLMBudgetExceeded(
+                f"LLM call budget exceeded: would exceed MAX_LLM_CALLS={self.max_llm_calls}; request refused"
+            )
+        self.llm_calls += 1
+
+    def _call_json(self, messages: list[dict[str, str]], *, step: str) -> LLMJsonResult:
+        if self.client is None:
+            raise AgentConfigError("no LLM client configured for this orchestrator")
+        last_error: Exception | None = None
+        for attempt in range(1, JSON_CALL_MAX_ATTEMPTS + 1):
+            self._count_llm_call()
+            try:
+                res = self.client.generate_json(messages)
+            except LLMJsonContractError as exc:
+                self.contract_records.append({"step": step, "attempt": attempt, **exc.record.to_dict()})
+                last_error = exc
+                continue
+            except LLMConfigError as exc:
+                self.contract_records.append({"step": step, "attempt": attempt, "parse_ok": False, "error_code": exc.code})
+                raise AgentConfigError(str(exc)) from None
+            except LLMError as exc:
+                self.contract_records.append(
+                    {"step": step, "attempt": attempt, "parse_ok": False, "error_code": exc.code, "status": exc.status}
+                )
+                last_error = exc
+                continue
+            self.contract_records.append({"step": step, "attempt": attempt, **res.record.to_dict()})
+            return res
+        raise AgentLLMContractError(
+            f"LLM JSON contract failed for {step} after {JSON_CALL_MAX_ATTEMPTS} attempts: {last_error}"
+        )
+
+    def _total_json_repair_attempts(self) -> int:
+        return int(sum(int(r.get("json_repair_attempts", 0) or 0) for r in self.contract_records))
+
+    # ------------------------------------------------------------------
+    # state transitions
+    # ------------------------------------------------------------------
+    def _transition(self, to_state: str, reason: str) -> None:
+        if self.state == to_state:  # stay in the same state (e.g. still CLARIFYING): no duplicate entry
+            return
+        self.state_history.append(
+            {"from": self.state, "to": to_state, "reason": reason, "ts": time.time()}
+        )
+        self.state = to_state
+
+    # ------------------------------------------------------------------
+    # public API: generate
+    # ------------------------------------------------------------------
+    def generate(self, project_id: str, text: str) -> AgentRunResult:
+        """User text -> Clarify/Spec -> (CLARIFYING | SPEC_READY -> ... -> PREVIEW_READY | NEEDS_HUMAN)."""
+        if self.store.project_exists(project_id) is False:
+            raise FileNotFoundError(f"project {project_id} does not exist")
+        self._reset_request()
+        meta = self.store.load_project(project_id)
+        self.state = str(meta.get("state") or AgentState.IDLE.value)
+        if self.state not in (AgentState.IDLE.value, "CLARIFYING", "SPEC_INVALID", "NEEDS_HUMAN"):
+            # a new design request restarts from IDLE semantics
+            self.state = AgentState.IDLE.value
+        try:
+            return self._generate_impl(project_id, text)
+        except AgentError as exc:
+            self._record_error(project_id, exc.code, str(exc))
+            raise
+
+    def _generate_impl(self, project_id: str, text: str) -> AgentRunResult:
+        self._transition(AgentState.CLARIFYING.value, "user_text_received")
+        hist: list[dict[str, str]] = []
+        res = self._call_json(
+            build_clarify_messages(text, max_questions=self.max_clarify_questions, history=hist),
+            step="clarify_spec",
+        )
+        return self._handle_clarify_payload(project_id, text, res.value, hist)
+
+    def _handle_clarify_payload(
+        self,
+        project_id: str,
+        text: str,
+        value: Any,
+        hist: list[dict[str, str]],
+    ) -> AgentRunResult:
+        if not isinstance(value, dict):
+            raise AgentLLMContractError("clarify/spec response must be a JSON object")
+        need_clar = bool(value.get("need_clarification", False))
+        questions = self._normalize_questions(value.get("questions"))
+        spec = value.get("spec")
+
+        # ---- spec present: structural + semantic validation -----------------
+        if isinstance(spec, dict):
+            structural, sem = validate_spec(spec)
+            if structural or not sem.ok:
+                issues = [{"code": "SCHEMA_INVALID", "message": m, "path": "$", "severity": "error"} for m in structural]
+                issues.extend(e.to_dict() for e in sem.errors)
+                try:
+                    self.store.write_spec(project_id, spec)
+                except Exception:  # pragma: no cover - best effort persistence
+                    pass
+                self._transition(AgentState.SPEC_INVALID.value, "PartSpec failed structural/semantic validation")
+                self._store_agent(project_id, state=AgentState.SPEC_INVALID.value, pending_questions=[], pending_text=text)
+                return self._result(
+                    project_id,
+                    state=AgentState.SPEC_INVALID.value,
+                    outcome="spec_invalid",
+                    spec=spec,
+                    validation_errors=issues,
+                    error_code="SPEC_INVALID",
+                    error_message="PartSpec failed validation: " + (issues[0]["code"] if issues else "unknown"),
+                )
+
+            self.store.write_spec(project_id, spec)
+
+            # critical ai_default unconfirmed → blocks codegen (Spec-First gate)
+            if sem.blocks_codegen:
+                if not questions:
+                    questions = self._derive_questions_from_spec(spec)
+                questions = questions[: self.max_clarify_questions]
+                self._transition(AgentState.CLARIFYING.value, "PartSpec blocks codegen: unconfirmed critical ai_default")
+                self._store_agent(
+                    project_id,
+                    state=AgentState.CLARIFYING.value,
+                    pending_questions=questions,
+                    pending_text=text,
+                    pending_history=hist,
+                    draft_spec=spec,
+                    validation_warnings=[w.to_dict() for w in sem.warnings],
+                )
+                return self._result(
+                    project_id, state=AgentState.CLARIFYING.value, outcome="clarifying", spec=spec, questions=questions
+                )
+
+            if need_clar and questions:
+                questions = questions[: self.max_clarify_questions]
+                self._transition(AgentState.CLARIFYING.value, "LLM requested clarification")
+                self._store_agent(
+                    project_id,
+                    state=AgentState.CLARIFYING.value,
+                    pending_questions=questions,
+                    pending_text=text,
+                    pending_history=hist,
+                    draft_spec=spec,
+                )
+                return self._result(
+                    project_id, state=AgentState.CLARIFYING.value, outcome="clarifying", spec=spec, questions=questions
+                )
+
+            # valid + codegen-ready
+            self._transition(AgentState.SPEC_READY.value, "PartSpec passed structural + semantic validation; codegen unlocked")
+            self._store_agent(project_id, state=AgentState.SPEC_READY.value, pending_questions=[], pending_text=text)
+            return self._generate_and_check(project_id, spec)
+
+        # ---- no usable spec ------------------------------------------------
+        if questions:
+            questions = questions[: self.max_clarify_questions]
+            self._transition(AgentState.CLARIFYING.value, "LLM requested clarification (no spec draft yet)")
+            self._store_agent(
+                project_id,
+                state=AgentState.CLARIFYING.value,
+                pending_questions=questions,
+                pending_text=text,
+                pending_history=hist,
+                draft_spec=None,
+            )
+            return self._result(
+                project_id, state=AgentState.CLARIFYING.value, outcome="clarifying", questions=questions
+            )
+        return self._result(
+            project_id,
+            state=AgentState.SPEC_INVALID.value,
+            outcome="spec_invalid",
+            error_code="SPEC_MISSING",
+            error_message="LLM returned neither a PartSpec nor clarification questions",
+        )
+
+    # ------------------------------------------------------------------
+    # public API: confirm (user answers clarification / unconfirmed critical ai_default)
+    # ------------------------------------------------------------------
+    def confirm(
+        self,
+        project_id: str,
+        answers: dict[str, Any] | None = None,
+        *,
+        generate: bool = True,
+    ) -> AgentRunResult:
+        if not self.store.project_exists(project_id):
+            raise FileNotFoundError(f"project {project_id} does not exist")
+        self._reset_request()
+        meta = self.store.load_project(project_id)
+        state = str(meta.get("state") or AgentState.IDLE.value)
+        self.state = state
+        if state != AgentState.CLARIFYING.value:
+            raise AgentStateError(
+                f"project {project_id} has no pending clarification (state={state})", code="NOTHING_TO_CONFIRM"
+            )
+        try:
+            return self._confirm_impl(project_id, meta, dict(answers or {}), generate=generate)
+        except AgentError as exc:
+            self._record_error(project_id, exc.code, str(exc))
+            raise
+
+    def _confirm_impl(
+        self, project_id: str, meta: dict[str, Any], answers: dict[str, Any], *, generate: bool
+    ) -> AgentRunResult:
+        agent = dict(meta.get("agent") or {})
+        pending_q = list(agent.get("pending_questions") or [])
+        draft = agent.get("draft_spec") or self.store.read_spec(project_id)
+
+        if isinstance(draft, dict):
+            # apply numeric answers to parameters (by parameter name or by question id)
+            qmap = {q.get("id"): q for q in pending_q if isinstance(q, dict)}
+            spec = copy.deepcopy(draft)
+
+            applied = 0
+            for key, raw_val in answers.items():
+                param_name = key
+                if key in qmap and qmap[key].get("parameter"):
+                    param_name = qmap[key]["parameter"]
+                elif key not in {p["name"] for p in spec.get("parameters", [])} and qmap.get(key) is None:
+                    raise KeyError(f"unknown confirmation target {key!r}")
+                if param_name not in {p["name"] for p in spec.get("parameters", [])}:
+                    continue
+                value = raw_val
+                if isinstance(raw_val, dict):
+                    value = raw_val.get("value")
+                if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+                    raise ValueError(f"answer for {param_name!r} must be numeric, got {raw_val!r}")
+                try:
+                    spec = confirm_parameter(
+                        spec, param_name, value if value is not None else None, answer="confirmed by user"
+                    )
+                except SpecValidationError as exc:
+                    code = exc.error_codes[0] if exc.error_codes else "SPEC_INVALID"
+                    raise AgentError(f"confirmation rejected: {exc}", code=code) from None
+                applied += 1
+            if applied == 0 and answers:
+                raise KeyError(f"no answer matched a parameter: {sorted(answers)}")
+            structural, sem = validate_spec(spec)
+            if structural or not sem.ok:
+                issues = [{"code": "SCHEMA_INVALID", "message": m, "path": "$", "severity": "error"} for m in structural]
+                issues.extend(e.to_dict() for e in sem.errors)
+                raise AgentError(
+                    "confirmation produced an invalid PartSpec: " + ", ".join(i["code"] for i in issues),
+                    code=issues[0]["code"] if issues else "SPEC_INVALID",
+                )
+            self.store.write_spec(project_id, spec)
+            if sem.blocks_codegen:
+                remaining = self._derive_questions_from_spec(spec)[: self.max_clarify_questions]
+                self._transition(AgentState.CLARIFYING.value, "some critical ai_default parameters are still unconfirmed")
+                self._store_agent(project_id, state=AgentState.CLARIFYING.value, pending_questions=remaining, draft_spec=spec)
+                return self._result(
+                    project_id, state=AgentState.CLARIFYING.value, outcome="clarifying", spec=spec, questions=remaining
+                )
+            self._transition(AgentState.SPEC_READY.value, "user confirmed clarification; PartSpec codegen-ready")
+            self._store_agent(project_id, state=AgentState.SPEC_READY.value, pending_questions=[], draft_spec=spec)
+            if not generate:
+                return self._result(project_id, state=AgentState.SPEC_READY.value, outcome=None, spec=spec)
+            return self._generate_and_check(project_id, spec)
+
+        # no spec draft: re-run clarify/spec with the user's answers appended to history
+        hist = list(agent.get("pending_history") or [])
+        text = str(agent.get("pending_text") or "")
+        if pending_q:
+            hist.append({"role": "assistant", "content": "【追问】\n" + "\n".join(f"{q.get('id')}: {q.get('question')}" for q in pending_q)})
+        if answers:
+            hist.append(
+                {
+                    "role": "user",
+                    "content": "【用户回答】\n" + "\n".join(f"- {k}: {v}" for k, v in answers.items()),
+                }
+            )
+        self._transition(AgentState.CLARIFYING.value, "user answered clarification; re-running clarify/spec")
+        res = self._call_json(
+            build_clarify_messages(text, max_questions=self.max_clarify_questions, history=hist),
+            step="clarify_spec",
+        )
+        return self._handle_clarify_payload(project_id, text, res.value, hist)
+
+    # ------------------------------------------------------------------
+    # codegen -> sandbox -> C1-C5 -> repair loop (<=3) -> PREVIEW_READY / NEEDS_HUMAN
+    # ------------------------------------------------------------------
+    def _generate_and_check(self, project_id: str, spec: dict[str, Any]) -> AgentRunResult:
+        # ---- CodeGen LLM call ------------------------------------------------
+        gen_res = self._call_json(build_codegen_messages(spec), step="codegen")
+        script = self._extract_script(gen_res.value)
+        self._transition(AgentState.GENERATED.value, "codegen script received (Spec-First gate passed)")
+
+        repair_round = 0
+        rounds_history: list[dict[str, Any]] = []
+        pending_record: dict[str, Any] | None = None
+        attempts: list[dict[str, Any]] = []
+
+        while True:
+            version = self.store.next_version(project_id)
+            self._transition(AgentState.EXECUTED.value, f"sandbox run for v{version} (round {repair_round})")
+            adir = tempfile.mkdtemp(prefix="ais-agent-run-")
+            run = run_part(
+                spec,
+                script,
+                artifact_dir=adir,
+                adapter=self.adapter,
+                sandbox_config=self.sandbox_config,
+                analytic_volume=self.analytic_volume,
+            )
+            build_ok = bool(run.build.get("ok"))
+            checks = list(run.checks or [])
+            gate_fail = [c for c in checks if c.get("severity") == "gate" and c.get("status") == "fail"]
+            passed = bool(run.passed)
+            measure_compact = _compact_measure(run.measurement)
+            script_sha = _sha256(script)
+            error_code = None if passed else (run.build.get("error_code") if not build_ok else "CHECK_FAILED")
+            self._transition(
+                AgentState.CHECKED.value,
+                f"v{version} evaluated: passed={passed} gate_fail={[c.get('id') for c in gate_fail]}"
+                + ("" if build_ok else f" build_error={run.build.get('error_code')}"),
+            )
+
+            attempt_meta: dict[str, Any] = {
+                "version": version,
+                "round": repair_round,
+                "passed": passed,
+                "script_sha256": script_sha,
+                "gate_fail_ids": [c.get("id") for c in gate_fail],
+                "build_ok": build_ok,
+                "error_code": error_code,
+                "measurement": measure_compact,
+            }
+            attempts.append(attempt_meta)
+
+            if passed:
+                if pending_record is not None:
+                    pending_record.update(
+                        {
+                            "version_after": version,
+                            "measurement_after": measure_compact,
+                            "script_sha256_after": script_sha,
+                            "passed_after": True,
+                        }
+                    )
+                    rounds_history.append(copy.deepcopy(pending_record))
+                    pending_record = None
+                repair_doc = self._repair_doc(version, repair_round, rounds_history, script_sha, passed_after=True)
+                outcome = "first_pass" if repair_round == 0 else "post_repair"
+                version_meta = {
+                    "version": version,
+                    "created_at": time.time(),
+                    "status": "preview_ready",
+                    "outcome": outcome,
+                    "passed": True,
+                    "repair_round": repair_round,
+                    "llm_calls": self.llm_calls,
+                    "json_repair_attempts": self._total_json_repair_attempts(),
+                    "source": "llm",
+                    "script_sha256": script_sha,
+                    "spec_sha256": _sha256(json.dumps(spec, sort_keys=True, ensure_ascii=False)),
+                    "gate_fail_ids": [],
+                    "error_code": None,
+                    "prompt_version": PROMPT_VERSION,
+                    "parent_version": version - 1 if version > 1 else None,
+                }
+                self.store.save_version(
+                    project_id,
+                    version,
+                    spec=spec,
+                    script=script,
+                    artifacts={"step": run.build.get("step_path"), "stl": run.build.get("stl_path")},
+                    measure=run.measurement,
+                    checks=checks,
+                    repair_log=repair_doc,
+                    version_meta=version_meta,
+                    advance_current=True,
+                )
+                self.store.update_project(
+                    project_id,
+                    state=AgentState.PREVIEW_READY.value,
+                    current_version=version,
+                    last_good_version=version,
+                )
+                self._store_agent(
+                    project_id,
+                    state=AgentState.PREVIEW_READY.value,
+                    pending_questions=[],
+                    pending_text=None,
+                    pending_history=[],
+                    draft_spec=spec,
+                    last_run={
+                        "state": AgentState.PREVIEW_READY.value,
+                        "outcome": outcome,
+                        "version": version,
+                        "passed": True,
+                        "repair_rounds": repair_round,
+                        "llm_calls": self.llm_calls,
+                        "json_repair_attempts": self._total_json_repair_attempts(),
+                    },
+                )
+                self._transition(AgentState.PREVIEW_READY.value, f"all hard gates passed ({outcome})")
+                return self._result(
+                    project_id,
+                    state=AgentState.PREVIEW_READY.value,
+                    outcome=outcome,
+                    version=version,
+                    passed=True,
+                    repair_rounds=repair_round,
+                    spec=spec,
+                    script=script,
+                    checks=checks,
+                    measurement=run.measurement,
+                    build=run.build,
+                    repair_log=rounds_history,
+                    versions=attempts,
+                )
+
+            # ---- failed attempt ------------------------------------------
+            failed_list = _failed_items(run, gate_fail)
+            failure_reason = _failure_reason(run, gate_fail, error_code)
+            if pending_record is not None:
+                pending_record.update(
+                    {
+                        "version_after": version,
+                        "measurement_after": measure_compact,
+                        "script_sha256_after": script_sha,
+                        "passed_after": False,
+                    }
+                )
+                rounds_history.append(copy.deepcopy(pending_record))
+                pending_record = None
+            repair_doc = self._repair_doc(version, repair_round, rounds_history, script_sha, passed_after=False)
+            exhausted = repair_round >= self.max_repair
+            version_meta = {
+                "version": version,
+                "created_at": time.time(),
+                "status": "needs_human" if exhausted else "failed",
+                "outcome": "needs_human" if exhausted else "repairing",
+                "passed": False,
+                "repair_round": repair_round,
+                "llm_calls": self.llm_calls,
+                "json_repair_attempts": self._total_json_repair_attempts(),
+                "source": "llm",
+                "script_sha256": script_sha,
+                "gate_fail_ids": [c.get("id") for c in gate_fail],
+                "error_code": error_code,
+                "failure_reason": failure_reason,
+                "prompt_version": PROMPT_VERSION,
+                "parent_version": version - 1 if version > 1 else None,
+            }
+            self.store.save_version(
+                project_id,
+                version,
+                spec=spec,
+                script=script,
+                artifacts={"step": run.build.get("step_path"), "stl": run.build.get("stl_path")},
+                measure=run.measurement,
+                checks=checks,
+                repair_log=repair_doc,
+                version_meta=version_meta,
+                advance_current=False,  # keep the last usable version current
+            )
+
+            if exhausted:
+                self._transition(
+                    AgentState.NEEDS_HUMAN.value,
+                    f"{self.max_repair} repair rounds exhausted at v{version}; last usable version preserved",
+                )
+                self._store_agent(
+                    project_id,
+                    state=AgentState.NEEDS_HUMAN.value,
+                    pending_questions=[],
+                    pending_text=None,
+                    pending_history=[],
+                    draft_spec=spec,
+                    last_run={
+                        "state": AgentState.NEEDS_HUMAN.value,
+                        "outcome": "needs_human",
+                        "version": version,
+                        "passed": False,
+                        "repair_rounds": repair_round,
+                        "llm_calls": self.llm_calls,
+                        "json_repair_attempts": self._total_json_repair_attempts(),
+                        "failed": sanitize_failed(failed_list),
+                    },
+                )
+                return self._result(
+                    project_id,
+                    state=AgentState.NEEDS_HUMAN.value,
+                    outcome="needs_human",
+                    version=version,
+                    passed=False,
+                    repair_rounds=repair_round,
+                    spec=spec,
+                    script=script,
+                    checks=checks,
+                    measurement=run.measurement,
+                    build=run.build,
+                    repair_log=rounds_history,
+                    versions=attempts,
+                    error_code=error_code,
+                    error_message=failure_reason,
+                )
+
+            # ---- REPAIRING (<= MAX_REPAIR) --------------------------------
+            repair_round += 1
+            self._transition(
+                AgentState.REPAIRING.value, f"repair round {repair_round}/{self.max_repair}: failed={[c.get('id') for c in gate_fail]}"
+            )
+            excerpt = traceback_excerpt(run.build.get("traceback_excerpt") or "", 20) if not build_ok else ""
+            rep_res = self._call_json(
+                build_repair_messages(
+                    spec,
+                    script,
+                    failed_list,
+                    traceback_excerpt_text=excerpt,
+                    round_no=repair_round,
+                    max_rounds=self.max_repair,
+                ),
+                step=f"repair_{repair_round}",
+            )
+            new_script = self._extract_script(rep_res.value)
+            fix_summary = rep_res.value.get("fix_summary") if isinstance(rep_res.value, dict) else None
+            pending_record = {
+                "round": repair_round,
+                "version_before": version,
+                "version_after": None,
+                "failed": sanitize_failed(failed_list),
+                "failure_reason": failure_reason,
+                "error_code": error_code,
+                "traceback_excerpt": excerpt,
+                "script_sha256_before": script_sha,
+                "script_sha256_after": _sha256(new_script),
+                "measurement_before": measure_compact,
+                "measurement_after": None,
+                "passed_after": None,
+                "fix_summary": fix_summary,
+                "json_repair_attempts": rep_res.record.json_repair_attempts,
+            }
+            script = new_script
+            self._transition(AgentState.GENERATED.value, f"repair round {repair_round} returned a new script")
+            # loop continues -> GENERATED -> EXECUTED -> CHECKED
+
+    # ------------------------------------------------------------------
+    # public API: 0-LLM parameter edit recompute -> new version
+    # ------------------------------------------------------------------
+    def edit_params(self, project_id: str, edits: dict[str, Any]) -> AgentRunResult:
+        if not self.store.project_exists(project_id):
+            raise FileNotFoundError(f"project {project_id} does not exist")
+        self._reset_request()
+        meta = self.store.load_project(project_id)
+        cur = int(meta.get("current_version", 0))
+        if cur < 1 or not self.store.version_exists(project_id, cur):
+            raise AgentStateError(
+                f"project {project_id} has no preview-ready version to edit; run generate first",
+                code="NO_USABLE_VERSION",
+            )
+        if not isinstance(edits, dict) or not edits:
+            raise SpecEditError("edits must be a non-empty object of {parameter: number}")
+        view = self.store.version_view(project_id, cur)
+        spec = view["spec"]
+        script = view["script"]
+        self.state = str(meta.get("state") or AgentState.PREVIEW_READY.value)
+        self._transition("PARAM_EDIT", f"0-LLM parameter edit from v{cur}: {sorted(edits)}")
+
+        adir = tempfile.mkdtemp(prefix="ais-agent-param-")
+        # apply_parameter_edits (inside recompute_with_edits) runs BEFORE any sandbox call:
+        # out-of-range / HOLE_OUT_OF_BOUNDS / HOLE_OVERLAP / FILLET_TOO_LARGE raise SpecEditError.
+        run = recompute_with_edits(
+            spec,
+            script,
+            edits,
+            artifact_dir=adir,
+            sandbox_config=self.sandbox_config,
+            adapter=self.adapter,
+            analytic_volume=self.analytic_volume,
+        )
+        new_spec = run.spec
+        version = self.store.next_version(project_id)
+        self._transition(AgentState.EXECUTED.value, f"sandbox recompute for v{version} (0 LLM calls)")
+        self._transition(AgentState.CHECKED.value, f"v{version} evaluated: passed={run.passed}")
+
+        checks = list(run.checks or [])
+        gate_fail = [c for c in checks if c.get("severity") == "gate" and c.get("status") == "fail"]
+        script_sha = _sha256(script)
+        passed = bool(run.passed)
+        repair_doc = {
+            "version": version,
+            "round": 0,
+            "rounds": [],
+            "failed": [],
+            "failure_reason": None,
+            "error_code": None if passed else (run.build.get("error_code") if not run.build.get("ok") else "CHECK_FAILED"),
+            "traceback_excerpt": traceback_excerpt(run.build.get("traceback_excerpt") or "", 20) if not run.build.get("ok") else "",
+            "script_sha256_before": script_sha,
+            "script_sha256_after": script_sha,
+            "measurement_before": _compact_measure(view.get("measure")),
+            "measurement_after": _compact_measure(run.measurement),
+            "passed_after": passed,
+            "source": "param_edit",
+            "edits_applied": dict(edits),
+        }
+        version_meta = {
+            "version": version,
+            "created_at": time.time(),
+            "status": "preview_ready" if passed else "needs_human",
+            "outcome": "param_edit",
+            "passed": passed,
+            "repair_round": 0,
+            "llm_calls": 0,
+            "json_repair_attempts": 0,
+            "source": "param_edit",
+            "parent_version": cur,
+            "edits_applied": dict(edits),
+            "script_sha256": script_sha,
+            "gate_fail_ids": [c.get("id") for c in gate_fail],
+            "error_code": repair_doc["error_code"],
+            "prompt_version": PROMPT_VERSION,
+        }
+        self.store.save_version(
+            project_id,
+            version,
+            spec=new_spec,
+            script=script,
+            artifacts={"step": run.build.get("step_path"), "stl": run.build.get("stl_path")},
+            measure=run.measurement,
+            checks=checks,
+            repair_log=repair_doc,
+            version_meta=version_meta,
+            advance_current=passed,
+        )
+        new_state = AgentState.PREVIEW_READY.value if passed else AgentState.NEEDS_HUMAN.value
+        fields: dict[str, Any] = {"state": new_state}
+        if passed:
+            fields["current_version"] = version
+            fields["last_good_version"] = version
+        self.store.update_project(project_id, **fields)
+        self._store_agent(
+            project_id,
+            state=new_state,
+            last_run={
+                "state": new_state,
+                "outcome": "param_edit",
+                "version": version,
+                "passed": passed,
+                "repair_rounds": 0,
+                "llm_calls": 0,
+                "json_repair_attempts": 0,
+                "edits_applied": dict(edits),
+            },
+        )
+        self._transition(new_state, "0-LLM param edit recompute finished")
+        return self._result(
+            project_id,
+            state=new_state,
+            outcome="param_edit",
+            version=version,
+            passed=passed,
+            repair_rounds=0,
+            spec=new_spec,
+            script=script,
+            checks=checks,
+            measurement=run.measurement,
+            build=run.build,
+            repair_log=[repair_doc],
+            versions=[
+                {
+                    "version": version,
+                    "round": 0,
+                    "passed": passed,
+                    "script_sha256": script_sha,
+                    "gate_fail_ids": [c.get("id") for c in gate_fail],
+                    "edits_applied": dict(edits),
+                }
+            ],
+            error_code=None if passed else repair_doc["error_code"],
+        )
+
+    # ------------------------------------------------------------------
+    # helpers
+    # ------------------------------------------------------------------
+    def _normalize_questions(self, questions: Any) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if not isinstance(questions, list):
+            return out
+        for i, q in enumerate(questions[: self.max_clarify_questions]):
+            if isinstance(q, dict):
+                out.append(
+                    {
+                        "id": str(q.get("id") or f"Q{i + 1}"),
+                        "parameter": q.get("parameter") or q.get("target_id"),
+                        "question": str(q.get("question") or ""),
+                        "suggested_value": q.get("suggested_value", q.get("value")),
+                        "unit": q.get("unit") or "mm",
+                    }
+                )
+            elif isinstance(q, str):
+                out.append(
+                    {"id": f"Q{i + 1}", "parameter": None, "question": q, "suggested_value": None, "unit": "mm"}
+                )
+        return out
+
+    def _derive_questions_from_spec(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
+        pmap = {p["name"]: p for p in spec.get("parameters", []) if isinstance(p, dict) and "name" in p}
+        out: list[dict[str, Any]] = []
+        for q in spec.get("open_questions", []):
+            if q.get("status") != "open" or not q.get("blocking"):
+                continue
+            if q.get("target_kind") != "parameter":
+                continue
+            p = pmap.get(q.get("target_id"))
+            out.append(
+                {
+                    "id": q.get("id") or f"Q{len(out) + 1}",
+                    "parameter": q.get("target_id"),
+                    "question": q.get("question") or f"请确认参数 {q.get('target_id')} 的取值",
+                    "suggested_value": p.get("value") if p else None,
+                    "unit": p.get("unit", "mm") if p else "mm",
+                }
+            )
+        return out
+
+    def _extract_script(self, value: Any) -> str:
+        if not isinstance(value, dict) or not isinstance(value.get("script"), str) or not value["script"].strip():
+            raise AgentLLMContractError("LLM response JSON must contain a non-empty string field 'script'")
+        return value["script"]
+
+    def _repair_doc(
+        self,
+        version: int,
+        round_no: int,
+        rounds_history: list[dict[str, Any]],
+        script_sha: str,
+        passed_after: bool | None = None,
+    ) -> dict[str, Any]:
+        doc: dict[str, Any] = {
+            "version": version,
+            "round": round_no,
+            "rounds": copy.deepcopy(rounds_history),
+            "failed": [],
+            "failure_reason": None,
+            "error_code": None,
+            "traceback_excerpt": "",
+            "script_sha256_before": None,
+            "script_sha256_after": script_sha,
+            "measurement_before": None,
+            "measurement_after": None,
+            "passed_after": passed_after,
+        }
+        if rounds_history:
+            last = rounds_history[-1]
+            for k in (
+                "failed",
+                "failure_reason",
+                "error_code",
+                "traceback_excerpt",
+                "script_sha256_before",
+                "script_sha256_after",
+                "measurement_before",
+                "measurement_after",
+                "passed_after",
+            ):
+                doc[k] = copy.deepcopy(last.get(k))
+        return doc
+
+    def _store_agent(self, project_id: str, **fields: Any) -> None:
+        meta = self.store.load_project(project_id)
+        agent = dict(meta.get("agent") or {})
+        agent.update(fields)
+        updates: dict[str, Any] = {"agent": agent}
+        if "state" in fields:
+            updates["state"] = fields["state"]
+        self.store.update_project(project_id, **updates)
+
+    def _record_error(self, project_id: str, code: str, message: str) -> None:
+        try:
+            meta = self.store.load_project(project_id)
+            agent = dict(meta.get("agent") or {})
+            agent["last_error"] = {"code": code, "message": message[:500], "ts": time.time()}
+            self.store.update_project(project_id, agent=agent)
+        except Exception:  # pragma: no cover - best effort
+            pass
+
+    def _result(self, project_id: str, **kw: Any) -> AgentRunResult:
+        base = dict(
+            project_id=project_id,
+            state=self.state,
+            outcome=None,
+            llm_calls=self.llm_calls,
+            json_repair_attempts=self._total_json_repair_attempts(),
+            state_history=list(self.state_history),
+            contract_records=list(self.contract_records),
+            prompt_version=PROMPT_VERSION,
+            prompt_hashes=prompt_hashes(),
+        )
+        base.update(kw)
+        base["state"] = kw.get("state", self.state)
+        return AgentRunResult(**base)
+
+
+__all__ = [
+    "AgentConfigError",
+    "AgentError",
+    "AgentLLMContractError",
+    "AgentRunResult",
+    "AgentState",
+    "AgentStateError",
+    "JSON_CALL_MAX_ATTEMPTS",
+    "LLMBudgetExceeded",
+    "MAX_CLARIFY_QUESTIONS",
+    "MAX_LLM_CALLS",
+    "MAX_REPAIR",
+    "SingleAgentOrchestrator",
+]

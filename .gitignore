@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+
+# Local data / generated CAD artifacts
+data/
+*.step
+*.stp
+*.stl
+*.3mf
+*.glb
+*.gltf
+*.dxf
+*.obj
+*.png
+*.jpg
+!docs/**/*.png
+!docs/**/*.svg
+
+# Secrets & local config
+.env
+.env.local
+.env.*.local
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Logs
+*.log

@@ -1,0 +1,52 @@
+# syntax=docker/dockerfile:1.7
+# AI Design Studio — kernel-level sandbox image (Phase 1 M5 prep; docs/ARCHITECTURE.md §5.0/§5.6)
+#
+# Purpose: run only `ais/sandbox/runner.py` as a NON-ROOT user inside a container that the
+# caller starts with `--network=none --read-only` (kernel-level S2 network deny + S3
+# read-only rootfs; only the per-task workdir mount is writable). The reference
+# `docker run` command lives in docker/README.md.
+#
+# NOT built or executed in the M5-prep sandbox (no Docker there). Structure/syntax is
+# checked by tests/unit/test_ci_and_scripts.py; building/running is a CI/host step.
+#
+# Build: docker build -f docker/Dockerfile.sandbox -t ais-sandbox:0.15 .
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONNOUSERSITE=1 \
+    TMPDIR=/work \
+    TEMP=/work \
+    TMP=/work \
+    HOME=/work \
+    XDG_CACHE_HOME=/work
+
+# Unprivileged numeric user (UID/GID 10001, non-root, no login shell, no home dir).
+RUN groupadd --gid 10001 sandbox \
+ && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /work --shell /usr/sbin/nologin sandbox \
+ && mkdir -p /app /work \
+ && chown root:root /app /work \
+ && chmod 0755 /app /work
+
+WORKDIR /app
+
+# Same pinned engine closure as pyproject.toml (build123d 0.15.* + nanocct 8.0.*).
+# Only what the sandbox runner needs is installed; no web server, no LLM client.
+COPY pyproject.toml LICENSE ./
+COPY ais/sandbox/runner.py ais/sandbox/static_check.py ./ais/sandbox/
+RUN pip install --no-cache-dir \
+      "build123d==0.15.*" \
+      "nanocct==8.0.*" \
+      "trimesh>=5.2,<6" \
+      "numpy>=2" \
+ && python -c "import build123d; print('sandbox engine ready')" \
+ && chmod -R a+rX /app
+
+# Runtime is strictly non-root (numeric uid/gid).
+USER 10001:10001
+
+# Entrypoint = restricted child runner (python -I -B so no user site / no bytecode writes).
+# Arguments are passed by the docker run command in docker/README.md.
+ENTRYPOINT ["python", "-I", "-B", "/app/ais/sandbox/runner.py"]

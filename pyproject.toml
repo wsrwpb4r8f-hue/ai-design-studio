@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-design-studio"
+version = "0.1.0"
+description = "Open-source, local-first AI CAD studio: PartSpec -> build123d -> sandboxed STEP/STL -> deterministic C1-C5 self-check"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+authors = [{ name = "AI Design Studio contributors" }]
+keywords = ["cad", "build123d", "step", "parametric", "agent"]
+classifiers = [
+  "Programming Language :: Python :: 3.12",
+  "Operating System :: OS Independent",
+]
+
+dependencies = [
+  "build123d==0.15.*",
+  "nanocct==8.0.*",
+  "trimesh>=5.2,<6",
+  "numpy>=2",
+  "fastapi>=0.110",
+  "uvicorn>=0.30",
+  "pydantic>=2",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+ais = "ais.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ais*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+  "slow: tests that involve build123d / OCCT or sandbox subprocesses",
+]

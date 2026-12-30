@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "part_type": "bracket",
+  "title": "L 形支架",
+  "summary": "底板 80×50×8 mm + 竖板 80×8×52 mm（总高 60 mm）；底板 2×Ø5 通孔 (x=20/60, y=25)；竖板 2×Ø5 通孔 (x=20/60, z=35)",
+  "parameters": [
+    {"name": "length", "value": 80, "unit": "mm", "min": 10, "max": 500, "description": "底板与竖板长度 X", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "base_width", "value": 50, "unit": "mm", "min": 10, "max": 500, "description": "底板宽度 Y", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "base_thickness", "value": 8, "unit": "mm", "min": 1, "max": 100, "description": "底板厚度 Z", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "total_height", "value": 60, "unit": "mm", "min": 2, "max": 500, "description": "支架总高 Z", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "plate_thickness", "value": 8, "unit": "mm", "min": 1, "max": 100, "description": "竖板厚度 Y", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_d", "value": 5, "unit": "mm", "min": 1, "max": 30, "description": "通孔直径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_x1", "value": 20, "unit": "mm", "min": 0, "max": 80, "description": "第一列孔 X 坐标", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_x2", "value": 60, "unit": "mm", "min": 0, "max": 80, "description": "第二列孔 X 坐标", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_y", "value": 25, "unit": "mm", "min": 0, "max": 50, "description": "底板孔 Y 坐标", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "upper_hole_z", "value": 35, "unit": "mm", "min": 0, "max": 60, "description": "竖板孔中心高度 Z", "source": "user", "confirmed": true, "criticality": "critical"}
+  ],
+  "constraints": [
+    {"id": "min_wall", "kind": "min_wall", "value": 1.0, "unit": "mm", "source": "ai_default", "confirmed": false}
+  ],
+  "features": [
+    {"id": "F1", "type": "box", "params": {"length": {"param": "length"}, "width": {"param": "base_width"}, "height": {"param": "base_thickness"}}},
+    {"id": "F2", "type": "box", "params": {"length": {"param": "length"}, "width": {"param": "plate_thickness"}, "height": {"param": "total_height"}}},
+    {"id": "F3", "type": "through_hole", "params": {"diameter": {"param": "hole_d"}}, "positions": {"kind": "explicit_xy", "points": [{"x": {"param": "hole_x1"}, "y": {"param": "hole_y"}}, {"x": {"param": "hole_x2"}, "y": {"param": "hole_y"}}]}},
+    {"id": "F4", "type": "through_hole", "params": {"diameter": {"param": "hole_d"}}, "axis": "y", "positions": {"kind": "explicit_xy", "points": [{"x": {"param": "hole_x1"}, "y": {"param": "upper_hole_z"}}, {"x": {"param": "hole_x2"}, "y": {"param": "upper_hole_z"}}]}}
+  ],
+  "assumptions": [
+    {"id": "A1", "text": "未指定最小壁厚要求，采用默认 min_wall=1.0 mm（次要默认约束，留痕不阻塞）", "source": "ai_default", "affects": ["min_wall"]}
+  ],
+  "open_questions": []
+}

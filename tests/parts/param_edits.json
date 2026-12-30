@@ -1,0 +1,46 @@
+{
+  "version": "m5-v1",
+  "note": "Deterministic 0-LLM parameter-edit groups for the public 10 parts (2 groups per part, 20 total). Aligned with docs/ROADMAP.md §3.6 (parametric edit test, scored separately). Every edited PartSpec must pass structural + semantic validation (S1-S12) BEFORE the sandbox runs, and the recomputed geometry must pass C1-C5 hard gates within 0.01 mm with 0 LLM calls.",
+  "parts": {
+    "P01": [
+      {"id": "P01-E1", "category": "hole_diameter", "label": "hole_d 6 → 8", "edits": {"hole_d": 8}},
+      {"id": "P01-E2", "category": "length", "label": "length 100 → 120", "edits": {"length": 120}}
+    ],
+    "P02": [
+      {"id": "P02-E1", "category": "hole_diameter", "label": "hole_d 5 → 6", "edits": {"hole_d": 6}},
+      {"id": "P02-E2", "category": "length", "label": "length 80 → 90", "edits": {"length": 90}}
+    ],
+    "P03": [
+      {"id": "P03-E1", "category": "bolt_circle", "label": "bolt_pcd 90 → 96", "edits": {"bolt_pcd": 96}},
+      {"id": "P03-E2", "category": "thickness", "label": "thickness 12 → 16", "edits": {"thickness": 16}}
+    ],
+    "P04": [
+      {"id": "P04-E1", "category": "wall_thickness", "label": "wall_thickness 3 → 4", "edits": {"wall_thickness": 4}},
+      {"id": "P04-E2", "category": "hole_diameter", "label": "hole_d 4 → 6", "edits": {"hole_d": 6}}
+    ],
+    "P05": [
+      {"id": "P05-E1", "category": "diameter", "label": "middle_d 20 → 24", "edits": {"middle_d": 24}},
+      {"id": "P05-E2", "category": "length", "label": "total_length 100 → 120", "edits": {"total_length": 120}}
+    ],
+    "P06": [
+      {"id": "P06-E1", "category": "diameter", "label": "outer_d 80 → 90", "edits": {"outer_d": 90}},
+      {"id": "P06-E2", "category": "hole_diameter", "label": "bolt_d 8 → 10", "edits": {"bolt_d": 10}}
+    ],
+    "P07": [
+      {"id": "P07-E1", "category": "diameter", "label": "flange_d 45 → 50", "edits": {"flange_d": 50}},
+      {"id": "P07-E2", "category": "bore_diameter", "label": "bore_d 18 → 16", "edits": {"bore_d": 16}}
+    ],
+    "P08": [
+      {"id": "P08-E1", "category": "slot", "label": "slot_length 20 → 24", "edits": {"slot_length": 24}},
+      {"id": "P08-E2", "category": "hole_diameter", "label": "hole_d 6 → 8", "edits": {"hole_d": 8}}
+    ],
+    "P09": [
+      {"id": "P09-E1", "category": "fin_height", "label": "fin_height 20 → 26", "edits": {"fin_height": 26}},
+      {"id": "P09-E2", "category": "length", "label": "base_length 60 → 70", "edits": {"base_length": 70}}
+    ],
+    "P10": [
+      {"id": "P10-E1", "category": "counterbore_diameter", "label": "counterbore_d 11 → 12", "edits": {"counterbore_d": 12}},
+      {"id": "P10-E2", "category": "thickness", "label": "thickness 10 → 14", "edits": {"thickness": 14}}
+    ]
+  }
+}

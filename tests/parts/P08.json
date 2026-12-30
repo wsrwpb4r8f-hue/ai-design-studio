@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0",
+  "part_type": "bridge_block",
+  "title": "带槽桥接块",
+  "summary": "80×40×20 mm 桥接块，正中间 20×20 mm 方形通槽（上下贯穿），4×Ø6 通孔位于 (10,10)(70,10)(10,30)(70,30)",
+  "parameters": [
+    {"name": "length", "value": 80, "unit": "mm", "min": 10, "max": 500, "description": "块长 X", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "width", "value": 40, "unit": "mm", "min": 10, "max": 500, "description": "块宽 Y", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "height", "value": 20, "unit": "mm", "min": 1, "max": 300, "description": "块高 Z", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "slot_length", "value": 20, "unit": "mm", "min": 1, "max": 200, "description": "中心方形通槽沿 X 边长", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "slot_width", "value": 20, "unit": "mm", "min": 1, "max": 200, "description": "中心方形通槽沿 Y 边长", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_d", "value": 6, "unit": "mm", "min": 1, "max": 30, "description": "四角通孔直径", "source": "user", "confirmed": true, "criticality": "critical"}
+  ],
+  "constraints": [
+    {"id": "min_wall", "kind": "min_wall", "value": 1.0, "unit": "mm", "source": "ai_default", "confirmed": false}
+  ],
+  "features": [
+    {"id": "F1", "type": "box", "params": {"length": {"param": "length"}, "width": {"param": "width"}, "height": {"param": "height"}}},
+    {"id": "F2", "type": "through_slot", "params": {"length": {"param": "slot_length"}, "width": {"param": "slot_width"}}, "positions": {"kind": "explicit_xy", "points": [{"x": {"literal": 40}, "y": {"literal": 20}}]}},
+    {"id": "F3", "type": "through_hole", "params": {"diameter": {"param": "hole_d"}}, "positions": {"kind": "explicit_xy", "points": [{"x": {"literal": 10}, "y": {"literal": 10}}, {"x": {"literal": 70}, "y": {"literal": 10}}, {"x": {"literal": 10}, "y": {"literal": 30}}, {"x": {"literal": 70}, "y": {"literal": 30}}]}}
+  ],
+  "assumptions": [
+    {"id": "A1", "text": "未指定最小壁厚要求，采用默认 min_wall=1.0 mm（次要默认约束，留痕不阻塞）", "source": "ai_default", "affects": ["min_wall"]},
+    {"id": "A2", "text": "方形通槽位于板中心 (40,20)，上下贯穿；孔坐标相对包围盒最小角（原点）", "source": "ai_default", "affects": ["F2", "F3"]}
+  ],
+  "open_questions": []
+}
