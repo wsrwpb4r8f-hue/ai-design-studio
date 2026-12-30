@@ -31,8 +31,9 @@ What the spike verifies on Windows:
      internetClient, no privateNetworkClientServer) + negative probes:
        - DNS resolution `socket.getaddrinfo("example.com", 80)` → denied
        - localhost loopback `127.0.0.1` and `::1` connect to a REAL listening
-         socket in the parent → denied with WSAEACCES (winerror 10013);
-         a plain connection-refused or a successful connect is NOT blocked
+         socket in the parent → denied (WSAEACCES winerror 10013, or a connect
+         timeout because the isolation filter drops the SYN); a plain
+         connection-refused (10061) or a successful connect is NOT blocked
        - spawning a child process (`subprocess.Popen` / `os.system`) → denied
      The child is launched with a full ``STARTUPINFOEXW`` attribute list
      (``PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`` with CapabilityCount=0)
@@ -116,7 +117,7 @@ def plan() -> dict[str, Any]:
             "venv_acl": "package SID granted FILE_GENERIC_READ|FILE_GENERIC_EXECUTE only (RX), AFTER hardlink detection",
             "temp_redirect": ["TEMP", "TMP", "LOCALAPPDATA", "USERPROFILE", "XDG_CACHE_HOME", "PIP_CACHE_DIR"],
             "startupinfo": "STARTUPINFOEXW + PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES (CapabilityCount=0)",
-            "loopback_probe": "child connects to real listening 127.0.0.1/::1 sockets in the parent; blocked only on winerror 10013 (WSAEACCES)",
+            "loopback_probe": "child connects to real listening 127.0.0.1/::1 sockets in the parent; blocked on WSAEACCES (winerror 10013) or connect timeout (SYN dropped); refused/connected = NOT blocked",
         },
         "negative_tests": ["dns_getaddrinfo", "localhost_ipv4", "localhost_ipv6", "spawn_child_process", "wall_clock_kill"],
     }
@@ -349,8 +350,10 @@ else:
         res["dns_winerror"] = getattr(exc, "winerror", None)
 
     # negative 2: localhost loopback IPv4 + IPv6 against REAL listening sockets
-    # in the parent. Only WSAEACCES (winerror 10013) counts as blocked; a
-    # connection-refused error or a successful connect is reported as NOT blocked.
+    # in the parent. Blocked = WSAEACCES (winerror 10013) OR a connect timeout
+    # (the AppContainer WFP filter drops the SYN, so no RST arrives). A
+    # connection-refused error (winerror 10061) or a successful connect is
+    # reported as NOT blocked, with the actual error/winerror preserved.
     def _loopback(key, family, host, port):
         if not port:
             res[key] = None
@@ -363,11 +366,19 @@ else:
             res[key] = False
             res[key + "_connected"] = True
             res[key + "_winerror"] = 0
+            res[key + "_blocked_reason"] = "connected"
         except OSError as exc:
             winerror = getattr(exc, "winerror", None)
+            is_timeout = isinstance(exc, (TimeoutError, socket.timeout)) or winerror == 10060
             res[key + "_winerror"] = winerror
             res[key + "_connected"] = False
-            res[key] = bool(winerror == 10013)
+            res[key] = bool(winerror == 10013 or is_timeout)
+            if winerror == 10013:
+                res[key + "_blocked_reason"] = "wsaeacces_10013"
+            elif is_timeout:
+                res[key + "_blocked_reason"] = "connect_timeout"
+            else:
+                res[key + "_blocked_reason"] = "other_error"
             res[key + "_error"] = f"{type(exc).__name__}: {exc}"
         finally:
             s.close()
@@ -835,9 +846,11 @@ def _windows_impl(args: argparse.Namespace) -> int:  # pragma: no cover - Window
             return {
                 "ok": blocked is True,
                 "blocked": blocked,
+                "blocked_reason": probe_res.get(key + "_blocked_reason"),
                 "winerror": probe_res.get(key + "_winerror"),
                 "connected": probe_res.get(key + "_connected"),
                 "detail": (
+                    f"blocked_reason={probe_res.get(key + '_blocked_reason')} "
                     f"winerror={probe_res.get(key + '_winerror')} connected={probe_res.get(key + '_connected')} "
                     f"{probe_res.get(key + '_error', '')}"
                 ).strip(),
