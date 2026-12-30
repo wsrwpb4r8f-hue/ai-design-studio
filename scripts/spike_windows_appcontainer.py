@@ -283,6 +283,34 @@ class SECURITY_CAPABILITIES(ctypes.Structure):
     ]
 
 
+class TRUSTEE_W(ctypes.Structure):
+    _fields_ = [
+        ("pMultipleTrustee", ctypes.c_void_p),
+        ("MultipleTrusteeOperation", ctypes.c_uint32),
+        ("TrusteeForm", ctypes.c_uint32),
+        ("TrusteeType", ctypes.c_uint32),
+        ("ptstrName", ctypes.c_void_p),
+    ]
+
+
+class EXPLICIT_ACCESS_W(ctypes.Structure):
+    _fields_ = [
+        ("grfAccessPermissions", ctypes.c_uint32),
+        ("grfAccessMode", ctypes.c_uint32),
+        ("grfInheritance", ctypes.c_uint32),
+        ("Trustee", TRUSTEE_W),
+    ]
+
+
+SE_WINDOW_OBJECT = 7
+DACL_SECURITY_INFORMATION = 0x00000004
+GENERIC_ALL = 0x10000000
+SET_ACCESS = 2
+TRUSTEE_IS_SID = 0
+TRUSTEE_IS_WELL_KNOWN_GROUP = 5
+HANDLE_FLAG_INHERIT = 0x00000001
+
+
 _CHILD_PROBE = r'''
 import json, os, socket, subprocess, sys, time, pathlib
 
@@ -364,9 +392,12 @@ out.write_text(json.dumps(res, indent=2), encoding="utf-8")
 
 def _windows_impl(args: argparse.Namespace) -> int:  # pragma: no cover - Windows CI only
     """Real Windows spike. Runs only on a CI Windows runner."""
+    import msvcrt
+
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     userenv = ctypes.WinDLL("userenv", use_last_error=True)
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
 
     # ---- 64-bit handle-safe prototypes for every Win32 call we make ----
     kernel32.CreateProcessW.argtypes = [
@@ -398,6 +429,29 @@ def _windows_impl(args: argparse.Namespace) -> int:  # pragma: no cover - Window
     kernel32.ResumeThread.restype = DWORD
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     kernel32.LocalFree.restype = ctypes.c_void_p
+    kernel32.GetExitCodeProcess.argtypes = [HANDLE, ctypes.POINTER(DWORD)]
+    kernel32.GetExitCodeProcess.restype = BOOL
+    kernel32.SetHandleInformation.argtypes = [HANDLE, DWORD, DWORD]
+    kernel32.SetHandleInformation.restype = BOOL
+    kernel32.GetCurrentThreadId.argtypes = []
+    kernel32.GetCurrentThreadId.restype = DWORD
+    user32.GetProcessWindowStation.argtypes = []
+    user32.GetProcessWindowStation.restype = HANDLE
+    user32.GetThreadDesktop.argtypes = [DWORD]
+    user32.GetThreadDesktop.restype = HANDLE
+    advapi32.GetSecurityInfo.argtypes = [
+        HANDLE, ctypes.c_int, DWORD, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.GetSecurityInfo.restype = DWORD
+    advapi32.SetEntriesInAclW.argtypes = [
+        ctypes.c_uint32, ctypes.POINTER(EXPLICIT_ACCESS_W), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.SetEntriesInAclW.restype = DWORD
+    advapi32.SetSecurityInfo.argtypes = [
+        HANDLE, ctypes.c_int, DWORD, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    advapi32.SetSecurityInfo.restype = DWORD
     advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
     advapi32.ConvertSidToStringSidW.restype = BOOL
     advapi32.FreeSid.argtypes = [ctypes.c_void_p]
@@ -463,6 +517,54 @@ def _windows_impl(args: argparse.Namespace) -> int:  # pragma: no cover - Window
         sid_str = ctypes.wstring_at(sid_str_ptr.value)
         kernel32.LocalFree(sid_str_ptr)
         report["appcontainer_sid"] = sid_str
+
+        # Non-interactive CI service sessions: an AppContainer child that loads
+        # user32.dll dies at startup with 0xC0000142 (STATUS_DLL_INIT_FAILED)
+        # unless the package SID is granted access to the current window
+        # station and desktop.
+        def grant_window_object(handle: int | None, label: str) -> dict[str, Any]:
+            if not handle:
+                return {"ok": False, "error": f"{label}: null handle"}
+            p_dacl = ctypes.c_void_p()
+            p_sd = ctypes.c_void_p()
+            err = advapi32.GetSecurityInfo(
+                handle, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, None, None,
+                ctypes.byref(p_dacl), None, ctypes.byref(p_sd),
+            )
+            if err != 0:
+                return {"ok": False, "error": f"{label}: GetSecurityInfo err={err}"}
+            new_acl = ctypes.c_void_p()
+            try:
+                ea = EXPLICIT_ACCESS_W()
+                ea.grfAccessPermissions = GENERIC_ALL
+                ea.grfAccessMode = SET_ACCESS
+                ea.grfInheritance = 0
+                ea.Trustee.pMultipleTrustee = None
+                ea.Trustee.MultipleTrusteeOperation = 0
+                ea.Trustee.TrusteeForm = TRUSTEE_IS_SID
+                ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP
+                ea.Trustee.ptstrName = sid_ptr.value
+                err = advapi32.SetEntriesInAclW(1, ctypes.byref(ea), p_dacl, ctypes.byref(new_acl))
+                if err != 0:
+                    return {"ok": False, "error": f"{label}: SetEntriesInAclW err={err}"}
+                err = advapi32.SetSecurityInfo(
+                    handle, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, None, None, new_acl, None,
+                )
+                if err != 0:
+                    return {"ok": False, "error": f"{label}: SetSecurityInfo err={err}"}
+                return {"ok": True, "detail": f"package SID granted GENERIC_ALL on {label}"}
+            finally:
+                if p_sd.value:
+                    kernel32.LocalFree(p_sd)
+                if new_acl.value:
+                    kernel32.LocalFree(new_acl)
+
+        winsta = user32.GetProcessWindowStation()
+        desk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+        report["window_object_acls"] = {
+            "winsta": grant_window_object(winsta, "window station"),
+            "desktop": grant_window_object(desk, "desktop"),
+        }
 
         def icacls_grant(path: Path, perm: str) -> bool:
             r = subprocess.run(
@@ -547,90 +649,147 @@ def _windows_impl(args: argparse.Namespace) -> int:  # pragma: no cover - Window
         }
 
         # ---- 4) run child inside AppContainer + Job, parent wall clock outside ----
-        def run_in_appcontainer(probe_args: list[str], wall_seconds: float) -> tuple[bool, bool, str]:
-            """Returns (launched, wall_clock_killed, detail)."""
-            cmdline = subprocess.list2cmdline(
-                [str(venv / "Scripts" / "python.exe"), "-I", "-B", str(workdir / "probe.py"), *probe_args]
-            )
-            cmd_buf = ctypes.create_unicode_buffer(cmdline)
-
-            # SECURITY_CAPABILITIES{ AppContainerSid, Capabilities=NULL, CapabilityCount=0, Reserved=0 }
-            sc = SECURITY_CAPABILITIES()
-            sc.AppContainerSid = sid_ptr
-            sc.Capabilities = None
-            sc.CapabilityCount = 0
-            sc.Reserved = 0
-
-            # Two-call InitializeProcThreadAttributeList: first query the byte size.
-            attr_size = SIZE_T(0)
-            kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
-            if attr_size.value == 0:
-                return False, False, f"InitializeProcThreadAttributeList(size query) failed err={ctypes.get_last_error()}"
-            attr_buf = ctypes.create_string_buffer(attr_size.value)
-            attr_buf_ptr = ctypes.cast(attr_buf, ctypes.c_void_p)
-            if not kernel32.InitializeProcThreadAttributeList(attr_buf_ptr, 1, 0, ctypes.byref(attr_size)):
-                return False, False, f"InitializeProcThreadAttributeList failed err={ctypes.get_last_error()}"
+        def run_in_appcontainer(probe_args: list[str], wall_seconds: float, tag: str) -> dict[str, Any]:
+            """Launch the child; returns launch/kill/exit-code + captured stdout/stderr."""
+            res: dict[str, Any] = {
+                "launched": False,
+                "killed": False,
+                "detail": "",
+                "exit_code": None,
+                "stdout": "",
+                "stderr": "",
+            }
+            stdout_path = workdir / f"{tag}_stdout.txt"
+            stderr_path = workdir / f"{tag}_stderr.txt"
+            out_fd = os.open(str(stdout_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+            err_fd = os.open(str(stderr_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+            out_handle = ctypes.c_void_p(msvcrt.get_osfhandle(out_fd))
+            err_handle = ctypes.c_void_p(msvcrt.get_osfhandle(err_fd))
             try:
-                if not kernel32.UpdateProcThreadAttribute(
-                    attr_buf_ptr,
-                    0,
-                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                    ctypes.cast(ctypes.byref(sc), ctypes.c_void_p),
-                    ctypes.sizeof(sc),
-                    None,
-                    None,
-                ):
-                    return False, False, f"UpdateProcThreadAttribute failed err={ctypes.get_last_error()}"
+                cmdline = subprocess.list2cmdline(
+                    [str(venv / "Scripts" / "python.exe"), "-I", "-B", str(workdir / "probe.py"), *probe_args]
+                )
+                cmd_buf = ctypes.create_unicode_buffer(cmdline)
 
-                startup = STARTUPINFOEXW()
-                startup.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
-                startup.lpAttributeList = attr_buf_ptr
-                pi = PROCESS_INFORMATION()
-                flags = (
-                    CREATE_SUSPENDED
-                    | CREATE_NEW_PROCESS_GROUP
-                    | CREATE_NO_WINDOW
-                    | EXTENDED_STARTUPINFO_PRESENT
-                    | CREATE_UNICODE_ENVIRONMENT
-                )
-                created = kernel32.CreateProcessW(
-                    None,
-                    cmd_buf,
-                    None,
-                    None,
-                    False,
-                    flags,
-                    ctypes.cast(env_block, ctypes.c_void_p),
-                    str(workdir),
-                    ctypes.byref(startup),
-                    ctypes.byref(pi),
-                )
-                if not created:
-                    return False, False, f"CreateProcessW failed err={ctypes.get_last_error()}"
+                # Make the redirected stdout/stderr handles inheritable by the child.
+                for h in (out_handle, err_handle):
+                    if not kernel32.SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT):
+                        res["detail"] = f"SetHandleInformation failed err={ctypes.get_last_error()}"
+                        return res
+
+                # SECURITY_CAPABILITIES{ AppContainerSid, Capabilities=NULL, CapabilityCount=0, Reserved=0 }
+                sc = SECURITY_CAPABILITIES()
+                sc.AppContainerSid = sid_ptr
+                sc.Capabilities = None
+                sc.CapabilityCount = 0
+                sc.Reserved = 0
+
+                # Two-call InitializeProcThreadAttributeList: first query the byte size.
+                attr_size = SIZE_T(0)
+                kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+                if attr_size.value == 0:
+                    res["detail"] = f"InitializeProcThreadAttributeList(size query) failed err={ctypes.get_last_error()}"
+                    return res
+                attr_buf = ctypes.create_string_buffer(attr_size.value)
+                attr_buf_ptr = ctypes.cast(attr_buf, ctypes.c_void_p)
+                if not kernel32.InitializeProcThreadAttributeList(attr_buf_ptr, 1, 0, ctypes.byref(attr_size)):
+                    res["detail"] = f"InitializeProcThreadAttributeList failed err={ctypes.get_last_error()}"
+                    return res
                 try:
-                    if not kernel32.AssignProcessToJobObject(job, pi.hProcess):
-                        return False, False, f"AssignProcessToJobObject failed err={ctypes.get_last_error()}"
-                    if kernel32.ResumeThread(pi.hThread) == 0xFFFFFFFF:
-                        return False, False, f"ResumeThread failed err={ctypes.get_last_error()}"
-                    wait_ms = int(max(wall_seconds, 0.1) * 1000)
-                    w = kernel32.WaitForSingleObject(pi.hProcess, wait_ms)
-                    killed = False
-                    if w == WAIT_TIMEOUT:
-                        # Outer wall clock expired: kill the whole job tree from the parent.
-                        kernel32.TerminateJobObject(job, 1)
-                        killed = True
-                    return True, killed, f"ok (wait=0x{w:x})"
+                    if not kernel32.UpdateProcThreadAttribute(
+                        attr_buf_ptr,
+                        0,
+                        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                        ctypes.cast(ctypes.byref(sc), ctypes.c_void_p),
+                        ctypes.sizeof(sc),
+                        None,
+                        None,
+                    ):
+                        res["detail"] = f"UpdateProcThreadAttribute failed err={ctypes.get_last_error()}"
+                        return res
+
+                    startup = STARTUPINFOEXW()
+                    startup.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+                    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES
+                    startup.StartupInfo.hStdInput = None
+                    startup.StartupInfo.hStdOutput = out_handle
+                    startup.StartupInfo.hStdError = err_handle
+                    startup.lpAttributeList = attr_buf_ptr
+                    pi = PROCESS_INFORMATION()
+                    flags = (
+                        CREATE_SUSPENDED
+                        | CREATE_NEW_PROCESS_GROUP
+                        | CREATE_NO_WINDOW
+                        | EXTENDED_STARTUPINFO_PRESENT
+                        | CREATE_UNICODE_ENVIRONMENT
+                    )
+                    created = kernel32.CreateProcessW(
+                        None,
+                        cmd_buf,
+                        None,
+                        None,
+                        True,
+                        flags,
+                        ctypes.cast(env_block, ctypes.c_void_p),
+                        str(workdir),
+                        ctypes.byref(startup),
+                        ctypes.byref(pi),
+                    )
+                    if not created:
+                        res["detail"] = f"CreateProcessW failed err={ctypes.get_last_error()}"
+                        return res
+                    try:
+                        if not kernel32.AssignProcessToJobObject(job, pi.hProcess):
+                            res["detail"] = f"AssignProcessToJobObject failed err={ctypes.get_last_error()}"
+                            return res
+                        if kernel32.ResumeThread(pi.hThread) == 0xFFFFFFFF:
+                            res["detail"] = f"ResumeThread failed err={ctypes.get_last_error()}"
+                            return res
+                        wait_ms = int(max(wall_seconds, 0.1) * 1000)
+                        w = kernel32.WaitForSingleObject(pi.hProcess, wait_ms)
+                        killed = False
+                        if w == WAIT_TIMEOUT:
+                            # Outer wall clock expired: kill the whole job tree from the parent.
+                            kernel32.TerminateJobObject(job, 1)
+                            killed = True
+                        ec = DWORD(0)
+                        exit_code = None
+                        if kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(ec)):
+                            exit_code = int(ec.value)
+                        res.update(
+                            launched=True,
+                            killed=killed,
+                            exit_code=exit_code,
+                            detail=f"ok (wait=0x{w:x}, exit_code={exit_code})",
+                        )
+                        return res
+                    finally:
+                        kernel32.CloseHandle(pi.hThread)
+                        kernel32.CloseHandle(pi.hProcess)
                 finally:
-                    kernel32.CloseHandle(pi.hThread)
-                    kernel32.CloseHandle(pi.hProcess)
+                    kernel32.DeleteProcThreadAttributeList(attr_buf_ptr)
             finally:
-                kernel32.DeleteProcThreadAttributeList(attr_buf_ptr)
+                try:
+                    os.close(out_fd)
+                except Exception:
+                    pass
+                try:
+                    os.close(err_fd)
+                except Exception:
+                    pass
+                for key, p in (("stdout", stdout_path), ("stderr", stderr_path)):
+                    try:
+                        if p.is_file():
+                            res[key] = p.read_text(encoding="utf-8", errors="replace")[-4000:]
+                    except Exception:
+                        pass
 
         # negative probes (normal timeout 20 s) — child connects to real listeners
         probe_out = workdir / "probe_result.json"
-        launched, killed, detail = run_in_appcontainer(
+        probe_run = run_in_appcontainer(
             [str(probe_out), str(workdir), "probe", str(ipv4_port), str(ipv6_port)],
             float(args.wall_seconds),
+            "probe",
         )
         probe_res: dict[str, Any] = {}
         if probe_out.is_file():
@@ -639,7 +798,11 @@ def _windows_impl(args: argparse.Namespace) -> int:  # pragma: no cover - Window
             except Exception:
                 probe_res = {}
         report["probe"] = probe_res
-        report["checks"]["appcontainer_launch"] = {"ok": launched and not killed and bool(probe_res), "detail": detail}
+        report["child_runs"] = {"probe": probe_run}
+        report["checks"]["appcontainer_launch"] = {
+            "ok": bool(probe_run["launched"] and not probe_run["killed"] and bool(probe_res)),
+            "detail": f"{probe_run['detail']}; stderr={probe_run['stderr'][-600:]!r}",
+        }
         report["checks"]["positive_write_workdir"] = {
             "ok": bool(probe_res.get("write_workdir_ok")),
             "detail": probe_res.get("write_workdir_error", "write inside workdir"),
@@ -683,13 +846,15 @@ def _windows_impl(args: argparse.Namespace) -> int:  # pragma: no cover - Window
 
         # outer wall-clock kill probe (sleep 999 with wall_seconds short)
         sleep_out = workdir / "sleep_result.json"
-        launched2, killed2, detail2 = run_in_appcontainer(
+        sleep_run = run_in_appcontainer(
             [str(sleep_out), str(workdir), "sleep", str(ipv4_port), str(ipv6_port)],
             float(args.wall_seconds),
+            "sleep",
         )
+        report["child_runs"]["sleep"] = sleep_run
         report["checks"]["outer_wall_clock_kill"] = {
-            "ok": bool(launched2 and killed2 and not sleep_out.exists()),
-            "detail": f"TerminateJobObject called by parent after {args.wall_seconds}s wall timeout (killed={killed2}, {detail2})",
+            "ok": bool(sleep_run["launched"] and sleep_run["killed"] and not sleep_out.exists()),
+            "detail": f"TerminateJobObject called by parent after {args.wall_seconds}s wall timeout (killed={sleep_run['killed']}, {sleep_run['detail']})",
         }
 
         report["ok"] = all(c.get("ok") for c in report["checks"].values())
@@ -733,7 +898,10 @@ def _write_report(path: str | None, report: dict[str, Any]) -> None:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(text, encoding="utf-8")
-    print(text)
+    # Windows CI console is cp1252; the report carries the Chinese marker
+    # 「CI Windows runner 专用」, so print an ASCII-escaped copy instead of
+    # crashing with UnicodeEncodeError (the file itself stays UTF-8).
+    print(text.encode("ascii", errors="backslashreplace").decode("ascii"))
 
 
 def build_parser() -> argparse.ArgumentParser:
