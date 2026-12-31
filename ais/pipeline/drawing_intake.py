@@ -302,6 +302,32 @@ def normalize_prediction(raw: Any) -> dict[str, Any]:
         if q not in oq:
             oq.append(q)
 
+    # Keep the raw open_question items (structured dicts or plain strings) so the
+    # safe_gate can separate S15 high-confidence confirmation questions (blocking
+    # + status=open, no ambiguity reason) from true ambiguity refusals (#382/#384).
+    # Already-normalized records carry the authoritative items; preserve them instead
+    # of re-deriving from the stringified top-level open_questions list.
+    oq_items: list[Any] = []
+    existing_items = pred.get("open_questions_items")
+    if isinstance(existing_items, Sequence) and not isinstance(existing_items, (str, bytes)):
+        for it in existing_items:
+            if isinstance(it, Mapping):
+                oq_items.append(copy.deepcopy(dict(it)))
+            else:
+                oq_items.append(str(it))
+    else:
+        for src in (pred.get("open_questions"), spec.get("open_questions")):
+            if isinstance(src, Sequence) and not isinstance(src, (str, bytes)):
+                for it in src:
+                    if isinstance(it, Mapping):
+                        item: Any = copy.deepcopy(dict(it))
+                    elif isinstance(it, str):
+                        item = it
+                    else:
+                        item = str(it)
+                    if item not in oq_items:
+                        oq_items.append(item)
+
     notes_raw = pred.get("notes")
     if notes_raw is None:
         notes_raw = spec.get("notes")
@@ -323,6 +349,7 @@ def normalize_prediction(raw: Any) -> dict[str, Any]:
         ),
         "blocks_codegen": bool(pred.get("blocks_codegen", meta.get("blocks_codegen", False))),
         "open_questions": oq,
+        "open_questions_items": oq_items,
         "notes": notes,
         "part_description": str(part_description),
         "model_used": str(meta.get("model_used") or pred.get("model_used") or ""),
@@ -379,30 +406,89 @@ def prepare_record(prediction: Mapping[str, Any]) -> tuple[dict[str, Any], list[
 # ---------------------------------------------------------------------------
 # safe_gate refusal gate
 # ---------------------------------------------------------------------------
-def evaluate_safe_gate(prediction: Mapping[str, Any]) -> dict[str, Any]:
-    """Strict refusal gate: never let an unreadable/blocked prediction through.
+_AMBIGUITY_QUESTION_REASONS = frozenset({"unreadable", "no_scale", "occluded", "ambiguous"})
 
-    Triggered by any of:
-      * ``needs_clarification=true`` / ``blocks_codegen=true`` declared by the
-        predictor (e.g. the safe-gate-01/02 pressure drawings);
-      * any non-empty ``open_questions`` (prediction- or spec-level, strings or
-        objects) — the original wording is preserved verbatim;
-      * any parameter with ``confidence < 0.80``.
+
+def _classify_open_questions(
+    items: Sequence[Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Split raw open_question items into (ambiguity, S15 confirmation, unclassified).
+
+    * ambiguity: blocking=true, status="open", reason in unreadable/no_scale/occluded/ambiguous
+      → true refusal (Path 1, safe_gate_blocked).
+    * confirmation: blocking=true, status="open", reason absent/empty (S15 high-confidence
+      human confirmation) → Path 2 (needs_confirmation).
+    * anything else (plain strings, non-blocking/resolved questions, unknown reason)
+      is kept unclassified and fails closed (Path 1).
+    """
+    ambiguity: list[dict[str, Any]] = []
+    confirmation: list[dict[str, Any]] = []
+    unclassified: list[str] = []
+    for item in items:
+        if isinstance(item, Mapping):
+            q = dict(item)
+            if q.get("blocking") is True and q.get("status") == "open":
+                reason = q.get("reason")
+                if reason in _AMBIGUITY_QUESTION_REASONS:
+                    ambiguity.append(q)
+                    continue
+                if reason in (None, ""):
+                    confirmation.append(q)
+                    continue
+            unclassified.append(_question_text(q))
+        else:
+            unclassified.append(_question_text(item))
+    return ambiguity, confirmation, unclassified
+
+
+def evaluate_safe_gate(prediction: Mapping[str, Any]) -> dict[str, Any]:
+    """Refusal gate with S15 high-confidence confirmation separated (#382/#384).
+
+    Path 1 — ``safe_gate_blocked`` (``triggered=True``; never enters validate/build),
+    triggered by ANY of:
+      * explicit ``needs_clarification=true`` / ``blocks_codegen=true`` (including the
+        empty-parameters ambiguity refusal from ``check_vlm_output``);
+      * ``parameters == []`` (missing/not a list counts as empty);
+      * any parameter with ``confidence < 0.80``;
+      * any open_question with ``blocking=true``, ``status="open"`` and
+        ``reason in {"unreadable","no_scale","occluded","ambiguous"}``;
+      * any open_question that is not a structured S15 confirmation item (plain
+        strings / non-blocking / unknown reason) — fail-closed, never loosened.
+
+    Path 2 — ``needs_confirmation`` (``triggered=False``, NOT blocked): no Path 1 hit,
+    every parameter has ``confidence >= 0.80`` and every open_question is a blocking
+    human-confirmation item WITHOUT an ambiguity reason.  The prediction may proceed
+    to PartSpec v2 validation / preview, but final status is ``needs_confirmation``
+    with ``confirmed=false`` (never pretends the user confirmed).
     """
     norm = normalize_prediction(prediction)
     spec = norm["spec"]
     oq = list(norm["open_questions"])
+    items = norm.get("open_questions_items")
+    if not isinstance(items, list):
+        items = []
+        for q in spec.get("open_questions") or []:
+            items.append(q if isinstance(q, Mapping) else str(q))
+        for s in oq:
+            if s not in items:
+                items.append(s)
+
+    ambiguity_qs, confirmation_qs, unclassified = _classify_open_questions(items)
 
     reasons: list[str] = []
     if norm["needs_clarification"]:
         reasons.append("prediction.needs_clarification=true")
     if norm["blocks_codegen"]:
         reasons.append("prediction.blocks_codegen=true")
-    if oq:
-        reasons.append(f"prediction.open_questions non-empty ({len(oq)})")
+
+    params = spec.get("parameters")
+    params_list = params if isinstance(params, list) else []
+    params_empty = not isinstance(params, list) or len(params) == 0
+    if params_empty:
+        reasons.append("parameters[] is empty")
 
     low: list[dict[str, Any]] = []
-    for p in spec.get("parameters") or []:
+    for p in params_list:
         if not isinstance(p, Mapping):
             continue
         conf = p.get("confidence")
@@ -418,16 +504,40 @@ def evaluate_safe_gate(prediction: Mapping[str, Any]) -> dict[str, Any]:
             f"low_confidence_parameters below {DEFAULT_CONFIDENCE_THRESHOLD:.2f}: "
             + ", ".join(f"{x['name']}={x['confidence']}" for x in low)
         )
+    if ambiguity_qs:
+        reasons.append(
+            "blocking open_questions with ambiguity reason: "
+            + ", ".join(f"{q.get('id', '?')}={q.get('reason')}" for q in ambiguity_qs)
+        )
+    if unclassified:
+        reasons.append(
+            f"open_questions without S15 confirmation shape ({len(unclassified)})"
+        )
+    # Keep the legacy descriptive reason string for already-blocked predictions
+    # (existing callers/tests look for "open_questions non-empty").
+    if reasons and oq:
+        reasons.append(f"prediction.open_questions non-empty ({len(oq)})")
 
     triggered = bool(reasons)
+    needs_confirmation = (not triggered) and bool(confirmation_qs)
+    decision = (
+        "safe_gate_blocked"
+        if triggered
+        else ("needs_confirmation" if needs_confirmation else "pass")
+    )
     return {
         "triggered": triggered,
-        "needs_clarification": bool(norm["needs_clarification"] or low),
-        "blocks_codegen": bool(norm["blocks_codegen"] or low),
+        "decision": decision,
+        "status": decision,
+        "needs_confirmation": needs_confirmation,
+        "needs_clarification": bool(triggered or needs_confirmation),
+        "blocks_codegen": bool(triggered or needs_confirmation),
         "reasons": reasons,
         "open_questions": oq,
         "notes": norm["notes"],
         "low_confidence_parameters": low,
+        "ambiguity_open_questions": ambiguity_qs,
+        "confirmation_open_questions": confirmation_qs,
         "declared_flags": {
             "needs_clarification": norm["needs_clarification"],
             "blocks_codegen": norm["blocks_codegen"],
@@ -984,6 +1094,7 @@ def run_drawing_pipeline(
         "image_id": norm["image_id"],
         "status": None,
         "ready": False,
+        "confirmed": False,
         "safe_gate": None,
         "part_spec_v2_validation": None,
         "geometry_family": None,
@@ -1013,7 +1124,8 @@ def run_drawing_pipeline(
             "未调用 PartSpec v2 校验 / drawing_to_spec / validate_spec / build123d，无 spec_v1、无 3D。"
         )
         return out
-    stages["safe_gate"] = "pass"
+    needs_confirmation = bool(sg.get("needs_confirmation"))
+    stages["safe_gate"] = "needs_confirmation" if needs_confirmation else "pass"
 
     # 2) PartSpec v2 contract validation on the normalized prediction record
     record, ev_norms = prepare_record(norm)
@@ -1040,7 +1152,7 @@ def run_drawing_pipeline(
     out["open_questions"] = list(res.open_questions)
     if not res.ready or res.spec_v1 is None:
         stages["drawing_to_spec"] = "not_ready"
-        out["status"] = "needs_clarification"
+        out["status"] = "needs_confirmation" if needs_confirmation else "needs_clarification"
         out["ready"] = False
         try:
             from ais.pipeline.clarification_session import build_clarification_schema
@@ -1059,6 +1171,20 @@ def run_drawing_pipeline(
         )
         return out
     stages["drawing_to_spec"] = "ready"
+
+    if needs_confirmation:
+        # Path 2 — S15 high-confidence human confirmation pending: v2 validation and
+        # drawing_to_spec preview are allowed, but confirmed stays False and the
+        # pipeline never enters the validate_spec sandbox / build123d modeling.
+        out["spec_v1"] = res.spec_v1
+        out["status"] = "needs_confirmation"
+        out["ready"] = False
+        out["confirmed"] = False
+        out["notes"].append(
+            "S15 高置信待人工确认（confirmed=false）：已通过 safe_gate 与 v2 结构校验并生成预览；"
+            "未进入 validate_spec 沙箱 / build123d 建模。"
+        )
+        return out
 
     # 4) ready: untouched validate_spec(v1) -> build123d 0.15 sandbox
     build_out, extra = build_spec_v1(
@@ -1223,6 +1349,7 @@ def drawing_intake_contract(*, live_vlm_enabled: bool = False, default_mode: str
         "statuses": [
             "ready",
             "ready_dryrun",
+            "needs_confirmation",
             "needs_clarification",
             "safe_gate_blocked",
             "v2_contract_failed",

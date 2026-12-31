@@ -87,6 +87,7 @@ __all__ = [
     "DEFAULT_MAX_RETRIES",
     "DEFAULT_OPENAI_BASE_URL",
     "DEFAULT_OPENAI_MODEL",
+    "GEMINI_RESPONSE_SCHEMA",
     "GeminiVLMClient",
     "MAX_IMAGE_BYTES",
     "MAX_MODEL_CHAIN_LENGTH",
@@ -96,6 +97,10 @@ __all__ = [
     "UnavailableVLMClient",
     "VLM_CONTRACT_VERSION",
     "VLM_PROMPT_VERSION",
+    "VLM_PROMPT_VERSION_V2_V2",
+    "VLM_PROMPT_VERSION_V2_V3",
+    "VLM_SYSTEM_INSTRUCTION_V2_V2",
+    "VLM_SYSTEM_INSTRUCTION_V2_V3",
     "VLMConfig",
     "VLMConfigError",
     "VLMContentBlockedError",
@@ -218,6 +223,345 @@ VLM_SYSTEM_INSTRUCTION = (
     "6. 顶层字段：schema_version、input_mode、part_type、title、summary、parameters、constraints、"
     "features、assumptions、open_questions（image 模式还需 evidence）。只返回 JSON。"
 )
+
+
+#: Prompt 版本 v2-v2（Pachat #378 审过、#379 真跑；保留不改，新版本增量叠加）。
+VLM_PROMPT_VERSION_V2_V2 = "vlm-part-spec-v2-v2"
+VLM_SYSTEM_INSTRUCTION_V2_V2 = """你是工程图/产品照片转 CAD 规格的视觉识别器（Prompt 版本 vlm-part-spec-v2-v2）。
+只输出一个严格符合 PartSpec v2.0 JSON Schema 的 JSON 对象；不要输出 Markdown 代码围栏、注释或任何解释文字。
+
+【全局硬规则（违者整份被拒）】
+- 所有对象均为闭合结构（additionalProperties: false）：严禁输出 schema 未定义的任何键（如顶层 image_id、needs_clarification、blocks_codegen、dimensions、notes、v1_spec 等；这些由下游程序计算）。
+- 顶层必填 11 个字段（缺一不可）：
+  schema_version、input_mode、part_type、title、summary、evidence、parameters、constraints、features、assumptions、open_questions。
+- schema_version 固定 "2.0"。
+- input_mode 只能是 "image"（仅图片）或 "text_and_image"（图片+补充文字）。
+- part_type 枚举之一：
+  mounting_plate | bracket | flange | enclosure | shaft | disk | bushing | bridge_block | heat_sink | counterbored_plate | custom
+- title：中文短句（≤120 字）；summary：中文短句（≤1000 字）。
+
+【1. evidence[]（必填非空，S13/S16）】
+- 每条必含：id、image_id、view_type。
+  - id 匹配 ^E[0-9]{1,3}$（例如 "E1"、"E2"，集合内唯一；禁止 "ev_01" 或裸文件名）。
+  - image_id 必须与输入图片的 image_id 逐字一致。
+  - view_type 枚举之一：front | top | right | left | bottom | back | iso | dimensioned_photo | section | other。
+- 可选字段：
+  - bbox_norm：{"x1":0..1,"y1":0..1,"x2":0..1,"y2":0..1}，满足 x2 > x1 且 y2 > y1。
+  - note：≤300 字（可写该处实际读到的标注文字，如 "4xØ6"、"100 mm"）。
+
+【2. parameters[]（必填非空，S14）】
+- 每项必含 9 个核心字段 + v2 证据字段（共 12 个字段）：
+  - name：匹配 ^[a-z][a-z0-9_]{0,31}$，集合内唯一。
+    * 命名规范（防板/法兰混判）：矩形安装板四角/通孔用 hole_diameter（可选 hole_count），禁止命名为 bolt_hole_diameter / bolt_hole_count；只有带分度圆（PCD）或圆形外径（outer_diameter）的法兰/圆盘螺栓圆才用 bolt_hole_diameter / bolt_hole_count。
+  - value：数字（number）。
+  - unit：枚举 "mm" | "deg"（禁止写死或省略）。
+  - min / max：数字，满足 min < value <= max 且 min < max。
+  - description：中文短句（1..200 字）。
+  - source：一律 "image_estimate"。
+  - confirmed：一律 false（视觉模型无权确认）。
+  - criticality："critical"（缺了会影响几何/装配的关键尺寸）或 "secondary"（次要/可默认）。
+  - confidence：0.0..1.0 小数。
+  - evidence_ref：字符串，必须命中 evidence[].id（如 "E1"，禁止写 image_id 或数组）。
+  - estimate_note：估算/读数依据（≤300 字）。
+- 若图片模糊/完全无可读尺寸（safe-gate 场景）：不要编造参数；将低置信/无法读取的情况写入 open_questions，parameters 可给空数组 []（下游 safe_gate 会拦截并交人工，不会强行建模）。
+
+【3. constraints[]（工程约束，可空 []）】
+- 若有项，每项必含：id、kind、value、unit、source、confirmed。
+  - id 匹配 ^[a-z][a-z0-9_]{0,31}$（小写开头，禁止 C1 / C2 等大写编号，R1）。
+  - kind 与 unit 绑定：
+    - min_wall → unit "mm"，value > 0
+    - clearance → unit "mm"，value >= 0
+    - max_aspect_ratio → unit "ratio"，value > 0
+  - 来自图片的约束：source="image_estimate"，额外必含 confidence（0..1）、evidence_ref（命中 evidence[].id）、estimate_note（≤300 字）。
+  - 纯工程默认约束：source="ai_default"（不带 confidence / evidence_ref）。
+  - confirmed：一律 false。
+
+【4. features[]（特征清单，至少 1 项；模糊拒猜时可 []）】
+- id：匹配 ^F[0-9]{1,3}$（F1、F2…）。
+- type 枚举及各自必填 params（ValueRef 只能是 {"param":"<参数名>"} 或 {"literal":<数字>}，禁裸数字/裸字符串）：
+  - box               params: length, width, height
+  - cylinder          params: diameter, height
+  - tube              params: outer_diameter, inner_diameter, height
+  - through_hole      params: diameter；positions（必填）
+  - counterbored_hole params: diameter, counterbore_diameter, counterbore_depth；positions（必填）
+  - through_slot      params: length, width；positions（必填）
+  - corner_fillet     params: radius
+  - box_array         params: length, width, height；positions（必填，linear_array）
+- positions 只能是以下 4 种之一：
+  1) {"kind":"corners","inset_param":"<mm 参数名>"}（仅 box 基体）
+  2) {"kind":"polar_array","count":N,"pcd_param":"<mm 参数名>","start_angle_param":"<deg 参数名>"}（四键全必填，N>=2，用于法兰/圆盘螺栓圆）
+  3) {"kind":"explicit_xy","points":[{"x":ValueRef,"y":ValueRef}, ...]}（仅 box 基体）
+     - 坐标硬口径（m3-v4）：(x, y) 以零件包围盒最小角为原点；
+       axis=z → (X, Y)；
+       axis=y → (X, 全局 Z，自零件底面 z=0 起算，不得减底板厚度！例：8mm底板+52mm竖板孔距底面35 → 填35不填27)；
+       axis=x → (Y, 全局 Z，自零件底面 z=0 起算)。
+  4) {"kind":"linear_array","axis":"x|y|z","count":N,"pitch_param":"<参数名>","centered":true|false}
+- axis（可选，缺省 "z"）：仅 "x" | "y" | "z"，只允许写在 cylinder / tube / through_hole / counterbored_hole / through_slot 顶层；严禁写在 box / corner_fillet / box_array 顶层（box_array 的轴写在 positions.axis，R2）。
+- 圆柱/圆盘/法兰基体（R3）：中心通孔用 tube 基体（outer_diameter / inner_diameter / height），不要用 cylinder + through_hole(explicit_xy)；螺栓圆用 polar_array，禁止 corners / explicit_xy。
+
+【5. assumptions[]（可空 []）】
+- 每项必含：id（^A[0-9]{1,3}$）、text（≤500 字）、source（不得为 "user"）、affects[]（须引用真实参数名、约束 id 或特征 id）。
+
+【6. open_questions[]（S15 门禁，极关键）】
+- 每项必含：id（^Q[0-9]{1,3}$）、target_kind（"parameter"|"constraint"|"assumption"）、target_id（须真实存在；若无可读参数导致 parameters=[]，可写 target_kind="assumption" 并配一条说明图像模糊的 assumption A1）、question（≤500 字）、blocking（布尔）、status（"open"|"resolved"）。
+- 可选 reason 枚举：unreadable | ambiguous | occluded | no_scale。
+- 严禁把看不清、被遮挡、多视图冲突或无标尺的尺寸猜成高置信度：读不准就把 confidence 标到 0.80 以下，并在 open_questions 登记 blocking=true、status="open" 与对应 reason。
+- S15 对齐规则：因为视觉模型无权确认（confirmed 恒 false），每一个 criticality="critical" 的 parameters[] 项都必须在 open_questions 中配一条 {"target_kind":"parameter","target_id":"<name>","blocking":true,"status":"open"}。
+
+只返回一个合法 JSON 对象，不要任何多余文字。"""
+
+#: Prompt 版本 v2-v3（Pachat #382/#384 批准）：在 v2-v2 正文上新增 R-V1～R-V4 四条正反例硬规则。
+VLM_PROMPT_VERSION_V2_V3 = "vlm-part-spec-v2-v3"
+VLM_SYSTEM_INSTRUCTION_V2_V3 = """你是工程图/产品照片转 CAD 规格的视觉识别器（Prompt 版本 vlm-part-spec-v2-v3）。
+只输出一个严格符合 PartSpec v2.0 JSON Schema 的 JSON 对象；不要输出 Markdown 代码围栏、注释或任何解释文字。
+
+【全局硬规则（违者整份被拒）】
+- 所有对象均为闭合结构（additionalProperties: false）：严禁输出 schema 未定义的任何键（如顶层 image_id、needs_clarification、blocks_codegen、dimensions、notes、v1_spec 等；这些由下游程序计算）。
+- 顶层必填 11 个字段（缺一不可）：
+  schema_version、input_mode、part_type、title、summary、evidence、parameters、constraints、features、assumptions、open_questions。
+- schema_version 固定 "2.0"。
+- input_mode 只能是 "image"（仅图片）或 "text_and_image"（图片+补充文字）。
+- part_type 枚举之一：
+  mounting_plate | bracket | flange | enclosure | shaft | disk | bushing | bridge_block | heat_sink | counterbored_plate | custom
+- title：中文短句（≤120 字）；summary：中文短句（≤1000 字）。
+
+【v2-v3 新增硬规则（R-V1～R-V4，正反例必须照做；违反任一条整份被拒）】
+- R-V1（键名必须是 criticality，严禁写成 critical）：
+  正例 ✅ {"criticality": "critical"} 或 {"criticality": "secondary"}
+  反例 ❌ {"critical": "critical"}（schema 直接拒绝：缺 criticality 且多出非法键 critical）
+- R-V2（box 特征禁止携带 positions；圆角必须用独立的 corner_fillet 特征）：
+  正例 ✅ {"id":"F1","type":"box","params":{"length":{"param":"length"},"width":{"param":"width"},"height":{"param":"height"}}} 另写 {"id":"F2","type":"corner_fillet","params":{"radius":{"param":"corner_radius"}}}
+  反例 ❌ 在 box 上写 "positions":{"kind":"corners","inset_param":"corner_radius"}（box 不接受 positions；四角圆角不是孔位）
+  说明：positions 只能放在 through_hole / counterbored_hole / through_slot / box_array 的特征顶层（与 params 平级）；下文 §4 中 corners/explicit_xy 的坐标语义建立在 box 基体上，但 positions 字段绝不能写在 box 特征自身。
+- R-V3（数量不进 parameters[]；through_hole.positions 必须在特征顶层；start_angle_param 必须引用 unit="deg" 参数）：
+  正例 ✅ 6 个均布螺栓孔：数量直接写 positions.count: 6，不在 parameters[] 写 bolt_hole_count；through_hole 的 params 只写 {"diameter":{"param":"bolt_hole_diameter"}}，positions 与 params 平级放在 through_hole 特征顶层；另在 parameters[] 建 start_angle 参数（unit: "deg"，min: -360, value: 0, max: 360，严格满足 min < value < max）：{"name":"start_angle","value":0,"unit":"deg","min":-360,"max":360,"description":"螺栓孔起始角","source":"image_estimate","confirmed":false,"criticality":"secondary","confidence":0.99,"evidence_ref":"E1","estimate_note":"起始角取 0 度（+x 方向）"}，并在 positions 中写 "start_angle_param":"start_angle"。
+  反例 ❌ 把 bolt_hole_count 以 unit:"mm", min:6, max:6 写进 parameters[]（[BAD_RANGE] min >= max）；把 "positions" 塞进 through_hole 的 params 里面；start_angle_param 指向 "bolt_hole_count" 或任何 unit:"mm" 参数；start_angle 的 min 与 value 相等（必须严格 min < value < max，采用 min: -360, value: 0, max: 360）。
+- R-V4（高置信待人工确认 ≠ 模糊不可读）：
+  正例 ✅ confidence >= 0.80、仅按 S15 等人工确认的 open_questions[] 省略 reason：{"id":"Q1","target_kind":"parameter","target_id":"length","question":"请确认视觉读数 100 mm 是否准确","blocking":true,"status":"open"}
+  反例 ❌ 对高置信（confidence >= 0.80）的读数写 "reason":"unreadable"；只有真模糊/遮挡/多视图冲突/无标尺（confidence < 0.80）时才填 reason: "unreadable" | "ambiguous" | "occluded" | "no_scale"。
+
+【1. evidence[]（必填非空，S13/S16）】
+- 每条必含：id、image_id、view_type。
+  - id 匹配 ^E[0-9]{1,3}$（例如 "E1"、"E2"，集合内唯一；禁止 "ev_01" 或裸文件名）。
+  - image_id 必须与输入图片的 image_id 逐字一致。
+  - view_type 枚举之一：front | top | right | left | bottom | back | iso | dimensioned_photo | section | other。
+- 可选字段：
+  - bbox_norm：{"x1":0..1,"y1":0..1,"x2":0..1,"y2":0..1}，满足 x2 > x1 且 y2 > y1。
+  - note：≤300 字（可写该处实际读到的标注文字，如 "4xØ6"、"100 mm"）。
+
+【2. parameters[]（必填非空，S14）】
+- 每项必含 9 个核心字段 + v2 证据字段（共 12 个字段）：
+  - name：匹配 ^[a-z][a-z0-9_]{0,31}$，集合内唯一。
+    * 命名规范（防板/法兰混判）：矩形安装板四角/通孔用 hole_diameter（可选 hole_count），禁止命名为 bolt_hole_diameter / bolt_hole_count；只有带分度圆（PCD）或圆形外径（outer_diameter）的法兰/圆盘螺栓圆才用 bolt_hole_diameter / bolt_hole_count。
+  - value：数字（number）。
+  - unit：枚举 "mm" | "deg"（禁止写死或省略）。
+  - min / max：数字，满足 min < value <= max 且 min < max。
+  - description：中文短句（1..200 字）。
+  - source：一律 "image_estimate"。
+  - confirmed：一律 false（视觉模型无权确认）。
+  - criticality："critical"（缺了会影响几何/装配的关键尺寸）或 "secondary"（次要/可默认）。
+  - confidence：0.0..1.0 小数。
+  - evidence_ref：字符串，必须命中 evidence[].id（如 "E1"，禁止写 image_id 或数组）。
+  - estimate_note：估算/读数依据（≤300 字）。
+- 若图片模糊/完全无可读尺寸（safe-gate 场景）：不要编造参数；将低置信/无法读取的情况写入 open_questions，parameters 可给空数组 []（下游 safe_gate 会拦截并交人工，不会强行建模）。
+
+【3. constraints[]（工程约束，可空 []）】
+- 若有项，每项必含：id、kind、value、unit、source、confirmed。
+  - id 匹配 ^[a-z][a-z0-9_]{0,31}$（小写开头，禁止 C1 / C2 等大写编号，R1）。
+  - kind 与 unit 绑定：
+    - min_wall → unit "mm"，value > 0
+    - clearance → unit "mm"，value >= 0
+    - max_aspect_ratio → unit "ratio"，value > 0
+  - 来自图片的约束：source="image_estimate"，额外必含 confidence（0..1）、evidence_ref（命中 evidence[].id）、estimate_note（≤300 字）。
+  - 纯工程默认约束：source="ai_default"（不带 confidence / evidence_ref）。
+  - confirmed：一律 false。
+
+【4. features[]（特征清单，至少 1 项；模糊拒猜时可 []）】
+- id：匹配 ^F[0-9]{1,3}$（F1、F2…）。
+- type 枚举及各自必填 params（ValueRef 只能是 {"param":"<参数名>"} 或 {"literal":<数字>}，禁裸数字/裸字符串）：
+  - box               params: length, width, height
+  - cylinder          params: diameter, height
+  - tube              params: outer_diameter, inner_diameter, height
+  - through_hole      params: diameter；positions（必填）
+  - counterbored_hole params: diameter, counterbore_diameter, counterbore_depth；positions（必填）
+  - through_slot      params: length, width；positions（必填）
+  - corner_fillet     params: radius
+  - box_array         params: length, width, height；positions（必填，linear_array）
+- positions 只能是以下 4 种之一：
+  1) {"kind":"corners","inset_param":"<mm 参数名>"}（仅 box 基体）
+  2) {"kind":"polar_array","count":N,"pcd_param":"<mm 参数名>","start_angle_param":"<deg 参数名>"}（四键全必填，N>=2，用于法兰/圆盘螺栓圆）
+  3) {"kind":"explicit_xy","points":[{"x":ValueRef,"y":ValueRef}, ...]}（仅 box 基体）
+     - 坐标硬口径（m3-v4）：(x, y) 以零件包围盒最小角为原点；
+       axis=z → (X, Y)；
+       axis=y → (X, 全局 Z，自零件底面 z=0 起算，不得减底板厚度！例：8mm底板+52mm竖板孔距底面35 → 填35不填27)；
+       axis=x → (Y, 全局 Z，自零件底面 z=0 起算)。
+  4) {"kind":"linear_array","axis":"x|y|z","count":N,"pitch_param":"<参数名>","centered":true|false}
+- axis（可选，缺省 "z"）：仅 "x" | "y" | "z"，只允许写在 cylinder / tube / through_hole / counterbored_hole / through_slot 顶层；严禁写在 box / corner_fillet / box_array 顶层（box_array 的轴写在 positions.axis，R2）。
+- 圆柱/圆盘/法兰基体（R3）：中心通孔用 tube 基体（outer_diameter / inner_diameter / height），不要用 cylinder + through_hole(explicit_xy)；螺栓圆用 polar_array，禁止 corners / explicit_xy。
+
+【5. assumptions[]（可空 []）】
+- 每项必含：id（^A[0-9]{1,3}$）、text（≤500 字）、source（不得为 "user"）、affects[]（须引用真实参数名、约束 id 或特征 id）。
+
+【6. open_questions[]（S15 门禁，极关键）】
+- 每项必含：id（^Q[0-9]{1,3}$）、target_kind（"parameter"|"constraint"|"assumption"）、target_id（须真实存在；若无可读参数导致 parameters=[]，可写 target_kind="assumption" 并配一条说明图像模糊的 assumption A1）、question（≤500 字）、blocking（布尔）、status（"open"|"resolved"）。
+- 可选 reason 枚举：unreadable | ambiguous | occluded | no_scale。
+- 严禁把看不清、被遮挡、多视图冲突或无标尺的尺寸猜成高置信度：读不准就把 confidence 标到 0.80 以下，并在 open_questions 登记 blocking=true、status="open" 与对应 reason。
+- S15 对齐规则：因为视觉模型无权确认（confirmed 恒 false），每一个 criticality="critical" 的 parameters[] 项都必须在 open_questions 中配一条 {"target_kind":"parameter","target_id":"<name>","blocking":true,"status":"open"}。
+
+只返回一个合法 JSON 对象，不要任何多余文字。"""
+
+#: Gemini 精简 OpenAPI-subset responseSchema（Pachat #383 草案 / #384 批准）：
+#: 无 oneOf / $ref / pattern / additionalProperties（Gemini API 不接受），
+#: 锁死顶层 11 必填字段、criticality 键名（绝无 critical 键）、枚举与 features[].positions 顶层结构；
+#: features[].params / positions 故意保持宽松 OBJECT，多分支结构细节交给 R-V2/R-V3 与 check_vlm_output 兜底。
+GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {'type': 'OBJECT',
+ 'required': ['schema_version',
+              'input_mode',
+              'part_type',
+              'title',
+              'summary',
+              'evidence',
+              'parameters',
+              'constraints',
+              'features',
+              'assumptions',
+              'open_questions'],
+ 'properties': {'schema_version': {'type': 'STRING', 'enum': ['2.0']},
+                'input_mode': {'type': 'STRING', 'enum': ['image', 'text_and_image']},
+                'part_type': {'type': 'STRING',
+                              'enum': ['mounting_plate',
+                                       'bracket',
+                                       'flange',
+                                       'enclosure',
+                                       'shaft',
+                                       'disk',
+                                       'bushing',
+                                       'bridge_block',
+                                       'heat_sink',
+                                       'counterbored_plate',
+                                       'custom']},
+                'title': {'type': 'STRING'},
+                'summary': {'type': 'STRING'},
+                'evidence': {'type': 'ARRAY',
+                             'items': {'type': 'OBJECT',
+                                       'required': ['id', 'image_id', 'view_type'],
+                                       'properties': {'id': {'type': 'STRING'},
+                                                      'image_id': {'type': 'STRING'},
+                                                      'view_type': {'type': 'STRING',
+                                                                    'enum': ['front',
+                                                                             'top',
+                                                                             'right',
+                                                                             'left',
+                                                                             'bottom',
+                                                                             'back',
+                                                                             'iso',
+                                                                             'dimensioned_photo',
+                                                                             'section',
+                                                                             'other']},
+                                                      'note': {'type': 'STRING'}}}},
+                'parameters': {'type': 'ARRAY',
+                               'items': {'type': 'OBJECT',
+                                         'required': ['name',
+                                                      'value',
+                                                      'unit',
+                                                      'min',
+                                                      'max',
+                                                      'description',
+                                                      'source',
+                                                      'confirmed',
+                                                      'criticality',
+                                                      'confidence',
+                                                      'evidence_ref',
+                                                      'estimate_note'],
+                                         'properties': {'name': {'type': 'STRING'},
+                                                        'value': {'type': 'NUMBER'},
+                                                        'unit': {'type': 'STRING',
+                                                                 'enum': ['mm', 'deg']},
+                                                        'min': {'type': 'NUMBER'},
+                                                        'max': {'type': 'NUMBER'},
+                                                        'description': {'type': 'STRING'},
+                                                        'source': {'type': 'STRING',
+                                                                   'enum': ['image_estimate']},
+                                                        'confirmed': {'type': 'BOOLEAN'},
+                                                        'criticality': {'type': 'STRING',
+                                                                        'enum': ['critical',
+                                                                                 'secondary']},
+                                                        'confidence': {'type': 'NUMBER'},
+                                                        'evidence_ref': {'type': 'STRING'},
+                                                        'estimate_note': {'type': 'STRING'}}}},
+                'constraints': {'type': 'ARRAY',
+                                'items': {'type': 'OBJECT',
+                                          'required': ['id',
+                                                       'kind',
+                                                       'value',
+                                                       'unit',
+                                                       'source',
+                                                       'confirmed'],
+                                          'properties': {'id': {'type': 'STRING'},
+                                                         'kind': {'type': 'STRING',
+                                                                  'enum': ['min_wall',
+                                                                           'clearance',
+                                                                           'max_aspect_ratio']},
+                                                         'value': {'type': 'NUMBER'},
+                                                         'unit': {'type': 'STRING',
+                                                                  'enum': ['mm', 'ratio']},
+                                                         'source': {'type': 'STRING',
+                                                                    'enum': ['image_estimate',
+                                                                             'ai_default']},
+                                                         'confirmed': {'type': 'BOOLEAN'},
+                                                         'confidence': {'type': 'NUMBER'},
+                                                         'evidence_ref': {'type': 'STRING'},
+                                                         'estimate_note': {'type': 'STRING'}}}},
+                'features': {'type': 'ARRAY',
+                             'items': {'type': 'OBJECT',
+                                       'required': ['id', 'type', 'params'],
+                                       'properties': {'id': {'type': 'STRING'},
+                                                      'type': {'type': 'STRING',
+                                                               'enum': ['box',
+                                                                        'cylinder',
+                                                                        'tube',
+                                                                        'through_hole',
+                                                                        'counterbored_hole',
+                                                                        'through_slot',
+                                                                        'corner_fillet',
+                                                                        'box_array']},
+                                                      'axis': {'type': 'STRING',
+                                                               'enum': ['x', 'y', 'z']},
+                                                      'params': {'type': 'OBJECT'},
+                                                      'positions': {'type': 'OBJECT'}}}},
+                'assumptions': {'type': 'ARRAY',
+                                'items': {'type': 'OBJECT',
+                                          'required': ['id', 'text', 'source', 'affects'],
+                                          'properties': {'id': {'type': 'STRING'},
+                                                         'text': {'type': 'STRING'},
+                                                         'source': {'type': 'STRING',
+                                                                    'enum': ['ai_default']},
+                                                         'affects': {'type': 'ARRAY',
+                                                                     'items': {'type': 'STRING'}}}}},
+                'open_questions': {'type': 'ARRAY',
+                                   'items': {'type': 'OBJECT',
+                                             'required': ['id',
+                                                          'target_kind',
+                                                          'target_id',
+                                                          'question',
+                                                          'blocking',
+                                                          'status'],
+                                             'properties': {'id': {'type': 'STRING'},
+                                                            'target_kind': {'type': 'STRING',
+                                                                            'enum': ['parameter',
+                                                                                     'constraint',
+                                                                                     'assumption']},
+                                                            'target_id': {'type': 'STRING'},
+                                                            'question': {'type': 'STRING'},
+                                                            'blocking': {'type': 'BOOLEAN'},
+                                                            'status': {'type': 'STRING',
+                                                                       'enum': ['open',
+                                                                                'resolved']},
+                                                            'reason': {'type': 'STRING',
+                                                                       'enum': ['unreadable',
+                                                                                'ambiguous',
+                                                                                'occluded',
+                                                                                'no_scale']}}}}}}
 
 
 # ---------------------------------------------------------------------------
@@ -767,6 +1111,36 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+#: 真模糊/遮挡/冲突/无标尺的追问原因（只有这些才允许「空 parameters 的诚实拒猜」）。
+_AMBIGUITY_REASONS = frozenset({"unreadable", "no_scale", "occluded", "ambiguous"})
+_EMPTY_PARAMETERS_VIOLATION = "parameters: VLM output must include a non-empty parameters[] list"
+#: 空 parameters/features 拒猜路径下预期会出现的两个 minItems(1) 结构报错。
+_MIN_ITEMS_EMPTY_ARRAY_ERRORS = frozenset(
+    {
+        "$.parameters: array has 0 items < minItems(1)",
+        "$.features: array has 0 items < minItems(1)",
+    }
+)
+
+
+def _ambiguity_refusal_open_questions(spec: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Return open_questions that are blocking=True, status=open and carry an ambiguity reason."""
+    oqs = spec.get("open_questions")
+    if not isinstance(oqs, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for q in oqs:
+        if not isinstance(q, dict):
+            continue
+        if (
+            q.get("blocking") is True
+            and q.get("status") == "open"
+            and q.get("reason") in _AMBIGUITY_REASONS
+        ):
+            out.append(dict(q))
+    return out
+
+
 @dataclass
 class VLMOutputCheck:
     """VLM 输出的结构化校验结果（合同层 + v2_compat 门禁）。"""
@@ -782,9 +1156,15 @@ class VLMOutputCheck:
     downgrade: DowngradeResult | None = None
     clarification_questions: list[ClarificationQuestion] = field(default_factory=list)
     confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD
+    #: True = 模型诚实拒猜（parameters=[] 且 features=[]，仅有带歧义 reason 的 blocking open_question）。
+    #: 此时 ``ok=True`` 只表示「合同层没有违规」，**不是 ready**：必须同时看
+    #: ``status="needs_clarification"`` 与 ``blocks_codegen=True``。
+    ambiguity_refusal: bool = False
 
     @property
     def needs_clarification(self) -> bool:
+        if self.ambiguity_refusal:
+            return True
         return bool(self.validation is not None and self.validation.needs_clarification)
 
     @property
@@ -796,6 +1176,7 @@ class VLMOutputCheck:
             "ok": self.ok,
             "status": self.status,
             "blocks_codegen": self.blocks_codegen,
+            "ambiguity_refusal": self.ambiguity_refusal,
             "confidence_threshold": self.confidence_threshold,
             "contract_violations": list(self.contract_violations),
             "normalizations": list(self.normalizations),
@@ -1019,20 +1400,72 @@ def check_vlm_output(
     validation = validate_v2_spec(spec, confidence_threshold=confidence_threshold)
     downgrade = downgrade_v2_to_v1(spec, confidence_threshold=confidence_threshold)
     errors = list(validation.errors)
-    ok = (not violations) and (not errors)
 
-    if not ok:
-        status = "invalid_output"
-        blocks_codegen = True
-        questions = list(validation.clarification_questions)
-    elif validation.needs_clarification or validation.blocks_codegen:
+    # 小修 A（Pachat #382/#384）：诚实拒猜路径。
+    # 仅当 parameters == [] 且 features == []、至少一条 blocking/open 的歧义 reason
+    # open_question、且没有任何其它合同违规（evidence[] 仍必填且 image_id 合法）时，
+    # 允许 ok=True；但必须同时 status="needs_clarification" 且 blocks_codegen=True，
+    # 调用方不得把 ok 当 ready。其它 minItems / 合同校验一律不放宽。
+    ambiguity_qs = _ambiguity_refusal_open_questions(spec)
+    other_violations = [v for v in violations if v != _EMPTY_PARAMETERS_VIOLATION]
+    params_val = spec.get("parameters")
+    features_val = spec.get("features")
+    ambiguity_refusal = bool(
+        isinstance(params_val, list)
+        and len(params_val) == 0
+        and isinstance(features_val, list)
+        and len(features_val) == 0
+        and ambiguity_qs
+        and not other_violations
+    )
+    if ambiguity_refusal:
+        residual_errors = [e for e in errors if e not in _MIN_ITEMS_EMPTY_ARRAY_ERRORS]
+        if residual_errors:
+            ambiguity_refusal = False
+
+    if ambiguity_refusal:
+        ok = True
         status = "needs_clarification"
         blocks_codegen = True
-        questions = list(validation.clarification_questions)
+        # 空的 parameters 违规是拒猜路径本身允许的那一条；不再作为合同违规/错误计数
+        #（保留在 validation 与 normalizations 里可追溯）。
+        violations = other_violations
+        errors = [e for e in errors if e not in _MIN_ITEMS_EMPTY_ARRAY_ERRORS]
+        normalizations.append(
+            "parameters/features: empty ambiguity-refusal accepted -> needs_clarification, blocks_codegen=True"
+        )
+        questions = [
+            ClarificationQuestion(
+                target_kind=str(q.get("target_kind") or "assumption"),
+                target_id=str(q.get("target_id") or q.get("id") or "unknown"),
+                value=None,
+                unit="",
+                confidence=None,
+                evidence_ref=None,
+                evidence_note=None,
+                criticality="critical",
+                reason=str(q.get("reason") or "unreadable"),
+                suggested_question=str(
+                    q.get("question") or "图片无法辨认，请提供更清晰的图纸或补充关键尺寸。"
+                ),
+                blocking=True,
+            )
+            for q in ambiguity_qs
+        ]
     else:
-        status = "ready_to_downgrade"
-        blocks_codegen = False
-        questions = []
+        ok = (not violations) and (not errors)
+        if not ok:
+            status = "invalid_output"
+            blocks_codegen = True
+            questions = list(validation.clarification_questions)
+        elif validation.needs_clarification or validation.blocks_codegen:
+            status = "needs_clarification"
+            blocks_codegen = True
+            questions = list(validation.clarification_questions)
+        else:
+            status = "ready_to_downgrade"
+            blocks_codegen = False
+            questions = []
 
     return VLMOutputCheck(
         spec=spec,
@@ -1046,6 +1479,7 @@ def check_vlm_output(
         downgrade=downgrade,
         clarification_questions=questions,
         confidence_threshold=float(confidence_threshold),
+        ambiguity_refusal=ambiguity_refusal,
     )
 
 
