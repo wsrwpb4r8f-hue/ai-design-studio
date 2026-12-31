@@ -19,6 +19,7 @@ Hardcoded in code, never configurable off, thresholds immutable:
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 from ais.checks import wall_thickness as _wall_approx
@@ -31,6 +32,15 @@ TOL_VOLUME_SANITY = 1e-6
 DECLARED_WALL_PARAM_NAMES = ("wall_thickness",)
 
 AXIS_VECTORS = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
+
+# Parameter names that declare the *overall* axial extent of a coaxial body
+# (e.g. total_length, overall_length, full_height). When a coaxial cylinder/tube
+# height references such a parameter, the spec uses the "envelope + details"
+# notation (P05/P07 reference specs); otherwise coaxial cylinders are assumed
+# to be stacked end-to-end (sum of heights, e.g. stepped shaft 20 + 60 + 20).
+_TOTAL_EXTENT_NAME_RE = re.compile(
+    r"^(?:(?:total|overall|full|whole|part|shaft|axle|envelope|complete)_?(?:length|len|height))$"
+)
 
 
 def _res(vref: Any, pmap: dict[str, float]) -> float:
@@ -58,16 +68,23 @@ def _spec_parts(spec: dict[str, Any]) -> dict[str, Any]:
                     "L": _res(fp["length"], pmap),
                     "W": _res(fp["width"], pmap),
                     "H": _res(fp["height"], pmap),
+                    "height_ref": fp.get("height"),
                 }
             )
         elif f["type"] == "box_array":
+            pos = f.get("positions", {}) or {}
+            pitch_param = pos.get("pitch_param")
+            pitch = pmap.get(pitch_param) if pitch_param is not None else None
             box_arrays.append(
                 {
                     "id": f["id"],
                     "L": _res(fp["length"], pmap),
                     "W": _res(fp["width"], pmap),
                     "H": _res(fp["height"], pmap),
-                    "count": int(f.get("positions", {}).get("count", 1)),
+                    "count": int(pos.get("count", 1) or 1),
+                    "axis": pos.get("axis", "z"),
+                    "pitch": float(pitch) if pitch is not None else None,
+                    "centered": bool(pos.get("centered", True)),
                 }
             )
         elif f["type"] in ("cylinder", "tube"):
@@ -79,6 +96,7 @@ def _spec_parts(spec: dict[str, Any]) -> dict[str, Any]:
                 "H": _res(fp["height"], pmap),
                 "inner": _res(fp["inner_diameter"], pmap) if f["type"] == "tube" else None,
                 "axis": f.get("axis", "z"),
+                "height_ref": fp["height"],
             }
             cyls.append(entry)
             if cyl is None:
@@ -86,28 +104,254 @@ def _spec_parts(spec: dict[str, Any]) -> dict[str, Any]:
     return {"pmap": pmap, "features": features, "boxes": boxes, "cyl": cyl, "cyls": cyls, "box_arrays": box_arrays}
 
 
-def expected_bbox(spec: dict[str, Any]) -> tuple[list[float], str]:
-    """Nominal bbox from PartSpec + base kind ('box' | 'cylinder' | 'tube')."""
+def _is_total_extent_ref(vref: Any) -> bool:
+    """True when a height ValueRef points at an overall-length parameter."""
+    return isinstance(vref, dict) and "param" in vref and bool(_TOTAL_EXTENT_NAME_RE.match(str(vref["param"])))
+
+
+def _coaxial_axial_extent(group: list[dict[str, Any]]) -> float:
+    """Axial length of coaxial cylinder/tube features on one axis.
+
+    PartSpec v1.0 has no axial-offset field, so two notations are possible:
+
+    * **stacked segments** (default): the segment heights add end-to-end along
+      the axis, e.g. a stepped shaft 20 + 60 + 20 = 100 mm. Taking ``max(H)``
+      here was the P05 false positive (it expected 60 mm for a 100 mm shaft).
+    * **declared envelope + details**: one feature's height directly references
+      an overall-length parameter (total_length / overall_length / full_height
+      ...), as in the P05/P07 reference specs; that parameter IS the axial
+      envelope and the other coaxial features are details inside it.
+
+    Heuristic limit: the envelope form is recognised by the parameter NAME of
+    the height reference (the only structural cue PartSpec v1.0 carries). A
+    spec that stacks segments while naming one of them ``total_length`` would
+    be read as an envelope; a spec that overlaps a flange inside an unnamed
+    envelope without a ``total_*`` parameter would be read as stacked.
+    """
+    heights = [float(c["H"]) for c in group]
+    if len(group) == 1:
+        return heights[0]
+    declared = [float(c["H"]) for c in group if _is_total_extent_ref(c.get("height_ref"))]
+    if declared:
+        return max(declared)
+    return sum(heights)
+
+
+def _envelope_assumption(code: str, axis: str, message: str, *, conservative: bool) -> dict[str, Any]:
+    """Structured marker for an envelope reading that is not exact.
+
+    ``conservative=True`` means the value is the strict reading of an ambiguous
+    PartSpec (the gate will refuse a smaller envelope instead of silently
+    accepting it); ``False`` records a modelling convention that the spec
+    format cannot express (e.g. boxes sharing the min corner in X/Y).
+    """
+    return {"code": code, "axis": axis, "message": message, "conservative": bool(conservative)}
+
+
+def _box_envelope(info: dict[str, Any]) -> tuple[list[float], list[dict[str, Any]]]:
+    """Box / box_array envelope with explicit assumption records (#131-1).
+
+    Determinable pieces (exact):
+
+    * single ``box``: (length, width, height).
+    * ``box_array``: the array extent along ``positions.axis`` is exactly
+      ``(count - 1) * pitch + size_along_axis``; each array sits on top of the
+      base box (fins convention, P09), so Z adds the array's local Z extent.
+      A ``centered=true`` array is symmetric about the part centre on its axis,
+      so the axis envelope is ``max(base_extent, span)``; a ``centered=false``
+      array starts at the origin and extends +axis, so its reach is the full
+      span from the origin (conservative: no start-offset field exists).
+
+    Ambiguous pieces (recorded in ``assumptions``, never silently maxed):
+
+    * multiple ``box`` with a height referencing a ``total_*`` parameter:
+      that parameter is the declared Z envelope (m3-v2 "envelope + details"
+      notation, P02 L-bracket); other boxes are details inside it.
+    * multiple ``box`` without offset field and without a ``total_*`` height:
+      Z is read as axial stacking ``sum(height)`` (same default as coaxial
+      cylinder/tube stacking). This is a **conservative boundary**: the old
+      ``max(height)`` let a squished stacked model pass (false positive).
+    * X/Y of multiple boxes: ``max(length)`` / ``max(width)`` under the
+      shared-min-corner convention; PartSpec v1.0 has no box offset field, so
+      this is always flagged.
+    """
+    boxes = info["boxes"]
+    arrays = info.get("box_arrays") or []
+    assumptions: list[dict[str, Any]] = []
+
+    if boxes:
+        Ls = [float(b["L"]) for b in boxes]
+        Ws = [float(b["W"]) for b in boxes]
+        Hs = [float(b["H"]) for b in boxes]
+        L = max(Ls)
+        W = max(Ws)
+        if len(boxes) == 1:
+            H = Hs[0]
+        else:
+            declared = [float(b["H"]) for b in boxes if _is_total_extent_ref(b.get("height_ref"))]
+            if declared:
+                H = max(declared)
+                assumptions.append(
+                    _envelope_assumption(
+                        "BOX_DECLARED_TOTAL_HEIGHT",
+                        "Z",
+                        f"multi-box: Z envelope={H:g} mm comes from a declared total-extent height parameter; other boxes are details inside it",
+                        conservative=False,
+                    )
+                )
+            else:
+                H = sum(Hs)
+                assumptions.append(
+                    _envelope_assumption(
+                        "MULTI_BOX_Z_STACKED",
+                        "Z",
+                        f"multi-box (no offset field, no total_* height): Z read as stacked sum(height)={H:g} mm "
+                        f"(conservative boundary; shared-min-corner reading would be {max(Hs):g} mm)",
+                        conservative=True,
+                    )
+                )
+            if any(abs(v - Ls[0]) > 1e-9 for v in Ls):
+                assumptions.append(
+                    _envelope_assumption(
+                        "MULTI_BOX_SHARED_MIN_CORNER_X",
+                        "X",
+                        f"multi-box: X envelope=max(length)={L:g} mm assumes boxes share the min corner in X "
+                        "(PartSpec v1.0 has no box offset field)",
+                        conservative=False,
+                    )
+                )
+            if any(abs(v - Ws[0]) > 1e-9 for v in Ws):
+                assumptions.append(
+                    _envelope_assumption(
+                        "MULTI_BOX_SHARED_MIN_CORNER_Y",
+                        "Y",
+                        f"multi-box: Y envelope=max(width)={W:g} mm assumes boxes share the min corner in Y "
+                        "(PartSpec v1.0 has no box offset field)",
+                        conservative=False,
+                    )
+                )
+    else:
+        L = W = H = 0.0
+
+    if arrays:
+        if len(arrays) > 1:
+            assumptions.append(
+                _envelope_assumption(
+                    "MULTI_BOX_ARRAY_COPLANAR",
+                    "Z",
+                    "multiple box_array features: each array is treated as sitting on the base top; Z takes the tallest one",
+                    conservative=False,
+                )
+            )
+        z_extra = 0.0
+        for a in arrays:
+            axis = a.get("axis") if a.get("axis") in ("x", "y", "z") else "z"
+            count = max(1, int(a.get("count") or 1))
+            pitch = a.get("pitch")
+            centered = bool(a.get("centered", True))
+            size_along = {"x": float(a["L"]), "y": float(a["W"]), "z": float(a["H"])}[axis]
+            if count > 1 and pitch is None:
+                span = size_along
+                assumptions.append(
+                    _envelope_assumption(
+                        "BOX_ARRAY_PITCH_UNRESOLVED",
+                        axis.upper(),
+                        f"box_array {a['id']}: pitch parameter could not be resolved; extent falls back to a single item",
+                        conservative=False,
+                    )
+                )
+            else:
+                span = (count - 1) * float(pitch or 0.0) + size_along
+            sx = span if axis == "x" else float(a["L"])
+            sy = span if axis == "y" else float(a["W"])
+            sz_local = span if axis == "z" else float(a["H"])
+            L = max(L, sx)
+            W = max(W, sy)
+            z_extra = max(z_extra, sz_local)
+            if count > 1 and axis in ("x", "y") and not centered:
+                assumptions.append(
+                    _envelope_assumption(
+                        "BOX_ARRAY_ORIGIN_ANCHORED",
+                        axis.upper(),
+                        f"box_array {a['id']}: centered=false, first instance assumed anchored at the origin and extending +{axis}; "
+                        f"reach=(count-1)*pitch+size={span:g} mm (PartSpec v1.0 has no array start-offset field)",
+                        conservative=True,
+                    )
+                )
+            if count > 1 and axis == "z":
+                assumptions.append(
+                    _envelope_assumption(
+                        "BOX_ARRAY_Z_STACKED",
+                        "Z",
+                        f"box_array {a['id']}: axis=z, array stacked above the base top, Z extent=(count-1)*pitch+height={span:g} mm",
+                        conservative=True,
+                    )
+                )
+        H = H + z_extra
+
+    return [L, W, H], assumptions
+
+
+def expected_bbox_envelope(spec: dict[str, Any]) -> dict[str, Any]:
+    """Nominal bbox plus derivation metadata (``expected_bbox`` with assumptions).
+
+    Returns ``{"bbox", "base", "exact", "conservative", "assumptions"}``:
+
+    * ``exact``: every axis was derived without any assumption marker.
+    * ``conservative``: at least one ambiguous reading uses the strict
+      (no-false-positive) boundary instead of the lenient ``max``.
+    * ``assumptions``: list of ``{code, axis, message, conservative}`` records;
+      ``check_c2`` / ``check_c3`` copy them into their ``details`` and append
+      an ``ENVELOPE ASSUMPTION`` note to the check message, so nothing is
+      silently maxed.
+    """
     info = _spec_parts(spec)
     if info["boxes"]:
-        arrays = info.get("box_arrays") or []
-        L = max([b["L"] for b in info["boxes"]] + [a["L"] for a in arrays])
-        W = max([b["W"] for b in info["boxes"]] + [a["W"] for a in arrays])
-        # A box_array (e.g. fins) is stacked on top of the base box.
-        H = max(b["H"] for b in info["boxes"]) + (max(a["H"] for a in arrays) if arrays else 0.0)
-        return [L, W, H], "box"
+        bbox, assumptions = _box_envelope(info)
+        return {
+            "bbox": bbox,
+            "base": "box",
+            "exact": not assumptions,
+            "conservative": any(a["conservative"] for a in assumptions),
+            "assumptions": assumptions,
+        }
     if info["cyls"]:
-        # Outer envelope across all coaxial cylinder/tube features (flange bushing,
-        # stepped shaft); a single cylinder/tube keeps the original [D, D, H].
-        D = max(c["D"] for c in info["cyls"])
-        H = max(c["H"] for c in info["cyls"])
-        axis = info["cyls"][0].get("axis", "z")
-        if axis == "x":
-            return [H, D, D], info["cyls"][0]["type"]
-        if axis == "y":
-            return [D, H, D], info["cyls"][0]["type"]
-        return [D, D, H], info["cyls"][0]["type"]
-    return [0.0, 0.0, 0.0], "unknown"
+        groups: dict[str, list[dict[str, Any]]] = {"x": [], "y": [], "z": []}
+        for c in info["cyls"]:
+            axis = c.get("axis", "z")
+            groups[axis if axis in groups else "z"].append(c)
+        extent = {"x": 0.0, "y": 0.0, "z": 0.0}
+        for axis, group in groups.items():
+            if not group:
+                continue
+            d_max = max(float(c["D"]) for c in group)
+            axial = _coaxial_axial_extent(group)
+            for ax in ("x", "y", "z"):
+                extent[ax] = max(extent[ax], axial if ax == axis else d_max)
+        return {
+            "bbox": [extent["x"], extent["y"], extent["z"]],
+            "base": info["cyls"][0]["type"],
+            "exact": True,
+            "conservative": False,
+            "assumptions": [],
+        }
+    return {"bbox": [0.0, 0.0, 0.0], "base": "unknown", "exact": False, "conservative": False, "assumptions": []}
+
+
+def expected_bbox(spec: dict[str, Any]) -> tuple[list[float], str]:
+    """Nominal bbox from PartSpec + base kind ('box' | 'cylinder' | 'tube').
+
+    Box / box_array envelopes are computed in ``_box_envelope``; call
+    ``expected_bbox_envelope`` when the assumption markers are needed.
+    """
+    env = expected_bbox_envelope(spec)
+    return env["bbox"], env["base"]
+
+
+def _envelope_note(env: dict[str, Any]) -> str:
+    if not env.get("assumptions"):
+        return ""
+    return " | ENVELOPE ASSUMPTION: " + "; ".join(f"[{a['code']}] {a['message']}" for a in env["assumptions"])
 
 
 def expected_holes(spec: dict[str, Any]) -> list[dict[str, Any]]:
@@ -270,7 +514,8 @@ def check_c2(
     model_volume: float | None = None,
     analytic_volume_override: float | None = None,
 ) -> CheckResult:
-    nom_bbox, _base = expected_bbox(spec)
+    env = expected_bbox_envelope(spec)
+    nom_bbox = env["bbox"]
     bbox_deltas = [abs(measurement.bbox_size[i] - nom_bbox[i]) for i in range(3)]
     bbox_ok = all(d <= TOL_LINEAR_MM + 1e-12 for d in bbox_deltas)
 
@@ -310,15 +555,23 @@ def check_c2(
         tolerance=TOL_LINEAR_MM,
         method=f"STEP re-read bounding_box().size (≤0.01 mm); {vol_method}",
         approximate=False,
-        message="; ".join(reasons) if reasons else "bbox matches nominal on all axes; volume sanity passed",
-        details={"bbox_deltas": bbox_deltas, "bbox_ok": bbox_ok, "volume_ok": vol_ok},
+        message=("; ".join(reasons) if reasons else "bbox matches nominal on all axes; volume sanity passed") + _envelope_note(env),
+        details={
+            "bbox_deltas": bbox_deltas,
+            "bbox_ok": bbox_ok,
+            "volume_ok": vol_ok,
+            "envelope_exact": env["exact"],
+            "envelope_conservative": env["conservative"],
+            "envelope_assumptions": env["assumptions"],
+        },
     )
 
 
 def check_c3(spec: dict[str, Any], measurement: MeasurementReport) -> CheckResult:
     info = _spec_parts(spec)
     pmap = info["pmap"]
-    nom_bbox, base = expected_bbox(spec)
+    env = expected_bbox_envelope(spec)
+    nom_bbox, base = env["bbox"], env["base"]
     items: list[dict[str, Any]] = []
     for i, ax in enumerate("XYZ"):
         items.append(
@@ -379,8 +632,14 @@ def check_c3(spec: dict[str, Any], measurement: MeasurementReport) -> CheckResul
         tolerance=TOL_LINEAR_MM,
         method="STEP re-read B-rep exact measurement (bbox + cylindrical faces)",
         approximate=False,
-        message="; ".join(reasons) if reasons else f"all {len(items)} key dimensions within 0.01 mm",
-        details={"items": items, "max_delta": max((it["delta"] for it in items if it["delta"] is not None), default=None)},
+        message=("; ".join(reasons) if reasons else f"all {len(items)} key dimensions within 0.01 mm") + _envelope_note(env),
+        details={
+            "items": items,
+            "max_delta": max((it["delta"] for it in items if it["delta"] is not None), default=None),
+            "envelope_exact": env["exact"],
+            "envelope_conservative": env["conservative"],
+            "envelope_assumptions": env["assumptions"],
+        },
     )
 
 

@@ -1,0 +1,147 @@
+{
+  "schema_version": "phase2c-demo/1.0",
+  "glb_file": "demo.glb",
+  "bind_by": "node.name",
+  "units": "mm",
+  "glb_units": "m",
+  "root_node": "assembly",
+  "coord_note": "assembly.json 的坐标/轴/范围均在装配坐标系中给出（Z-up，单位 mm）；demo.glb 的节点 translation 为 glTF 米制且仍处于父节点 assembly 的 Z-up 空间（根节点 assembly 带 [-0.7071068,0,0,0.7071068] 的 Z-up→Y-up 四元数）。前端换算：node.position = rest_position / 1000，线性位移 = axis * value_mm / 1000，爆炸位移 = explode_vector * factor / 1000（explode_vector 为 factor=1 时的毫米位移）。旋转对子节点自身四元数施加：node.quaternion.copy(restQuat).multiply(setFromAxisAngle(axis, angleRad))。",
+  "generator": "demos/phase2c_assembly/generate_demo.py",
+  "geometry_template": {
+    "template_part": "arm_template",
+    "reused_by": [
+      "arm_a",
+      "arm_b"
+    ],
+    "dedupe": "copy.copy(template) shares TopoDS_TShape; GLB meshes share buffer accessors",
+    "bind_warning": "build123d 0.15.0 names every mesh of the shared template after the last instance (both arm meshes are named 'arm_b'); node.name remains unique, so front-end lookup MUST use node.name via getObjectByName."
+  },
+  "nodes": [
+    {
+      "name": "base",
+      "kind": "base",
+      "label": "带孔底板 200×140×8 mm（4×Ø8 角孔）",
+      "pivot_local_origin": true,
+      "joint_type": "fixed",
+      "axis": null,
+      "range": null,
+      "unit": null,
+      "rest_position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rest_value": 0.0,
+      "explode_vector": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "pivot_world": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "arm_a",
+      "kind": "arm",
+      "label": "摆臂 A（RevoluteJoint，绕 +Z 铰接）",
+      "pivot_local_origin": true,
+      "joint_type": "revolute",
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        -90.0,
+        90.0
+      ],
+      "unit": "deg",
+      "rest_position": [
+        -55.0,
+        -35.0,
+        7.0
+      ],
+      "rest_value": 0.0,
+      "explode_vector": [
+        0.0,
+        0.0,
+        25.0
+      ],
+      "pivot_world": [
+        -55.0,
+        -35.0,
+        7.0
+      ]
+    },
+    {
+      "name": "arm_b",
+      "kind": "arm",
+      "label": "摆臂 B（RevoluteJoint，与 arm_a 共用 TShape 几何模板）",
+      "pivot_local_origin": true,
+      "joint_type": "revolute",
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        -90.0,
+        90.0
+      ],
+      "unit": "deg",
+      "rest_position": [
+        55.0,
+        -35.0,
+        7.0
+      ],
+      "rest_value": 0.0,
+      "explode_vector": [
+        0.0,
+        0.0,
+        25.0
+      ],
+      "pivot_world": [
+        55.0,
+        -35.0,
+        7.0
+      ]
+    },
+    {
+      "name": "slider_a",
+      "kind": "slider",
+      "label": "滑块 A（LinearJoint，沿 +Z 平移 0..60 mm）",
+      "pivot_local_origin": true,
+      "joint_type": "linear",
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        0.0,
+        60.0
+      ],
+      "unit": "mm",
+      "rest_position": [
+        0.0,
+        -50.0,
+        4.0
+      ],
+      "rest_value": 0.0,
+      "explode_vector": [
+        0.0,
+        0.0,
+        25.0
+      ],
+      "pivot_world": [
+        0.0,
+        -50.0,
+        4.0
+      ]
+    }
+  ],
+  "glb_bytes": 184880
+}

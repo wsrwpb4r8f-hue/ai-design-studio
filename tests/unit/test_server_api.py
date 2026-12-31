@@ -143,7 +143,7 @@ def test_health_reports_engine_sandbox_dual_brain_without_key(tmp_path, sandbox_
     assert "api_key" not in llm
     assert body["limits"]["max_repair_attempts"] == 3
     assert body["limits"]["max_llm_calls"] == 8
-    assert body["prompt_version"] == "m3-v1"
+    assert body["prompt_version"] == "m3-v2"
     assert SECRET not in r.text
     assert "sk-" not in r.text
 

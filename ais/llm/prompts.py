@@ -22,13 +22,13 @@ import json
 import re
 from typing import Any
 
-PROMPT_VERSION = "m3-v1"
+PROMPT_VERSION = "m3-v2"
 
 # ---------------------------------------------------------------------------
 # 公共：PartSpec v1.0 规则摘要（给 Clarify/Spec 调用，离线内嵌，非联网）
 # ---------------------------------------------------------------------------
 PART_SPEC_RULES = """\
-【PartSpec v1.0 硬规则（必须全部遵守，输出必须能被 JSON Schema + 语义校验器一次通过）】
+【PartSpec v1.0 硬规则（Prompt 版本 m3-v2；必须全部遵守，输出必须能被 JSON Schema + 语义校验器一次通过）】
 顶层字段（全部必填，禁止任何额外字段）：
   schema_version: 固定 "1.0"
   part_type: 枚举之一 mounting_plate | bracket | flange | enclosure | shaft | disk | bushing | bridge_block | heat_sink | counterbored_plate | custom
@@ -41,6 +41,7 @@ PART_SPEC_RULES = """\
       - confirmed: source="user" 时必须是 true；ai_default 且用户未确认时必须 false
       - criticality: "critical"（缺了会影响几何/装配的关键尺寸）或 "secondary"（次要/可默认）
   constraints[]: 工程约束（不得写进 parameters），每项必含 id / kind / value / unit / source / confirmed
+      - id 必须匹配正则 ^[a-z][a-z0-9_]{0,31}$（小写字母开头，仅小写字母/数字/下划线，≤32 字符；集合内唯一）——不得写 C1 / C2 这类大写编号（见 R1）
       - kind: min_wall（unit "mm"，>0）| clearance（unit "mm"，>=0）| max_aspect_ratio（unit "ratio"，>0）
   features[]: 特征清单，id 为 F1, F2…（^F[0-9]{1,3}$），type 为枚举之一：
       box            params: length, width, height（ValueRef）
@@ -48,16 +49,16 @@ PART_SPEC_RULES = """\
       tube           params: outer_diameter, inner_diameter, height
       through_hole   params: diameter；positions（必须）
       counterbored_hole params: diameter, counterbore_diameter, counterbore_depth；positions（必须）
-      through_slot   params: length, width；positions（可选）
+      through_slot   params: length, width；positions（必须）
       corner_fillet  params: radius
       box_array      params: length, width, height；positions（必须，linear_array）
     ValueRef 只能是 {"param": "<参数名>"} 或 {"literal": <数值>}（禁止裸字符串/裸数字）
     positions 只能是：
       {"kind":"corners","inset_param":"<参数名>"}
-      {"kind":"polar_array","count":N,"pcd_param":"<参数名>","start_angle_param":"<可选参数名>"}
+      {"kind":"polar_array","count":N,"pcd_param":"<mm 参数名>","start_angle_param":"<deg 参数名>"}（四个键全部必填）
       {"kind":"explicit_xy","points":[{"x":ValueRef,"y":ValueRef}, ...]}
       {"kind":"linear_array","axis":"x|y|z","count":N,"pitch_param":"<参数名>","centered":true|false}
-    可选 axis: "x" | "y" | "z"（缺省 z）
+    axis（可选，缺省 z）：只能是 "x" | "y" | "z"，且只允许作为特征顶层字段出现在 cylinder / tube / through_hole / counterbored_hole / through_slot 上；box / corner_fillet / box_array 禁止写 axis（box_array 的轴写在 positions.axis 里，见 R2）
   assumptions[]: id 为 A1, A2…（^A[0-9]{1,3}$），必含 id / text / source / affects[]
       - affects[] 必须引用已存在的参数名、约束 id 或特征 id
       - 每个 secondary 的 ai_default 参数/约束都必须写进某条 assumption 的 affects（次要默认留痕，不阻塞）
@@ -77,12 +78,29 @@ PART_SPEC_RULES = """\
   - 消息要短、具体、可执行（例如「四角通孔的孔中心距相邻两边多少？建议 10 mm」）。
   - 信息足够时不追问：need_clarification=false, questions=[], 直接给完整 spec。
 【几何可行性（结构校验之外还会做语义校验 S1–S12）】
-  - through_hole / counterbored_hole 直径 < min(length, width)；counterbore_diameter > diameter
-  - corners: inset >= hole_d/2 且 2*inset + hole_d <= min(length, width)
-  - polar_array: pcd + hole_d <= 外径；相邻孔弦长 pcd*sin(pi/count) >= hole_d
-  - explicit_xy: 孔心到四边 >= hole_d/2；任意两孔中心距 >= (d_i+d_j)/2
+  - through_hole / counterbored_hole 直径 < min(length, width)；counterbore_diameter > diameter（box 基体）
+  - corners: inset >= hole_d/2 且 2*inset + hole_d <= min(length, width)（仅限 box 基体）
+  - polar_array: pcd + hole_d <= 外径；相邻孔弦长 pcd*sin(pi/count) >= hole_d（圆柱/tube 或 box 基体）
+  - explicit_xy: 孔心到四边 >= hole_d/2；任意两孔中心距 >= (d_i+d_j)/2（仅限 box 基体）
   - corner_fillet: corner_r <= 0.5*min(length, width)
+  - 同轴 cylinder/tube：默认按轴向首尾堆叠，轴向总长 = 各段 height 之和（例：阶梯轴 20+60+20=100）；若某段 height 直接引用总长参数（如 total_length），则以该总长作为轴向包络（其余段为包络内的分段/法兰）
   - 所有参数名引用必须存在；长度槽位引用 mm 参数，角度槽位引用 deg 参数
+【三条硬规则（Schema / 语义校验器直接拒绝；正例 ✅ / 反例 ❌）】
+R1. constraints[].id 必须匹配 ^[a-z][a-z0-9_]{0,31}$（小写字母开头，仅小写字母/数字/下划线，≤32 字符，集合内唯一）；不得用 C1 / C2 这类大写编号。
+    正例 ✅ {"id": "min_wall_main", "kind": "min_wall", "value": 1.0, "unit": "mm", "source": "ai_default", "confirmed": false}
+    反例 ❌ {"id": "C1", ...} 或 {"id": "C2", ...}（大写字母 → Schema pattern 不匹配，整份 PartSpec 被判 SCHEMA_INVALID）
+R2. axis 字段只允许出现在 Schema 允许的特征分支（闭合对象，多写即 oneOf matched 0）：允许在 cylinder / tube / through_hole / counterbored_hole / through_slot 的顶层；禁止在 box / corner_fillet / box_array 的顶层（box_array 的阵列轴向写在 positions.axis，不在特征顶层）。
+    正例 ✅ {"id": "F1", "type": "cylinder", "axis": "x", "params": {"diameter": {"param": "middle_d"}, "height": {"param": "total_length"}}}
+    正例 ✅ {"id": "F2", "type": "through_hole", "axis": "y", "params": {"diameter": {"param": "hole_d"}}, "positions": {"kind": "corners", "inset_param": "hole_inset"}}
+    反例 ❌ {"id": "F1", "type": "box", "axis": "z", "params": {"length": {"param": "length"}, "width": {"param": "width"}, "height": {"param": "height"}}}
+    反例 ❌ {"id": "F2", "type": "box_array", "axis": "z", "params": {"length": {"param": "fin_length"}, "width": {"param": "fin_width"}, "height": {"param": "fin_height"}}, "positions": {"kind": "linear_array", "axis": "y", "count": 5, "pitch_param": "fin_pitch", "centered": true}}
+R3. 圆柱 / 圆盘 / 法兰基体（cylinder / tube）上的孔：
+    （a）中心通孔：用 tube 基体（outer_diameter=外径、inner_diameter=中心孔径、height=厚度/高度）表达，不要写 through_hole + explicit_xy（语义校验器会对圆柱基体报 UNRESOLVED_VALUE: explicit_xy positions require a box base feature）。
+        正例 ✅ {"id": "F1", "type": "tube", "params": {"outer_diameter": {"param": "outer_d"}, "inner_diameter": {"param": "bore_d"}, "height": {"param": "thickness"}}}
+        反例 ❌ {"id": "F1", "type": "cylinder", "params": {"diameter": {"param": "outer_d"}, "height": {"param": "thickness"}}} + {"id": "F2", "type": "through_hole", "params": {"diameter": {"param": "bore_d"}}, "positions": {"kind": "explicit_xy", "points": [{"x": {"literal": 0}, "y": {"literal": 0}}]}}
+    （b）螺栓圆 / 圆周阵列孔：through_hole（或 counterbored_hole）+ positions {"kind": "polar_array", "count": N, "pcd_param": "<mm 参数>", "start_angle_param": "<deg 参数>"}，N ≥ 2，pcd + hole_d ≤ 外径，相邻孔弦长 pcd*sin(pi/N) ≥ hole_d，孔内缘不侵入 inner_diameter。
+        正例 ✅ {"id": "F2", "type": "through_hole", "params": {"diameter": {"param": "bolt_d"}}, "positions": {"kind": "polar_array", "count": 6, "pcd_param": "bolt_pcd", "start_angle_param": "start_angle"}}
+        反例 ❌ 在 cylinder / tube 基体上用 corners 或 explicit_xy 定位孔（corners 与 explicit_xy 只允许 box 基体，语义校验器报 UNRESOLVED_VALUE）。
 """
 
 CLARIFY_AND_SPEC_PROMPT = (

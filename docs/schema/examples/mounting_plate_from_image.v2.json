@@ -1,0 +1,169 @@
+{
+  "schema_version": "2.0",
+  "input_mode": "image",
+  "part_type": "mounting_plate",
+  "title": "图生带孔安装板（PartSpec v2.0 正例）",
+  "summary": "从 2 张产品照片（俯视带尺寸标注 + 等轴测）估算的 100×60×8 mm 安装板，四角 4×Ø6 通孔（孔心距边 10 mm），四角 R5 圆角；critical 估算值已由用户逐项确认，次要圆角半径为未确认估算（不阻塞）",
+  "parameters": [
+    {
+      "name": "length",
+      "value": 100,
+      "unit": "mm",
+      "min": 10,
+      "max": 500,
+      "description": "板长 X",
+      "source": "image_estimate",
+      "confirmed": true,
+      "criticality": "critical",
+      "confidence": 0.95,
+      "estimated": true,
+      "evidence_ref": "E1",
+      "estimate_note": "俯视图线性标注 OCR：100"
+    },
+    {
+      "name": "width",
+      "value": 60,
+      "unit": "mm",
+      "min": 10,
+      "max": 500,
+      "description": "板宽 Y",
+      "source": "image_estimate",
+      "confirmed": true,
+      "criticality": "critical",
+      "confidence": 0.92,
+      "estimated": true,
+      "evidence_ref": "E1",
+      "estimate_note": "俯视图线性标注 OCR：60"
+    },
+    {
+      "name": "thickness",
+      "value": 8,
+      "unit": "mm",
+      "min": 1,
+      "max": 100,
+      "description": "板厚 Z",
+      "source": "image_estimate",
+      "confirmed": true,
+      "criticality": "critical",
+      "confidence": 0.7,
+      "estimated": true,
+      "evidence_ref": "E2",
+      "estimate_note": "等轴测图按板长比例换算并做透视校正：约 8"
+    },
+    {
+      "name": "hole_d",
+      "value": 6,
+      "unit": "mm",
+      "min": 1,
+      "max": 20,
+      "description": "四角通孔直径",
+      "source": "image_estimate",
+      "confirmed": true,
+      "criticality": "critical",
+      "confidence": 0.88,
+      "estimated": true,
+      "evidence_ref": "E1",
+      "estimate_note": "俯视图孔径标注 OCR：4×Ø6"
+    },
+    {
+      "name": "hole_inset",
+      "value": 10,
+      "unit": "mm",
+      "min": 0,
+      "max": 50,
+      "description": "孔中心距相邻两边的距离",
+      "source": "image_estimate",
+      "confirmed": true,
+      "criticality": "critical",
+      "confidence": 0.75,
+      "estimated": true,
+      "evidence_ref": "E1",
+      "estimate_note": "按俯视图像素比例（板长 100 mm 标定）换算：约 10"
+    },
+    {
+      "name": "corner_r",
+      "value": 5,
+      "unit": "mm",
+      "min": 0,
+      "max": 20,
+      "description": "四角竖直棱圆角半径",
+      "source": "image_estimate",
+      "confirmed": false,
+      "criticality": "secondary",
+      "confidence": 0.6,
+      "estimated": true,
+      "evidence_ref": "E2",
+      "estimate_note": "等轴测图圆角目视估计：约 R5（次要参数，未确认不阻塞代码生成）"
+    }
+  ],
+  "constraints": [
+    {
+      "id": "min_wall",
+      "kind": "min_wall",
+      "value": 1.0,
+      "unit": "mm",
+      "source": "ai_default",
+      "confirmed": false
+    }
+  ],
+  "features": [
+    {
+      "id": "F1",
+      "type": "box",
+      "params": {
+        "length": { "param": "length" },
+        "width": { "param": "width" },
+        "height": { "param": "thickness" }
+      }
+    },
+    {
+      "id": "F2",
+      "type": "through_hole",
+      "params": {
+        "diameter": { "param": "hole_d" }
+      },
+      "positions": {
+        "kind": "corners",
+        "inset_param": "hole_inset"
+      }
+    },
+    {
+      "id": "F3",
+      "type": "corner_fillet",
+      "params": {
+        "radius": { "param": "corner_r" }
+      }
+    }
+  ],
+  "assumptions": [
+    {
+      "id": "A1",
+      "text": "照片有轻微透视，厚度按等轴测图与板长比例校正为 8 mm",
+      "source": "image_estimate",
+      "affects": ["thickness"]
+    },
+    {
+      "id": "A2",
+      "text": "未指定最小壁厚要求，采用默认 min_wall=1.0 mm（次要默认约束，留痕不阻塞）",
+      "source": "ai_default",
+      "affects": ["min_wall"]
+    }
+  ],
+  "open_questions": [],
+  "evidence": [
+    {
+      "id": "E1",
+      "image_id": "img_001",
+      "view_type": "dimensioned_photo",
+      "bbox_norm": { "x1": 0.12, "y1": 0.18, "x2": 0.88, "y2": 0.82 },
+      "note": "俯视带尺寸标注照片：标注 100 / 60 / 4×Ø6 / 孔心距边 10"
+    },
+    {
+      "id": "E2",
+      "image_id": "img_002",
+      "view_type": "iso",
+      "bbox_norm": { "x1": 0.08, "y1": 0.1, "x2": 0.92, "y2": 0.9 },
+      "note": "等轴测照片：用于板厚与圆角半径的估算"
+    }
+  ]
+}

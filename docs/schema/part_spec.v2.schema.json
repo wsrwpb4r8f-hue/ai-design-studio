@@ -1,0 +1,1082 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-design-studio:schema:part-spec:v2.0",
+  "title": "AI Design Studio PartSpec v2.0（图生 CAD 扩展）",
+  "description": "PartSpec v2.0 的正式 JSON Schema（JSON Schema Draft 2020-12，结构校验层）。v2.0 在 v1.0 的全部闭合分支（additionalProperties: false）与 R1/R2/R3 约束基础上只做加法：schema_version 固定为 \"2.0\"；新增顶层 input_mode 与 evidence（图像来源与归一化 bbox）；Parameter/Constraint 的 source 枚举新增 \"image_estimate\"，并新增可选 confidence（0.0..1.0）、estimated（bool）、evidence_ref（引用 evidence[].id）、estimate_note；Assumption.source 同样新增 \"image_estimate\"；OpenQuestion 新增可选 reason（unreadable/ambiguous/occluded/no_scale）。本文件只负责结构校验；S1–S12 与 v2 新增的 S13–S16 跨字段/语义规则由语义校验层执行（见 $comment 与 docs/PHASE2_RESEARCH.md §2.3）。v1.0 schema 原封不动保留（docs/schema/part_spec.v1.schema.json），继续作为文字输入路径与回归基准。",
+  "$comment": "结构层查不了、必须由语义校验器查的规则（v1.0：S1–S12；v2.0 新增 S13–S16）：唯一性、引用完整性、数值在 min..max 内、几何约束、critical 的 ai_default 未确认必须写入 open_questions 并阻塞代码生成；v2 新增：S13 input_mode 含 image（image / text_and_image）时必须提供非空 evidence[]；S14 source==\"image_estimate\" 的参数/约束必须带 confidence 与 evidence_ref（且 evidence_ref 必须命中 evidence[].id）；S15 criticality==\"critical\" 且 source==\"image_estimate\" 且 confirmed==false 的参数必须存在对应的 open_questions(blocking=true, status=open)，并阻塞代码生成；S16 evidence[].bbox_norm 的 x1/y1/x2/y2 必须在 [0,1] 内且 x2>x1、y2>y1。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "input_mode",
+    "part_type",
+    "title",
+    "summary",
+    "parameters",
+    "constraints",
+    "features",
+    "assumptions",
+    "open_questions"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "2.0",
+      "description": "PartSpec 版本号，本 schema 固定为 \"2.0\"（v1.0 文档请走 part_spec.v1.schema.json）。"
+    },
+    "input_mode": {
+      "enum": [
+        "text",
+        "image",
+        "text_and_image"
+      ],
+      "description": "输入模式：text=纯文字（等价 v1 路径）；image=仅图片；text_and_image=图片+文字补充。含 image 时必须提供非空 evidence（语义规则 S13）。"
+    },
+    "part_type": {
+      "enum": [
+        "mounting_plate",
+        "bracket",
+        "flange",
+        "enclosure",
+        "shaft",
+        "disk",
+        "bushing",
+        "bridge_block",
+        "heat_sink",
+        "counterbored_plate",
+        "custom"
+      ],
+      "description": "零件类型枚举（可扩展需升级 schema 版本）。无需专用类型的零件用 \"custom\"。"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120,
+      "description": "零件标题。"
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000,
+      "description": "一句话规格摘要（给人看，不参与几何计算）。"
+    },
+    "parameters": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/Parameter"
+      },
+      "description": "仅放几何参数（长度/角度）。工程约束（如 min_wall）放 constraints，不得混入这里。name 在数组内必须唯一（语义校验层）。"
+    },
+    "constraints": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Constraint"
+      },
+      "description": "工程约束段（由 parameters 迁出）：如 min_wall / max_aspect_ratio / clearance。id 在数组内必须唯一（语义校验层）。"
+    },
+    "features": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/Feature"
+      },
+      "description": "结构化特征清单。id 在数组内必须唯一（语义校验层）。"
+    },
+    "assumptions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Assumption"
+      },
+      "description": "AI 假设/建模约定（逐条留痕）。"
+    },
+    "open_questions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/OpenQuestion"
+      },
+      "description": "待用户确认的问题。critical 的 ai_default 未确认参数必须在此登记（blocking=true, status=open），并阻塞进入代码生成。"
+    },
+    "evidence": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/EvidenceItem"
+      },
+      "description": "图像来源列表（原图证据）。含 image 的 input_mode 必填且非空（S13）；每个 source=\"image_estimate\" 的参数/约束通过 evidence_ref 引用其中 id（S14）。"
+    }
+  },
+  "$defs": {
+    "EvidenceId": {
+      "type": "string",
+      "pattern": "^E[0-9]{1,3}$",
+      "description": "证据条目 id，如 E1、E12（供 evidence_ref 引用）。"
+    },
+    "NormalizedBBox": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "x1",
+        "y1",
+        "x2",
+        "y2"
+      ],
+      "properties": {
+        "x1": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "y1": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "x2": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "y2": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        }
+      },
+      "description": "图像内归一化包围盒（左上原点，x 向右、y 向下），取值 [0,1]；语义规则 S16 另查 x2>x1 且 y2>y1。"
+    },
+    "EvidenceItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "image_id",
+        "view_type"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/EvidenceId"
+        },
+        "image_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "输入图片标识（如 img_001 / 上传文件在项目 inputs/ 中的 id）；日志只记 sha256 与字节数，绝不记 base64。"
+        },
+        "view_type": {
+          "enum": [
+            "front",
+            "top",
+            "right",
+            "left",
+            "bottom",
+            "back",
+            "iso",
+            "dimensioned_photo",
+            "section",
+            "other"
+          ],
+          "description": "该证据对应的视图类型（多视图照片要求逐张标注；带尺寸标注的图用 dimensioned_photo）。"
+        },
+        "bbox_norm": {
+          "$ref": "#/$defs/NormalizedBBox"
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "读图备注（例如标注文字、遮挡说明）。"
+        }
+      },
+      "description": "单条图像证据：image_id + view_type + 归一化 bbox_norm + 备注；id 供参数/约束的 evidence_ref 引用，id 在数组内唯一（语义校验层）。"
+    },
+    "ParamName": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,31}$",
+      "description": "参数名：小写字母开头，仅小写字母/数字/下划线，≤32 字符。"
+    },
+    "RefId": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_]{0,31}$",
+      "description": "可引用对象的 id（参数名、特征 id 如 F1、约束 id、假设 id 如 A1）。"
+    },
+    "ValueRef": {
+      "description": "参数值引用：{\"param\": \"<参数名>\"} 引用 parameters[].name，或 {\"literal\": <数值>} 字面量。不能是裸字符串/裸数字。",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "param"
+          ],
+          "properties": {
+            "param": {
+              "$ref": "#/$defs/ParamName"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "literal"
+          ],
+          "properties": {
+            "literal": {
+              "type": "number"
+            }
+          }
+        }
+      ]
+    },
+    "Parameter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "value",
+        "unit",
+        "min",
+        "max",
+        "description",
+        "source",
+        "confirmed",
+        "criticality"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/ParamName"
+        },
+        "value": {
+          "type": "number"
+        },
+        "unit": {
+          "enum": [
+            "mm",
+            "deg"
+          ],
+          "description": "每个参数自带单位：长度 mm，角度 deg（不写死 mm）。"
+        },
+        "min": {
+          "type": "number"
+        },
+        "max": {
+          "type": "number"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "source": {
+          "enum": [
+            "user",
+            "ai_default",
+            "image_estimate"
+          ],
+          "description": "user=用户原话/回答给出；ai_default=AI 补的默认值（用户确认后转 source=user 且 confirmed=true）；image_estimate=从图片估算（须带 confidence 与 evidence_ref，见 S14；用户确认后可保持 source=image_estimate 且 confirmed=true）。"
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "是否已被用户确认。source=user 必须为 true；critical 且 ai_default 且 false 时必须登记 open_questions 并阻塞代码生成。"
+        },
+        "criticality": {
+          "enum": [
+            "critical",
+            "secondary"
+          ],
+          "description": "critical=关键尺寸（未确认的 ai_default 阻塞代码生成）；secondary=次要参数（可直接用默认但须留痕）。"
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "description": "估算置信度 0.0..1.0（source=image_estimate 时必填，S14）。"
+        },
+        "estimated": {
+          "type": "boolean",
+          "description": "true=该数值是估算值（UI 需显著标注），不得参与「精确公差」声明。"
+        },
+        "evidence_ref": {
+          "$ref": "#/$defs/EvidenceId",
+          "description": "引用 evidence[].id（source=image_estimate 时必填，S14；必须命中真实存在的 evidence id）。"
+        },
+        "estimate_note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "估算依据说明（例如引用的标注文字、按比例换算过程）。"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "source": {
+                "const": "image_estimate"
+              }
+            },
+            "required": [
+              "source"
+            ]
+          },
+          "then": {
+            "required": [
+              "confidence",
+              "evidence_ref"
+            ]
+          }
+        }
+      ]
+    },
+    "Constraint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "value",
+        "unit",
+        "source",
+        "confirmed"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ParamName"
+        },
+        "kind": {
+          "enum": [
+            "min_wall",
+            "max_aspect_ratio",
+            "clearance"
+          ],
+          "description": "工程约束种类：min_wall=最小壁厚下限(mm)；max_aspect_ratio=最大长细比(无量纲, unit=ratio)；clearance=最小间隙(mm)。"
+        },
+        "value": {
+          "type": "number"
+        },
+        "unit": {
+          "enum": [
+            "mm",
+            "deg",
+            "ratio"
+          ],
+          "description": "约束单位：min_wall/clearance 用 mm；max_aspect_ratio 用 ratio（无量纲）。"
+        },
+        "source": {
+          "enum": [
+            "user",
+            "ai_default",
+            "image_estimate"
+          ],
+          "description": "user=用户给出；ai_default=AI 默认（确认后转 user）；image_estimate=从图片估算（须带 confidence 与 evidence_ref，S14）。"
+        },
+        "confirmed": {
+          "type": "boolean"
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "description": "估算置信度 0.0..1.0（source=image_estimate 时必填，S14）。"
+        },
+        "estimated": {
+          "type": "boolean",
+          "description": "true=该数值是估算值（UI 需显著标注），不得参与「精确公差」声明。"
+        },
+        "evidence_ref": {
+          "$ref": "#/$defs/EvidenceId",
+          "description": "引用 evidence[].id（source=image_estimate 时必填，S14；必须命中真实存在的 evidence id）。"
+        },
+        "estimate_note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "估算依据说明（例如引用的标注文字、按比例换算过程）。"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "min_wall"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "unit": {
+                "const": "mm"
+              },
+              "value": {
+                "exclusiveMinimum": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "clearance"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "unit": {
+                "const": "mm"
+              },
+              "value": {
+                "minimum": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "max_aspect_ratio"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "unit": {
+                "const": "ratio"
+              },
+              "value": {
+                "exclusiveMinimum": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "source": {
+                "const": "image_estimate"
+              }
+            },
+            "required": [
+              "source"
+            ]
+          },
+          "then": {
+            "required": [
+              "confidence",
+              "evidence_ref"
+            ]
+          }
+        }
+      ]
+    },
+    "XYPoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y"
+      ],
+      "properties": {
+        "x": {
+          "$ref": "#/$defs/ValueRef"
+        },
+        "y": {
+          "$ref": "#/$defs/ValueRef"
+        }
+      },
+      "description": "显式坐标点：x/y 均为 ValueRef（参数引用或字面量）。坐标平面垂直于特征的 axis（axis=z 时为 (x,y)，axis=y 时为 (x,z)，axis=x 时为 (y,z)）。"
+    },
+    "CornersPositions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "inset_param"
+      ],
+      "properties": {
+        "kind": {
+          "const": "corners"
+        },
+        "inset_param": {
+          "$ref": "#/$defs/ParamName",
+          "description": "孔中心距两边的距离参数名（必须解析为 unit=mm 的参数）。固定生成 4 个角点：(i,i)、(L-i,i)、(i,W-i)、(L-i,W-i)。"
+        }
+      },
+      "description": "四角布置：{\"kind\": \"corners\", \"inset_param\": \"hole_inset\"}。禁止用 \"corners@hole_inset\" 这类自由字符串。"
+    },
+    "PolarArrayPositions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "count",
+        "pcd_param",
+        "start_angle_param"
+      ],
+      "properties": {
+        "kind": {
+          "const": "polar_array"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 360
+        },
+        "pcd_param": {
+          "$ref": "#/$defs/ParamName",
+          "description": "分度圆直径（PCD）参数名，必须解析为 unit=mm。"
+        },
+        "start_angle_param": {
+          "$ref": "#/$defs/ParamName",
+          "description": "第一个孔的起始角参数名，必须解析为 unit=deg（0° 为 +x 方向）。"
+        }
+      },
+      "description": "圆周均布：{\"kind\": \"polar_array\", \"count\": 6, \"pcd_param\": \"bolt_pcd\", \"start_angle_param\": \"start_angle\"}。"
+    },
+    "ExplicitXYPositions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "points"
+      ],
+      "properties": {
+        "kind": {
+          "const": "explicit_xy"
+        },
+        "points": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/$defs/XYPoint"
+          }
+        }
+      },
+      "description": "显式坐标点列表：{\"kind\": \"explicit_xy\", \"points\": [{\"x\": {\"literal\": 25}, \"y\": {\"literal\": 25}}]}。"
+    },
+    "LinearArrayPositions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "axis",
+        "count",
+        "pitch_param",
+        "centered"
+      ],
+      "properties": {
+        "kind": {
+          "const": "linear_array"
+        },
+        "axis": {
+          "enum": [
+            "x",
+            "y",
+            "z"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "pitch_param": {
+          "$ref": "#/$defs/ParamName",
+          "description": "相邻两个实例中心距参数名，必须解析为 unit=mm。"
+        },
+        "centered": {
+          "type": "boolean",
+          "description": "true=阵列整体以该轴上的零件中心对称分布（如 5 片散热鳍片）；false=第一个实例位于原点，沿 +axis 依次排列。"
+        }
+      },
+      "description": "线性阵列位置。"
+    },
+    "HolePositions": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/CornersPositions"
+        },
+        {
+          "$ref": "#/$defs/PolarArrayPositions"
+        },
+        {
+          "$ref": "#/$defs/ExplicitXYPositions"
+        }
+      ]
+    },
+    "PositionSpec": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/CornersPositions"
+        },
+        {
+          "$ref": "#/$defs/PolarArrayPositions"
+        },
+        {
+          "$ref": "#/$defs/ExplicitXYPositions"
+        },
+        {
+          "$ref": "#/$defs/LinearArrayPositions"
+        }
+      ]
+    },
+    "Axis": {
+      "enum": [
+        "x",
+        "y",
+        "z"
+      ],
+      "description": "特征轴向（可选，缺省 z）。"
+    },
+    "FeatureId": {
+      "type": "string",
+      "pattern": "^F[0-9]{1,3}$"
+    },
+    "FeatureBox": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "params"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/FeatureId"
+        },
+        "type": {
+          "const": "box"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "length",
+            "width",
+            "height"
+          ],
+          "properties": {
+            "length": {
+              "$ref": "#/$defs/ValueRef"
+            },
+            "width": {
+              "$ref": "#/$defs/ValueRef"
+            },
+            "height": {
+              "$ref": "#/$defs/ValueRef"
+            }
+          }
+        }
+      },
+      "description": "基体长方体：X=length、Y=width、Z=height（底板厚度也映射到 height 槽，值引用 thickness 参数）。"
+    },
+    "FeatureCylinder": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "params"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/FeatureId"
+        },
+        "type": {
+          "const": "cylinder"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "diameter",
+            "height"
+          ],
+          "properties": {
+            "diameter": {
+              "$ref": "#/$defs/ValueRef"
+            },
+            "height": {
+              "$ref": "#/$defs/ValueRef"
+            }
+          }
+        },
+        "axis": {
+          "$ref": "#/$defs/Axis"
+        }
+      },
+      "description": "实心圆柱。"
+    },
+    "FeatureTube": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "params"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/FeatureId"
+        },
+        "type": {
+          "const": "tube"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "outer_diameter",
+            "inner_diameter",
+            "height"
+          ],
+          "properties": {
+            "outer_diameter": {
+              "$ref": "#/$defs/ValueRef"
+            },
+            "inner_diameter": {
+              "$ref": "#/$defs/ValueRef"
+            },
+            "height": {
+              "$ref": "#/$defs/ValueRef"
+            }
+          }
+        },
+        "axis": {
+          "$ref": "#/$defs/Axis"
+        }
+      },
+      "description": "空心圆管（轴套/法兰管身）。"
+    },
+    "FeatureThroughHole": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "params",
+        "positions"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/FeatureId"
+        },
+        "type": {
+          "const": "through_hole"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "diameter"
+          ],
+          "properties": {
+            "diameter": {
+              "$ref": "#/$defs/ValueRef"
+            }
+          }
+        },
+        "positions": {
+          "$ref": "#/$defs/HolePositions"
+        },
+        "axis": {
+          "$ref": "#/$defs/Axis"
+        }
+      },
+      "description": "贯穿通孔（数量由 positions 决定：corners=4，polar_array=count，explicit_xy=len(points)）。"
+    },
+    "FeatureCounterboredHole": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "params",
+        "positions"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/FeatureId"
+        },
+        "type": {
+          "const": "counterbored_hole"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "diameter",
+            "counterbore_diameter",
+            "counterbore_depth"
+          ],
+          "properties": {
+            "diameter": {
+              "$ref": "#/$defs/ValueRef"
+            },
+            "counterbore_diameter": {
+              "$ref": "#/$defs/ValueRef"
+            },
+            "counterbore_depth": {
+              "$ref": "#/$defs/ValueRef"
+            }
+          }
+        },
+        "positions": {
+          "$ref": "#/$defs/HolePositions"
+        },
+        "axis": {
+          "$ref": "#/$defs/Axis"
+        }
+      },
+      "description": "带沉孔的贯穿通孔：沉孔位于 axis 正方向的端面。"
+    },
+    "FeatureThroughSlot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "params",
+        "positions"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/FeatureId"
+        },
+        "type": {
+          "const": "through_slot"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "length",
+            "width"
+          ],
+          "properties": {
+            "length": {
+              "$ref": "#/$defs/ValueRef"
+            },
+            "width": {
+              "$ref": "#/$defs/ValueRef"
+            }
+          }
+        },
+        "positions": {
+          "$ref": "#/$defs/HolePositions"
+        },
+        "axis": {
+          "$ref": "#/$defs/Axis"
+        }
+      },
+      "description": "矩形贯穿通槽（以 positions 给出的中心为槽中心）。"
+    },
+    "FeatureCornerFillet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "params"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/FeatureId"
+        },
+        "type": {
+          "const": "corner_fillet"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "radius"
+          ],
+          "properties": {
+            "radius": {
+              "$ref": "#/$defs/ValueRef"
+            }
+          }
+        }
+      },
+      "description": "基体长方体 4 个竖直棱边的圆角（半径必须 ≤ min(length, width)/2）。"
+    },
+    "FeatureBoxArray": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "params",
+        "positions"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/FeatureId"
+        },
+        "type": {
+          "const": "box_array"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "length",
+            "width",
+            "height"
+          ],
+          "properties": {
+            "length": {
+              "$ref": "#/$defs/ValueRef"
+            },
+            "width": {
+              "$ref": "#/$defs/ValueRef"
+            },
+            "height": {
+              "$ref": "#/$defs/ValueRef"
+            }
+          }
+        },
+        "positions": {
+          "$ref": "#/$defs/LinearArrayPositions"
+        }
+      },
+      "description": "等距线性排列的长方体阵列（如散热鳍片）。"
+    },
+    "Feature": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/FeatureBox"
+        },
+        {
+          "$ref": "#/$defs/FeatureCylinder"
+        },
+        {
+          "$ref": "#/$defs/FeatureTube"
+        },
+        {
+          "$ref": "#/$defs/FeatureThroughHole"
+        },
+        {
+          "$ref": "#/$defs/FeatureCounterboredHole"
+        },
+        {
+          "$ref": "#/$defs/FeatureThroughSlot"
+        },
+        {
+          "$ref": "#/$defs/FeatureCornerFillet"
+        },
+        {
+          "$ref": "#/$defs/FeatureBoxArray"
+        }
+      ]
+    },
+    "Assumption": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "text",
+        "source",
+        "affects"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^A[0-9]{1,3}$"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "source": {
+          "enum": [
+            "user",
+            "ai_default",
+            "image_estimate"
+          ],
+          "description": "user=用户说明；ai_default=AI 建模约定；image_estimate=从图片读到/看不清的假设。"
+        },
+        "affects": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/RefId"
+          },
+          "description": "受影响的参数名 / 约束 id / 特征 id（必须真实存在，语义校验层检查）。"
+        }
+      }
+    },
+    "OpenQuestion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "target_kind",
+        "target_id",
+        "question",
+        "blocking",
+        "status"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^Q[0-9]{1,3}$"
+        },
+        "target_kind": {
+          "enum": [
+            "parameter",
+            "constraint",
+            "assumption"
+          ]
+        },
+        "target_id": {
+          "$ref": "#/$defs/RefId"
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "blocking": {
+          "type": "boolean",
+          "description": "true=未解决前阻塞进入代码生成（critical 的 ai_default 未确认必须为 true）。"
+        },
+        "status": {
+          "enum": [
+            "open",
+            "resolved"
+          ]
+        },
+        "answer": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "用户回答原文（可选，回答后 status→resolved 且目标参数→confirmed=true / source=user）。"
+        },
+        "reason": {
+          "enum": [
+            "unreadable",
+            "ambiguous",
+            "occluded",
+            "no_scale"
+          ],
+          "description": "图生 CAD 追问原因（可选）：unreadable=标注读不清；ambiguous=多视图/多证据冲突；occluded=被遮挡；no_scale=无标尺/无法确定绝对尺寸。"
+        }
+      }
+    }
+  }
+}

@@ -37,6 +37,10 @@ from ais.llm.redact import (
 
 LOGGER_NAME = "ais.llm"
 
+# Some hosted gateways reject Python urllib's default User-Agent with HTTP 403.
+# A normal explicit UA is sent on every request (overridable via AIS_LLM_USER_AGENT).
+DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; AIDesignStudio/0.1)"
+
 Transport = Callable[[str, dict[str, str], dict[str, Any], float], tuple[int, str]]
 
 
@@ -67,8 +71,14 @@ class LLMConfig:
     model: str = ""
     api_key: str = field(default="", repr=False)
     temperature: float = 0.0
+    # NOTE: reasoning models (e.g. deepseek-v4.1-flash) count hidden reasoning
+    # tokens against max_tokens; the 2048 default can be consumed entirely by
+    # reasoning (finish_reason=length, empty content). For reasoning models set
+    # AIS_LLM_MAX_OUTPUT_TOKENS >= 8192 (16384 recommended; the MegaSeek
+    # benchmark run used 16384).
     max_output_tokens: int = 2048
     timeout: float = 90.0
+    user_agent: str = DEFAULT_USER_AGENT
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "LLMConfig":
@@ -85,8 +95,10 @@ class LLMConfig:
             model=(e.get("AIS_LLM_MODEL") or "").strip(),
             api_key=(e.get("AIS_LLM_API_KEY") or "").strip(),
             temperature=float(e.get("AIS_LLM_TEMPERATURE", 0.0) or 0.0),
+            # 推理模型的隐藏 reasoning token 计入 max_tokens：需 >= 8192（建议 16384），见字段注释
             max_output_tokens=int(e.get("AIS_LLM_MAX_OUTPUT_TOKENS", 2048) or 2048),
             timeout=float(e.get("AIS_LLM_TIMEOUT_SECONDS", 90.0) or 90.0),
+            user_agent=(e.get("AIS_LLM_USER_AGENT") or DEFAULT_USER_AGENT).strip(),
         )
 
     @property
@@ -104,6 +116,7 @@ class LLMConfig:
             "temperature": self.temperature,
             "max_output_tokens": self.max_output_tokens,
             "timeout": self.timeout,
+            "user_agent": self.user_agent,
         }
 
 
@@ -173,7 +186,11 @@ class LLMClient:
 
     # -- helpers -----------------------------------------------------------
     def _headers(self) -> dict[str, str]:
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": self.config.user_agent or DEFAULT_USER_AGENT,
+        }
         if self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
         return headers
