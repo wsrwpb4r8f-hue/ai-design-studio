@@ -45,6 +45,7 @@ from ais.llm.prompts import (
     sanitize_failed,
     traceback_excerpt,
 )
+from ais.llm.redact import redact_text
 from ais.pipeline.parametric import PartRunResult, recompute_with_edits, run_part
 from ais.spec import SpecEditError, SpecValidationError, confirm_parameter, validate_spec
 from ais.storage.project_store import ProjectStore
@@ -52,7 +53,11 @@ from ais.storage.project_store import ProjectStore
 MAX_REPAIR = 3
 MAX_LLM_CALLS = 8
 MAX_CLARIFY_QUESTIONS = 3
-JSON_CALL_MAX_ATTEMPTS = 2  # 调用点最多 2 次尝试（解析/传输失败 或 缺必填字段契约失败）→ 失败（§6.1）
+JSON_CALL_MAX_ATTEMPTS = 2  # 调用点最多 2 次尝试（JSON 解析失败 或 缺必填字段契约失败）→ 失败（§6.1）；瞬态传输重试在 client.chat() 内单独计数
+# ROI #2: at most ONE validation-feedback repair of the clarify/spec output per request.
+SPEC_REPAIR_MAX_ATTEMPTS = 1
+SPEC_REPAIR_MAX_ERRORS = 10  # feedback carries at most 10 sanitized validation errors
+SPEC_REPAIR_MAX_ECHO_CHARS = 6000  # echoed rejected spec JSON is truncated to this many chars
 
 
 class AgentState(str, Enum):
@@ -90,6 +95,33 @@ class AgentLLMContractError(AgentError):
         super().__init__(message, code="LLM_CONTRACT_ERROR")
 
 
+class AgentLLMTransportError(AgentError):
+    """Raised when the LLM HTTP transport still fails after bounded transient retries.
+
+    Never mislabeled as a JSON contract error: preserves the HTTP ``status`` (None for
+    timeout/network failures), the underlying client error code (rate_limited /
+    timeout / server_error / auth_error / client_error / network_error), the number
+    of attempts and the secret-free attempt log.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        transport_code: str | None = None,
+        attempts: int = 1,
+        retryable: bool = False,
+        attempt_log: tuple[dict[str, Any], ...] = (),
+    ):
+        super().__init__(message, code="LLM_TRANSPORT_ERROR")
+        self.status = status
+        self.transport_code = transport_code
+        self.attempts = int(attempts)
+        self.retryable = bool(retryable)
+        self.attempt_log: tuple[dict[str, Any], ...] = tuple(attempt_log)
+
+
 class AgentConfigError(AgentError):
     def __init__(self, message: str):
         super().__init__(message, code="LLM_CONFIG_ERROR")
@@ -110,6 +142,8 @@ class AgentRunResult:
     llm_calls: int = 0
     json_repair_attempts: int = 0
     contract_repair_attempts: int = 0
+    transport_retry_attempts: int = 0
+    spec_repair_attempts: int = 0
     questions: list[dict[str, Any]] = field(default_factory=list)
     spec: dict[str, Any] | None = None
     script: str | None = None
@@ -185,6 +219,54 @@ def _failure_reason(run: PartRunResult, gate_fail: list[dict[str, Any]], error_c
     return "; ".join(parts)[:500]
 
 
+def _sanitize_spec_issue(issue: dict[str, Any], *, secrets: list[str] | None = None) -> dict[str, str]:
+    """One validation error reduced to secret-free, length-capped fields."""
+    sec = secrets or []
+    return {
+        "code": redact_text(str(issue.get("code", "")), sec)[:64],
+        "path": redact_text(str(issue.get("path", "$")), sec)[:160],
+        "message": redact_text(str(issue.get("message", "")), sec)[:300],
+    }
+
+
+def _build_spec_repair_messages(
+    messages: list[dict[str, str]],
+    rejected_spec: Any,
+    issues: list[dict[str, Any]],
+    *,
+    max_errors: int = SPEC_REPAIR_MAX_ERRORS,
+    max_echo_chars: int = SPEC_REPAIR_MAX_ECHO_CHARS,
+    secrets: list[str] | None = None,
+) -> list[dict[str, str]]:
+    """Private ROI #2 feedback builder (kept OUT of ais/llm/prompts.py so the
+    m3-v2 prompt/schema hash lock stays untouched).
+
+    Original clarify messages are kept unchanged, the rejected spec JSON is echoed
+    back as the assistant turn (redacted + truncated) and a short user turn lists at
+    most ``max_errors`` (10) sanitized validation errors and asks for a corrected,
+    complete PartSpec v1.0 reply. The original schema/validator is NEVER relaxed.
+    """
+    sec = secrets or []
+    try:
+        spec_json = json.dumps(rejected_spec, ensure_ascii=False)
+    except Exception:
+        spec_json = str(rejected_spec)
+    echo = redact_text(spec_json, sec)[:max_echo_chars]
+    clean_issues = [_sanitize_spec_issue(i, secrets=sec) for i in (issues or [])[:max_errors]]
+    instruction = (
+        "【PartSpec 校验修复】你上一次输出中的 spec 未通过 PartSpec v1.0 校验（JSON Schema + 语义 S1–S12），被拒绝。\n"
+        f"下面是最多 {max_errors} 条脱敏后的校验错误：\n"
+        + json.dumps(clean_issues, ensure_ascii=False, indent=2)
+        + "\n\n请针对这些错误修正后，重新输出一个严格 JSON 对象（不要 Markdown 代码围栏，不要解释文字），"
+        '格式仍为 {"need_clarification": true|false, "questions": [...], "spec": <完整 PartSpec v1.0>}；'
+        "spec 必须完整重写并严格遵守全部 PartSpec v1.0 规则，不得省略必填字段或放松约束。"
+    )
+    return list(messages) + [
+        {"role": "assistant", "content": echo},
+        {"role": "user", "content": instruction},
+    ]
+
+
 class SingleAgentOrchestrator:
     """Phase 1 单 Agent 闭环编排器（3 类 LLM 调用点 + 确定性工具）。"""
 
@@ -210,6 +292,9 @@ class SingleAgentOrchestrator:
         self.max_clarify_questions = int(max_clarify_questions)
         # per-request counters (reset at the start of every generate / confirm request)
         self.llm_calls = 0
+        self.transport_retry_attempts = 0
+        self.spec_repair_attempts = 0
+        self._spec_repair_used = False
         self.contract_records: list[dict[str, Any]] = []
         self.state_history: list[dict[str, Any]] = []
         self.state: str = AgentState.IDLE.value
@@ -219,6 +304,9 @@ class SingleAgentOrchestrator:
     # ------------------------------------------------------------------
     def _reset_request(self) -> None:
         self.llm_calls = 0
+        self.transport_retry_attempts = 0
+        self.spec_repair_attempts = 0
+        self._spec_repair_used = False
         self.contract_records = []
         self.state_history = []
         self.state = AgentState.IDLE.value
@@ -239,23 +327,32 @@ class SingleAgentOrchestrator:
     ) -> LLMJsonResult:
         """Strict-JSON call with a bounded retry loop (<= JSON_CALL_MAX_ATTEMPTS attempts).
 
-        Retries cover: unparseable JSON (LLMJsonContractError), transport LLMError, and —
-        when ``validate`` is provided — valid JSON that violates the required-field contract
+        Retries cover: unparseable JSON (LLMJsonContractError) and — when ``validate``
+        is provided — valid JSON that violates the required-field contract
         (AgentLLMContractError, e.g. a CodeGen reply missing a non-empty 'script').
-        Every attempt is recorded in ``contract_records`` (with parse_ok / contract_ok /
-        error details), and a contract-failed response that triggers a retry increments
-        ``contract_repair_attempts``. Every attempt goes through ``_count_llm_call``, so
-        MAX_LLM_CALLS can never be exceeded by a retry.
+
+        The LLM-call budget is enforced through ``attempt_guard`` passed into the
+        client: ``_count_llm_call`` runs right before EVERY actual HTTP request (each
+        transient transport retry included), so ``llm_calls`` always equals the real
+        number of HTTP requests and MAX_LLM_CALLS can never be exceeded — an over-
+        budget attempt is refused with LLMBudgetExceeded without sending a request.
+
+        Transient HTTP/transport retries happen inside the client and do NOT consume
+        ``repair_rounds``, ``contract_repair_attempts`` or JSON_CALL_MAX_ATTEMPTS; they
+        are reported separately via ``transport_retry_attempts``. A transport failure
+        that exhausted its client-side retries raises AgentLLMTransportError
+        (code LLM_TRANSPORT_ERROR, preserving the HTTP status) — never mislabeled as a
+        JSON contract error.
         """
         if self.client is None:
             raise AgentConfigError("no LLM client configured for this orchestrator")
         last_error: Exception | None = None
         attempt_messages = list(messages)
         for attempt in range(1, JSON_CALL_MAX_ATTEMPTS + 1):
-            self._count_llm_call()
             try:
-                res = self.client.generate_json(attempt_messages)
+                res = self.client.generate_json(attempt_messages, attempt_guard=self._count_llm_call)
             except LLMJsonContractError as exc:
+                self._add_transport_retries(int(getattr(exc.record, "transport_attempts", 1) or 1) - 1)
                 self.contract_records.append({"step": step, "attempt": attempt, **exc.record.to_dict()})
                 last_error = exc
                 continue
@@ -263,11 +360,31 @@ class SingleAgentOrchestrator:
                 self.contract_records.append({"step": step, "attempt": attempt, "parse_ok": False, "error_code": exc.code})
                 raise AgentConfigError(str(exc)) from None
             except LLMError as exc:
+                attempts = int(getattr(exc, "attempts", 1) or 1)
+                attempt_log = tuple(getattr(exc, "attempt_log", ()) or ())
+                self._add_transport_retries(attempts - 1)
                 self.contract_records.append(
-                    {"step": step, "attempt": attempt, "parse_ok": False, "error_code": exc.code, "status": exc.status}
+                    {
+                        "step": step,
+                        "attempt": attempt,
+                        "parse_ok": False,
+                        "error_code": exc.code,
+                        "status": exc.status,
+                        "retryable": bool(getattr(exc, "retryable", False)),
+                        "transport_attempts": attempts,
+                        "attempt_log": [dict(a) for a in attempt_log],
+                    }
                 )
-                last_error = exc
-                continue
+                raise AgentLLMTransportError(
+                    f"LLM transport failed for {step} after {attempts} attempt(s) "
+                    f"(status={exc.status}, code={exc.code}): {exc}",
+                    status=exc.status,
+                    transport_code=exc.code,
+                    attempts=attempts,
+                    retryable=bool(getattr(exc, "retryable", False)),
+                    attempt_log=attempt_log,
+                ) from None
+            self._add_transport_retries(int(getattr(res.response, "attempts", 1) or 1) - 1)
             if validate is not None:
                 try:
                     validate(res.value)
@@ -307,11 +424,52 @@ class SingleAgentOrchestrator:
             f"LLM JSON contract failed for {step} after {JSON_CALL_MAX_ATTEMPTS} attempts: {last_error}"
         )
 
+    def _add_transport_retries(self, retries: int) -> None:
+        n = int(retries or 0)
+        if n > 0:
+            self.transport_retry_attempts += n
+
     def _total_json_repair_attempts(self) -> int:
         return int(sum(int(r.get("json_repair_attempts", 0) or 0) for r in self.contract_records))
 
     def _total_contract_repair_attempts(self) -> int:
         return int(sum(int(r.get("contract_repair_attempts", 0) or 0) for r in self.contract_records))
+
+    # ------------------------------------------------------------------
+    # ROI #2: bounded (max 1) validation-feedback repair of clarify/spec
+    # ------------------------------------------------------------------
+    def _feedback_secrets(self) -> list[str]:
+        cfg = getattr(self.client, "config", None) if self.client is not None else None
+        key = getattr(cfg, "api_key", "") if cfg is not None else ""
+        return [key] if isinstance(key, str) and key else []
+
+    def _spec_repair_available(self) -> bool:
+        if self._spec_repair_used or self.spec_repair_attempts >= SPEC_REPAIR_MAX_ATTEMPTS:
+            return False
+        # Budget gate: never send a repair request when it would exceed MAX_LLM_CALLS.
+        return self.llm_calls < self.max_llm_calls
+
+    def _attempt_spec_repair(
+        self,
+        text: str,
+        hist: list[dict[str, str]],
+        rejected_spec: dict[str, Any],
+        issues: list[dict[str, Any]],
+    ) -> LLMJsonResult | None:
+        """Re-run clarify/spec ONCE with sanitized validation feedback (if budget allows)."""
+        if not self._spec_repair_available():
+            return None
+        self._spec_repair_used = True
+        self.spec_repair_attempts += 1
+        base_messages = build_clarify_messages(text, max_questions=self.max_clarify_questions, history=hist)
+        repair_messages = _build_spec_repair_messages(
+            base_messages, rejected_spec, issues, secrets=self._feedback_secrets()
+        )
+        return self._call_json(
+            repair_messages,
+            step="clarify_spec_repair",
+            validate=self._validate_clarify_payload,
+        )
 
     # ------------------------------------------------------------------
     # state transitions
@@ -359,6 +517,8 @@ class SingleAgentOrchestrator:
         text: str,
         value: Any,
         hist: list[dict[str, str]],
+        *,
+        spec_repair_done: bool = False,
     ) -> AgentRunResult:
         if not isinstance(value, dict):
             raise AgentLLMContractError("clarify/spec response must be a JSON object")
@@ -372,11 +532,22 @@ class SingleAgentOrchestrator:
             if structural or not sem.ok:
                 issues = [{"code": "SCHEMA_INVALID", "message": m, "path": "$", "severity": "error"} for m in structural]
                 issues.extend(e.to_dict() for e in sem.errors)
+                # ROI #2: bounded (at most ONE) validation-feedback repair of clarify/spec.
+                # The original validate_spec() is re-run unchanged on the repaired output.
+                if not spec_repair_done:
+                    repaired = self._attempt_spec_repair(text, hist, spec, issues)
+                    if repaired is not None:
+                        return self._handle_clarify_payload(
+                            project_id, text, repaired.value, hist, spec_repair_done=True
+                        )
                 try:
                     self.store.write_spec(project_id, spec)
                 except Exception:  # pragma: no cover - best effort persistence
                     pass
-                self._transition(AgentState.SPEC_INVALID.value, "PartSpec failed structural/semantic validation")
+                reason = "PartSpec failed structural/semantic validation"
+                if self.spec_repair_attempts:
+                    reason += f" (after {self.spec_repair_attempts} spec repair attempt)"
+                self._transition(AgentState.SPEC_INVALID.value, reason)
                 self._store_agent(project_id, state=AgentState.SPEC_INVALID.value, pending_questions=[], pending_text=text)
                 return self._result(
                     project_id,
@@ -633,6 +804,8 @@ class SingleAgentOrchestrator:
                     "llm_calls": self.llm_calls,
                     "json_repair_attempts": self._total_json_repair_attempts(),
                     "contract_repair_attempts": self._total_contract_repair_attempts(),
+                    "transport_retry_attempts": self.transport_retry_attempts,
+                    "spec_repair_attempts": self.spec_repair_attempts,
                     "source": "llm",
                     "script_sha256": script_sha,
                     "spec_sha256": _sha256(json.dumps(spec, sort_keys=True, ensure_ascii=False)),
@@ -675,6 +848,8 @@ class SingleAgentOrchestrator:
                         "llm_calls": self.llm_calls,
                         "json_repair_attempts": self._total_json_repair_attempts(),
                         "contract_repair_attempts": self._total_contract_repair_attempts(),
+                        "transport_retry_attempts": self.transport_retry_attempts,
+                        "spec_repair_attempts": self.spec_repair_attempts,
                     },
                 )
                 self._transition(AgentState.PREVIEW_READY.value, f"all hard gates passed ({outcome})")
@@ -720,6 +895,8 @@ class SingleAgentOrchestrator:
                 "llm_calls": self.llm_calls,
                 "json_repair_attempts": self._total_json_repair_attempts(),
                 "contract_repair_attempts": self._total_contract_repair_attempts(),
+                "transport_retry_attempts": self.transport_retry_attempts,
+                "spec_repair_attempts": self.spec_repair_attempts,
                 "source": "llm",
                 "script_sha256": script_sha,
                 "gate_fail_ids": [c.get("id") for c in gate_fail],
@@ -762,6 +939,8 @@ class SingleAgentOrchestrator:
                         "llm_calls": self.llm_calls,
                         "json_repair_attempts": self._total_json_repair_attempts(),
                         "contract_repair_attempts": self._total_contract_repair_attempts(),
+                        "transport_retry_attempts": self.transport_retry_attempts,
+                        "spec_repair_attempts": self.spec_repair_attempts,
                         "failed": sanitize_failed(failed_list),
                     },
                 )
@@ -892,6 +1071,8 @@ class SingleAgentOrchestrator:
             "llm_calls": 0,
             "json_repair_attempts": 0,
             "contract_repair_attempts": 0,
+            "transport_retry_attempts": 0,
+            "spec_repair_attempts": 0,
             "source": "param_edit",
             "parent_version": cur,
             "edits_applied": dict(edits),
@@ -930,6 +1111,8 @@ class SingleAgentOrchestrator:
                 "llm_calls": 0,
                 "json_repair_attempts": 0,
                 "contract_repair_attempts": 0,
+                "transport_retry_attempts": 0,
+                "spec_repair_attempts": 0,
                 "edits_applied": dict(edits),
             },
         )
@@ -1077,6 +1260,8 @@ class SingleAgentOrchestrator:
             llm_calls=self.llm_calls,
             json_repair_attempts=self._total_json_repair_attempts(),
             contract_repair_attempts=self._total_contract_repair_attempts(),
+            transport_retry_attempts=self.transport_retry_attempts,
+            spec_repair_attempts=self.spec_repair_attempts,
             state_history=list(self.state_history),
             contract_records=list(self.contract_records),
             prompt_version=PROMPT_VERSION,
@@ -1091,6 +1276,7 @@ __all__ = [
     "AgentConfigError",
     "AgentError",
     "AgentLLMContractError",
+    "AgentLLMTransportError",
     "AgentRunResult",
     "AgentState",
     "AgentStateError",
@@ -1099,5 +1285,7 @@ __all__ = [
     "MAX_CLARIFY_QUESTIONS",
     "MAX_LLM_CALLS",
     "MAX_REPAIR",
+    "SPEC_REPAIR_MAX_ATTEMPTS",
+    "SPEC_REPAIR_MAX_ERRORS",
     "SingleAgentOrchestrator",
 ]

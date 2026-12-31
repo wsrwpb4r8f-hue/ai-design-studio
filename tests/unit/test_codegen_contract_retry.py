@@ -203,7 +203,9 @@ def _install_fake_llm(monkeypatch, scripted: list[dict]):
         def __init__(self, config):
             self.config = config
 
-        def generate_json(self, messages):
+        def generate_json(self, messages, *, attempt_guard=None):
+            if attempt_guard is not None:
+                attempt_guard()
             holder["calls"] += 1
             item = holder["queue"].pop(0)
             content = json.dumps(item, ensure_ascii=False)

@@ -146,7 +146,14 @@ def test_generate_json_unparseable_raises_and_counts(caplog):
 
 def test_http_error_message_is_redacted(caplog):
     transport = StubTransport("", status=500)
-    cfg = LLMConfig(mode="cloud", base_url="https://api.example.test/v1", model="gpt-test", api_key=SECRET)
+    # max_retries=0: this test targets redaction of a terminal HTTP error (retry covered in test_llm_http_retry.py)
+    cfg = LLMConfig(
+        mode="cloud",
+        base_url="https://api.example.test/v1",
+        model="gpt-test",
+        api_key=SECRET,
+        max_retries=0,
+    )
     client = LLMClient(cfg, transport=transport)
     with caplog.at_level(logging.INFO, logger="ais.llm"):
         with pytest.raises(LLMError) as ei:

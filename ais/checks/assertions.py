@@ -321,19 +321,36 @@ def expected_bbox_envelope(spec: dict[str, Any]) -> dict[str, Any]:
             axis = c.get("axis", "z")
             groups[axis if axis in groups else "z"].append(c)
         extent = {"x": 0.0, "y": 0.0, "z": 0.0}
+        assumptions = []
         for axis, group in groups.items():
             if not group:
                 continue
             d_max = max(float(c["D"]) for c in group)
             axial = _coaxial_axial_extent(group)
+            if len(group) > 1 and not any(_is_total_extent_ref(c.get("height_ref")) for c in group):
+                # Default stacked reading of multi-segment coaxial cylinder/tube:
+                # PartSpec v1.0 has no axial-offset field, so heights are summed
+                # end-to-end. Values are unchanged; the reading is recorded as a
+                # conservative (no-false-positive) boundary instead of being silent.
+                heights = [float(c["H"]) for c in group]
+                assumptions.append(
+                    _envelope_assumption(
+                        "CYL_COAXIAL_Z_STACKED",
+                        axis.upper(),
+                        f"{len(group)} coaxial {info['cyls'][0]['type']} features on {axis.upper()} axis "
+                        f"(no offset field, no total_* height): axial envelope read as stacked "
+                        f"sum(height)={axial:g} mm (conservative boundary; max(height) would be {max(heights):g} mm)",
+                        conservative=True,
+                    )
+                )
             for ax in ("x", "y", "z"):
                 extent[ax] = max(extent[ax], axial if ax == axis else d_max)
         return {
             "bbox": [extent["x"], extent["y"], extent["z"]],
             "base": info["cyls"][0]["type"],
-            "exact": True,
-            "conservative": False,
-            "assumptions": [],
+            "exact": not assumptions,
+            "conservative": any(a["conservative"] for a in assumptions),
+            "assumptions": assumptions,
         }
     return {"bbox": [0.0, 0.0, 0.0], "base": "unknown", "exact": False, "conservative": False, "assumptions": []}
 
@@ -728,12 +745,59 @@ def check_c2(
     )
 
 
+def _match_cylinder_bosses(
+    cyls: list[dict[str, Any]], bosses: list[dict[str, Any]]
+) -> list[dict[str, Any] | None]:
+    """One-to-one nearest matching of cylinder/tube outer diameters to bosses.
+
+    Returns one record per expected feature (same order as ``cyls``):
+
+    * ``{"boss_index", "boss", "delta", "shared": False}`` when a distinct
+      measured boss (full convex cylindrical face) was assigned;
+    * ``{"boss_index", "boss", "delta", "shared": True}`` when a feature
+      reuses an already-assigned boss of the same diameter (stacked
+      equal-diameter segments coalesce into one measured cylindrical face);
+    * ``None`` when no measured boss can cover the feature.
+
+    Pairs are assigned greedily in ascending diameter delta so distinct nominal
+    diameters get distinct measured bosses: a wrong secondary diameter can no
+    longer hide behind the primary feature's boss. Only after that one-to-one
+    pass may an unmatched feature share a boss whose diameter is within
+    ``TOL_LINEAR_MM`` of its nominal (one physical face, several spec segments);
+    a non-matching boss is never reused.
+    """
+    bd = [float(b["diameter"]) for b in bosses]
+    out: list[dict[str, Any] | None] = [None] * len(cyls)
+    pairs = sorted(
+        (abs(float(c["D"]) - bd[j]), i, j) for i, c in enumerate(cyls) for j in range(len(bd))
+    )
+    used_f: set[int] = set()
+    used_b: set[int] = set()
+    for delta, i, j in pairs:
+        if i in used_f or j in used_b:
+            continue
+        used_f.add(i)
+        used_b.add(j)
+        out[i] = {"boss_index": j, "boss": bosses[j], "delta": delta, "shared": False}
+    for i, c in enumerate(cyls):
+        if out[i] is not None:
+            continue
+        d_nom = float(c["D"])
+        cand = [j for j in range(len(bd)) if abs(bd[j] - d_nom) <= TOL_LINEAR_MM + 1e-12]
+        if cand:
+            j = min(cand, key=lambda k: abs(bd[k] - d_nom))
+            out[i] = {"boss_index": j, "boss": bosses[j], "delta": abs(bd[j] - d_nom), "shared": True}
+    return out
+
+
 def check_c3(spec: dict[str, Any], measurement: MeasurementReport) -> CheckResult:
     info = _spec_parts(spec)
     pmap = info["pmap"]
     env = expected_bbox_envelope(spec)
     nom_bbox, base = env["bbox"], env["base"]
     items: list[dict[str, Any]] = []
+    cyl_boss_matches = _match_cylinder_bosses(info["cyls"], measurement.bosses)
+    cyl_index = {c["id"]: idx for idx, c in enumerate(info["cyls"])}
     for i, ax in enumerate("XYZ"):
         items.append(
             {
@@ -764,25 +828,56 @@ def check_c3(spec: dict[str, Any], measurement: MeasurementReport) -> CheckResul
                         "delta": worst,
                     }
                 )
-        elif f["type"] in ("cylinder", "tube") and info["cyl"] and info["cyl"]["id"] == f["id"]:
-            # Single tube/cylinder diameter: compare measured full boss cylinder diameters
-            d_nom = info["cyl"]["D"]
-            full_bosses = [b["diameter"] for b in measurement.bosses]
-            if full_bosses:
-                # Compare against the measured boss diameter closest to nominal
-                # (multi-step shafts / flanged bushings expose several diameters).
-                measured_d = min(full_bosses, key=lambda d: abs(d - d_nom))
-                items.append({"label": f"{f['id']}.diameter", "nominal": d_nom, "measured": measured_d, "delta": abs(measured_d - d_nom)})
-            else:
+        elif f["type"] in ("cylinder", "tube") and f["id"] in cyl_index:
+            # Every cylinder/tube feature's outer diameter is a key dimension
+            # (previously only the first feature was checked; secondary stepped
+            # diameters were a blind spot).
+            idx = cyl_index[f["id"]]
+            d_nom = float(info["cyls"][idx]["D"])
+            match = cyl_boss_matches[idx]
+            if match is not None:
+                item = {
+                    "label": f"{f['id']}.diameter",
+                    "nominal": d_nom,
+                    "measured": match["boss"]["diameter"],
+                    "delta": match["delta"],
+                }
+                if match["shared"]:
+                    item["shared_boss"] = True
+                items.append(item)
+            elif idx == 0:
+                # Existing single-feature semantics for the primary cylinder/tube:
+                # its outer diameter must be measurable or C3 fails.
                 items.append({"label": f"{f['id']}.diameter", "nominal": d_nom, "measured": None, "delta": None})
+            else:
+                # Secondary diameter with insufficient measured bosses (e.g. the
+                # outer face merged into another body / no full cylindrical face
+                # left): record explicitly for audit instead of fabricating a
+                # delta or false-killing the part.
+                items.append(
+                    {
+                        "label": f"{f['id']}.diameter",
+                        "nominal": d_nom,
+                        "measured": None,
+                        "delta": None,
+                        "not_measured": True,
+                        "note": "no measured boss diameter available for this secondary cylinder/tube feature; recorded for audit, not gated",
+                    }
+                )
 
-    missing = [it for it in items if it["delta"] is None]
+    missing = [it for it in items if it["delta"] is None and not it.get("not_measured")]
+    not_measured = [it for it in items if it.get("not_measured")]
     bad = [it for it in items if it["delta"] is not None and it["delta"] > TOL_LINEAR_MM + 1e-12]
     reasons = []
     for it in missing:
         reasons.append(f"{it['label']}: could not measure (nominal {it['nominal']})")
     for it in bad:
         reasons.append(f"{it['label']}: measured {it['measured']} vs nominal {it['nominal']} (Δ={it['delta']:.6f} > {TOL_LINEAR_MM})")
+    not_measured_note = ""
+    if not_measured:
+        not_measured_note = " | NOT MEASURED: " + "; ".join(
+            f"{it['label']} (nominal {it['nominal']}) not gated, recorded for audit" for it in not_measured
+        )
     return CheckResult(
         id="C3",
         title="关键尺寸 B-rep 实测偏差 (≤0.01 mm)",
@@ -793,10 +888,11 @@ def check_c3(spec: dict[str, Any], measurement: MeasurementReport) -> CheckResul
         tolerance=TOL_LINEAR_MM,
         method="STEP re-read B-rep exact measurement (bbox + cylindrical faces)",
         approximate=False,
-        message=("; ".join(reasons) if reasons else f"all {len(items)} key dimensions within 0.01 mm") + _envelope_note(env),
+        message=("; ".join(reasons) if reasons else f"all {len(items)} key dimensions within 0.01 mm") + not_measured_note + _envelope_note(env),
         details={
             "items": items,
             "max_delta": max((it["delta"] for it in items if it["delta"] is not None), default=None),
+            "not_measured": [it["label"] for it in not_measured],
             "envelope_exact": env["exact"],
             "envelope_conservative": env["conservative"],
             "envelope_assumptions": env["assumptions"],
