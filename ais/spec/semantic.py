@@ -91,6 +91,81 @@ def _resolve(vref: Any, params: dict[str, dict], res: SemanticResult, path: str)
     return None
 
 
+def box_z_envelope(doc: dict[str, Any]) -> float:
+    """Z envelope (0..Z) of a box-based PartSpec, aligned with ``ais.checks.assertions``.
+
+    Single source of truth: the same ``_is_total_extent_ref`` regex and the same
+    box-stacking rule as ``ais.checks.assertions._box_envelope``:
+
+    * single ``box``: its own height;
+    * multiple ``box`` with a declared total-extent height (``total_*`` /
+      ``overall_*`` ... parameter whose name matches the assertions regex): the
+      declared envelope (max of the declared heights);
+    * multiple ``box`` without a declared total height: axial stacking
+      ``sum(height)`` (``MULTI_BOX_Z_STACKED``), NOT ``max(height)``;
+    * each ``box_array`` sits on top of that envelope (``axis=z``: its span
+      ``(count - 1) * pitch + height``; otherwise its own height), max over arrays.
+    """
+    from ais.checks.assertions import _is_total_extent_ref
+
+    pmap: dict[str, Any] = {}
+    for p in doc.get("parameters", []) or []:
+        if isinstance(p, dict) and p.get("name") is not None:
+            pmap[p.get("name")] = p.get("value")
+
+    def _num(v: Any) -> float:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return 0.0
+        return float(v)
+
+    def _val(vref: Any) -> float:
+        if not isinstance(vref, dict):
+            return 0.0
+        if "param" in vref:
+            return _num(pmap.get(vref["param"]))
+        if "literal" in vref:
+            return _num(vref["literal"])
+        return 0.0
+
+    features = doc.get("features", []) or []
+    boxes = [f for f in features if isinstance(f, dict) and f.get("type") == "box"]
+    heights = [_val((b.get("params") or {}).get("height")) for b in boxes]
+    if len(boxes) == 1:
+        z = heights[0]
+    elif len(boxes) > 1:
+        declared = [
+            heights[i]
+            for i, b in enumerate(boxes)
+            if _is_total_extent_ref((b.get("params") or {}).get("height"))
+        ]
+        z = max(declared) if declared else sum(heights)
+    else:
+        z = 0.0
+
+    z_extra = 0.0
+    for f in features:
+        if not isinstance(f, dict) or f.get("type") != "box_array":
+            continue
+        fp = f.get("params") or {}
+        L = _val(fp.get("length"))
+        W = _val(fp.get("width"))
+        H = _val(fp.get("height"))
+        pos = f.get("positions") or {}
+        axis = pos.get("axis") if pos.get("axis") in ("x", "y", "z") else "z"
+        count = max(1, int(pos.get("count") or 1))
+        pitch_param = pos.get("pitch_param")
+        pitch_val = pmap.get(pitch_param) if pitch_param is not None else None
+        pitch = float(pitch_val) if isinstance(pitch_val, (int, float)) and not isinstance(pitch_val, bool) else None
+        size_along = {"x": L, "y": W, "z": H}[axis]
+        if count > 1 and pitch is not None:
+            span = (count - 1) * pitch + size_along
+        else:
+            span = size_along
+        sz_local = span if axis == "z" else H
+        z_extra = max(z_extra, sz_local)
+    return z + z_extra
+
+
 def semantic_validate(doc: dict[str, Any]) -> SemanticResult:
     """Run S1-S12 on a structurally-valid PartSpec document."""
     res = SemanticResult()
@@ -356,16 +431,11 @@ def semantic_validate(doc: dict[str, Any]) -> SemanticResult:
             # explicit_xy coordinates live in the plane perpendicular to the
             # feature axis (schema XYPoint): axis=z -> (x,y) ranges (L,W);
             # axis=y -> (x,z) ranges (L,Z_extent); axis=x -> (y,z) ranges
-            # (W,Z_extent). Z_extent is the tallest box feature (multi-box specs
-            # like an L-bracket have a taller plate than the base box).
-            z_extent = max(
-                [base_box["H"]]
-                + [
-                    resolved.get(ff["id"], {}).get("height") or 0.0
-                    for ff in features
-                    if ff.get("type") == "box"
-                ]
-            )
+            # (W,Z_extent). Z_extent uses the same Z-envelope rule as
+            # ais.checks.assertions._box_envelope: declared total_* height if
+            # present, otherwise stacked sum(height) for multiple boxes
+            # (MULTI_BOX_Z_STACKED) -- e.g. 8 mm base + 52 mm plate = 60, not 52.
+            z_extent = box_z_envelope(doc)
             if axis == "y":
                 L, W = base_box["L"], z_extent
             elif axis == "x":
