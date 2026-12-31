@@ -1,7 +1,7 @@
-"""m3-v2/m3-v3 prompt-rule alignment + P05 coaxial-cylinder expected_bbox regression.
+"""m3-v2/m3-v4 prompt-rule alignment + P05 coaxial-cylinder expected_bbox regression.
 
 Covers:
-  1. Prompt version is ``m3-v3`` and PART_SPEC_RULES carries the three
+  1. Prompt version is ``m3-v4`` and PART_SPEC_RULES carries the three
      schema/semantic-aligned hard rules (constraints[].id regex, axis branch
      whitelist, cylinder-base center hole / polar array) with positive and
      negative examples; BUILD123D_CHEATSHEET documents the verified
@@ -34,9 +34,9 @@ from ais.spec import validate_spec
 
 
 def test_prompt_version_is_m3_v2_and_embedded_in_rules():
-    assert PROMPT_VERSION == "m3-v3"
-    assert "m3-v3" in PART_SPEC_RULES
-    assert "m3-v3" in CLARIFY_AND_SPEC_PROMPT
+    assert PROMPT_VERSION == "m3-v4"
+    assert "m3-v4" in PART_SPEC_RULES
+    assert "m3-v4" in CLARIFY_AND_SPEC_PROMPT
 
 
 def test_build123d_cheatsheet_documents_subtract_semantics_and_safe_templates():
@@ -57,7 +57,7 @@ def test_build123d_cheatsheet_documents_subtract_semantics_and_safe_templates():
 
 
 def test_build123d_cheatsheet_hole_templates_and_centered_cylinder_pitfall():
-    """The m3-v3 cheatsheet templates really cut through a z∈[0,T] plate in build123d 0.15.0."""
+    """The m3-v4 cheatsheet templates really cut through a z∈[0,T] plate in build123d 0.15.0."""
     import math
 
     from build123d import Align, Box, BuildPart, BuildSketch, Circle, Cylinder, Locations, Mode, extrude

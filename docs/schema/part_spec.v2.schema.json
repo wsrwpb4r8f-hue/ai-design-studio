@@ -496,7 +496,7 @@
           "$ref": "#/$defs/ValueRef"
         }
       },
-      "description": "显式坐标点：x/y 均为 ValueRef（参数引用或字面量）。坐标平面垂直于特征的 axis（axis=z 时为 (x,y)，axis=y 时为 (x,z)，axis=x 时为 (y,z)）。"
+      "description": "显式坐标点：x/y 均为 ValueRef（参数引用或字面量）。坐标平面垂直于特征的 axis（axis=z 时为 (x,y)，axis=y 时为 (x,z)，axis=x 时为 (y,z)），坐标平面内以零件包围盒最小角为原点。axis=y 或 axis=x 时第二分量一律为全局 z（自零件底面 z=0 起算），不得写相对底板顶面/竖板底边的局部高度（例：8 mm 底板 + 52 mm 竖板、总高 60 mm，竖板孔中心距零件底面 z=35 时必须填 35，不得填 27）。"
     },
     "CornersPositions": {
       "type": "object",

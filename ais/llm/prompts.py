@@ -22,13 +22,13 @@ import json
 import re
 from typing import Any
 
-PROMPT_VERSION = "m3-v3"
+PROMPT_VERSION = "m3-v4"
 
 # ---------------------------------------------------------------------------
 # 公共：PartSpec v1.0 规则摘要（给 Clarify/Spec 调用，离线内嵌，非联网）
 # ---------------------------------------------------------------------------
 PART_SPEC_RULES = """\
-【PartSpec v1.0 硬规则（Prompt 版本 m3-v3；必须全部遵守，输出必须能被 JSON Schema + 语义校验器一次通过）】
+【PartSpec v1.0 硬规则（Prompt 版本 m3-v4；必须全部遵守，输出必须能被 JSON Schema + 语义校验器一次通过）】
 顶层字段（全部必填，禁止任何额外字段）：
   schema_version: 固定 "1.0"
   part_type: 枚举之一 mounting_plate | bracket | flange | enclosure | shaft | disk | bushing | bridge_block | heat_sink | counterbored_plate | custom
@@ -57,6 +57,13 @@ PART_SPEC_RULES = """\
       {"kind":"corners","inset_param":"<参数名>"}
       {"kind":"polar_array","count":N,"pcd_param":"<mm 参数名>","start_angle_param":"<deg 参数名>"}（四个键全部必填）
       {"kind":"explicit_xy","points":[{"x":ValueRef,"y":ValueRef}, ...]}
+        └─ explicit_xy 坐标口径（硬规则）：(x, y) 是垂直于 axis 的平面内、以零件包围盒最小角为原点的坐标；
+           axis=z → (x, y) = (X, Y)（自底面最小角起算，范围 0..length × 0..width）；
+           axis=y → (x, y) = (X, Z)：第一分量 x 为 X 向（自最小角起算，0..length），第二分量 y 一律为「全局 z」（自零件底面 z=0 起算，范围 0..Z 包络）；
+           axis=x → (x, y) = (Y, Z)：第一分量 x 为 Y 向（自最小角起算，0..width），第二分量 y 一律为「全局 z」（自零件底面 z=0 起算，范围 0..Z 包络）。
+           ⚠ axis=y 或 axis=x 时，第二分量不得写相对底板顶面 / 竖板底边的局部高度！
+           正例 ✅ 8 mm 底板 + 52 mm 竖板（总高 60 mm），竖板孔中心距零件底面 z=35 → 填 35（如 {"y": {"param": "upper_hole_z"}} 且 upper_hole_z=35），不得填 27；
+           反例 ❌ 填 27（= 35 − 8，相对底板顶面的局部高度）或相对竖板底边的 0 → 孔被建到 z=27 而不是 z=35。
       {"kind":"linear_array","axis":"x|y|z","count":N,"pitch_param":"<参数名>","centered":true|false}
     axis（可选，缺省 z）：只能是 "x" | "y" | "z"，且只允许作为特征顶层字段出现在 cylinder / tube / through_hole / counterbored_hole / through_slot 上；box / corner_fillet / box_array 禁止写 axis（box_array 的轴写在 positions.axis 里，见 R2）
   assumptions[]: id 为 A1, A2…（^A[0-9]{1,3}$），必含 id / text / source / affects[]
@@ -81,7 +88,7 @@ PART_SPEC_RULES = """\
   - through_hole / counterbored_hole 直径 < min(length, width)；counterbore_diameter > diameter（box 基体）
   - corners: inset >= hole_d/2 且 2*inset + hole_d <= min(length, width)（仅限 box 基体）
   - polar_array: pcd + hole_d <= 外径；相邻孔弦长 pcd*sin(pi/count) >= hole_d（圆柱/tube 或 box 基体）
-  - explicit_xy: 孔心到四边 >= hole_d/2；任意两孔中心距 >= (d_i+d_j)/2（仅限 box 基体）
+  - explicit_xy: 孔心到四边 >= hole_d/2；任意两孔中心距 >= (d_i+d_j)/2（仅限 box 基体）；(x, y) 是垂直于 axis 的平面内、以零件包围盒最小角为原点的坐标，axis=y/x 时第二分量一律为全局 z（自零件底面 z=0 起算），不得写相对底板顶面/竖板底边的局部高度（例：8 mm 底板 + 52 mm 竖板总高 60、竖板孔距底面 z=35 必须填 35，不得填 27）
   - corner_fillet: corner_r <= 0.5*min(length, width)
   - 同轴 cylinder/tube：默认按轴向首尾堆叠，轴向总长 = 各段 height 之和（例：阶梯轴 20+60+20=100）；若某段 height 直接引用总长参数（如 total_length），则以该总长作为轴向包络（其余段为包络内的分段/法兰）
   - 所有参数名引用必须存在；长度槽位引用 mm 参数，角度槽位引用 deg 参数
@@ -187,7 +194,7 @@ GENERATE_SCRIPT_PROMPT = (
 4. 禁止出现：export_step / export_stl / save / write / open / eval / exec / compile / getattr / setattr / __import__ / 任何 dunder 属性（如 __class__）。
 5. 禁止使用 is_closed 做实体封闭判定（本平台明文禁止；脚本里根本不要出现 is_closed）。
 6. 脚本 UTF-8 不超过 8192 字节。
-7. 尺寸必须严格按 PartSpec 的特征（features）与参数（parameters）建模，孔的数量、孔径、孔位、轴向、圆角半径、沉孔直径与深度都要按规格来；单位 mm。
+7. 尺寸必须严格按 PartSpec 的特征（features）与参数（parameters）建模，孔的数量、孔径、孔位、轴向、圆角半径、沉孔直径与深度都要按规格来；单位 mm。explicit_xy 的 (x, y) 是垂直于 axis 的平面内、以零件包围盒最小角为原点的坐标；axis=y 或 axis=x 时第二分量一律是全局 z（自零件底面 z=0 起算），直接按该 z 建孔，不得再减底板厚度或写成相对底板顶面/竖板底边的局部高度（例：8 mm 底板 + 52 mm 竖板、竖板孔中心距底面 z=35 时必须按 z=35 建模，不得按 z=27 建模）。
 8. 不要输出文件、不要打印大型内容；失败时不要吞异常。
 
 【输出格式（只输出一个严格 JSON 对象，不要 Markdown 代码围栏）】

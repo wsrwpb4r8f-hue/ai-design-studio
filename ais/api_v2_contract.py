@@ -14,7 +14,7 @@
 复用的真实逻辑（非 stub）
 ------------------------
 * ``ais.llm.prompt_lock.verify_prompt_lock`` —— 每次构造响应都实时校验当前锁定的
-  ``m3-v3`` prompt/schema 哈希（``docs/schema/prompt_lock.m3_v3.json``）。
+  ``m3-v4`` prompt/schema 哈希（``docs/schema/prompt_lock.m3_v4.json``）。
 * ``ais.spec.v2_compat.validate_v2_spec`` / ``downgrade_v2_to_v1`` —— v2 校验与
   v2→v1 降级门禁（低置信度/未确认 critical 估算绝不硬生成）。
 * ``ais.spec.v2_clarify.apply_clarification_reply`` —— 用户答复解析、含糊拦截、

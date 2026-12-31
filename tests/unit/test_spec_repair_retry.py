@@ -160,7 +160,7 @@ def test_invalid_spec_repaired_once_then_preview_ready(tmp_path, sandbox_config,
     assert SECRET not in caplog.text
 
     # no ad-hoc prompt turn ever went into prompts.py / prompt hashes are stable per call
-    assert r.prompt_version == "m3-v3"
+    assert r.prompt_version == "m3-v4"
 
     # ---- persisted metadata ----
     vdir = store.version_dir(pid, 1)

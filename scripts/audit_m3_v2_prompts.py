@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Backward-compatible entry point for the historical ``m3-v2`` audit script name.
 
-The canonical audit script is now ``scripts/audit_m3_v3_prompts.py`` (current
-prompt surface = ``m3-v3``, lock = ``docs/schema/prompt_lock.m3_v3.json``).
+The canonical audit script is now ``scripts/audit_m3_v4_prompts.py`` (current
+prompt surface = ``m3-v4``, lock = ``docs/schema/prompt_lock.m3_v4.json``).
 This wrapper re-exports the same helpers and CLI unchanged so existing callers
 that import or invoke ``audit_m3_v2_prompts.py`` keep working; it accepts the
 same ``--lock-path`` option to inspect the frozen historical m3-v2 lock:
@@ -24,7 +24,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from audit_m3_v3_prompts import (  # noqa: E402,F401
+from audit_m3_v4_prompts import (  # noqa: E402,F401
     CATEGORIES,
     PARTS_DIR,
     PRIMARY_PRIORITY,

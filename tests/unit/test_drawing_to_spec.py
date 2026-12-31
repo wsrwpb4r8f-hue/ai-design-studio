@@ -20,7 +20,7 @@ Covered:
     never produce a v1 spec;
   * a fully specified heat sink (explicit fin_count + fin_length + fin_pitch +
     centered declaration) does become ready=true;
-  * m3-v3 prompt lock verifies ``ok: true`` and the frozen m3-v2 lock snapshot
+  * m3-v4 prompt lock verifies ``ok: true`` and the frozen m3-v2 lock snapshot
     is preserved byte-for-byte;
   * generated L3 build scripts pass the L0 static check for every ready family.
 """
@@ -704,13 +704,13 @@ def test_mapping_is_deterministic():
 
 
 # ---------------------------------------------------------------------------
-# 6. Prompt locks: m3-v3 ok; m3-v2 frozen snapshot intact
+# 6. Prompt locks: m3-v4 ok; m3-v2 frozen snapshot intact
 # ---------------------------------------------------------------------------
-def test_m3_v3_prompt_lock_is_ok():
+def test_m3_v4_prompt_lock_is_ok():
     res = verify_prompt_lock(DEFAULT_LOCK_PATH)
     assert res["ok"] is True, res["mismatches"]
     assert res["mismatches"] == []
-    assert res["prompt_version"] == "m3-v3"
+    assert res["prompt_version"] == "m3-v4"
 
 
 def test_m3_v2_prompt_lock_snapshot_remains_intact():
@@ -721,7 +721,7 @@ def test_m3_v2_prompt_lock_snapshot_remains_intact():
     assert lock["lock_id"] == "m3-v2-prompt-lock"
     assert lock["prompt_version"] == "m3-v2"
     # the frozen historical lock is a snapshot: inspecting it returns a structured
-    # result carrying the m3-v2 version (it is expected to differ from live m3-v3 prompts).
+    # result carrying the m3-v2 version (it is expected to differ from live m3-v4 prompts).
     res = verify_prompt_lock(HISTORICAL_M3_V2_LOCK_PATH)
     assert res["prompt_version"] == "m3-v2"
     assert res["lock_sha256"] == HISTORICAL_M3_V2_LOCK_SHA256

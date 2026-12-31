@@ -31,8 +31,8 @@ from ais.llm import prompts as prompts_mod  # noqa: E402
 from ais.llm.client import LLMConfig  # noqa: E402
 from ais.llm.prompt_lock import DEFAULT_LOCK_PATH, verify_prompt_lock  # noqa: E402
 
-LOCK_SHA256 = "f28b6dd32f18795c98fe43ca4a66a909757eea6294b8064763e8f9b5b335bf94"
-AUDIT_SCRIPT = ROOT / "scripts" / "audit_m3_v3_prompts.py"
+LOCK_SHA256 = "94518a2818d278ee173c9f2198c3c66d44b58960f8250ddae1653a2feaa3d067"
+AUDIT_SCRIPT = ROOT / "scripts" / "audit_m3_v4_prompts.py"
 SECRET = "sk-benchmark-secret-1234567890abcdef"
 
 
@@ -378,14 +378,14 @@ def test_hint_contains_no_hardcoded_part_number_or_dimension():
 
 
 # ---------------------------------------------------------------------------
-# Prompt lock integrity (m3-v3 constants untouched)
+# Prompt lock integrity (m3-v4 constants untouched)
 # ---------------------------------------------------------------------------
 def test_prompt_lock_still_passes_with_identical_sha256():
     res = verify_prompt_lock(DEFAULT_LOCK_PATH)
     assert res["ok"] is True, res["mismatches"]
     assert res["mismatches"] == []
     assert res["lock_sha256"] == LOCK_SHA256
-    assert res["prompt_version"] == "m3-v3"
+    assert res["prompt_version"] == "m3-v4"
     assert "REPAIR_PROMPT" in res["checked"] and "BUILD123D_CHEATSHEET" in res["checked"]
 
     proc = subprocess.run(
