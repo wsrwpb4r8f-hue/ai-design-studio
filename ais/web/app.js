@@ -958,9 +958,14 @@
         (b.volume_mm3 !== null && b.volume_mm3 !== undefined ? " · volume=" + fmtNum(b.volume_mm3) + " mm³" : "") +
         (b.solid_count !== null && b.solid_count !== undefined ? " · solid_count=" + b.solid_count : "");
       box.appendChild(line);
+      if (!b.build_pass) {
+        box.appendChild(el("div", "muted small build-error", "build_error: " + (b.error || "(no error detail)")));
+        var bnotes = r.notes || [];
+        if (bnotes.length) box.appendChild(listBlock("notes:", bnotes));
+      }
     }
     if (r.stages) {
-      var st = el("div", "muted small");
+      var st = el("div", "muted small stages");
       st.style.marginTop = "4px";
       st.textContent = "stages: " + JSON.stringify(r.stages);
       box.appendChild(st);

@@ -261,7 +261,8 @@ def normalize_prediction(raw: Any) -> dict[str, Any]:
     Accepted shapes:
       * fixture wrapper:  ``{"image_id", "prediction": {..., "spec", "dimensions"}}``
       * adapted record:   ``{"image_id", "spec": {...}, "claimed_dims": [...]}``
-      * direct PartSpec v2 object with ``parameters``.
+      * direct PartSpec v2 object with ``parameters``
+      * raw model envelope carrying ``v1_spec.parameters`` (lifted verbatim).
     """
     if not isinstance(raw, Mapping):
         raise InvalidMockPredictionError("prediction record must be a JSON object")
@@ -275,6 +276,15 @@ def normalize_prediction(raw: Any) -> dict[str, Any]:
     spec = pred.get("spec") if isinstance(pred.get("spec"), Mapping) else None
     if spec is None and isinstance(pred.get("parameters"), list):
         spec = pred
+    if spec is None and isinstance(pred.get("v1_spec"), Mapping):
+        # Raw model JSON sometimes wraps parameters under a v1_spec envelope
+        # instead of a PartSpec v2 'spec'. Lift it verbatim without renaming
+        # parameters or synthesizing evidence[].
+        spec = {
+            "schema_version": pred.get("schema_version", "2.0"),
+            "input_mode": pred.get("input_mode", "image"),
+            "parameters": pred["v1_spec"].get("parameters", []),
+        }
     if not isinstance(spec, Mapping):
         raise InvalidMockPredictionError(
             "prediction record must contain a PartSpec v2 'spec' object (or be one itself)"

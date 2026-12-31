@@ -29,8 +29,10 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
 import os
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +63,13 @@ from ais.storage import ProjectStore
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
+
+# Web modeling routes spawn build123d/OCP inside the sandbox child, which needs
+# far more than the library default of 64 processes/threads per UID (RLIMIT_NPROC
+# is counted per-UID, so a running desktop/browser eats into a 64 cap and the
+# build fails or silently runs into the wall-clock timeout).
+WEB_SANDBOX_NPROC = 4096
+WEB_SANDBOX_NPROC_MIN_WARN = 512
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -137,6 +146,18 @@ def create_app(
     store = store or ProjectStore(settings.data_dir)
     client = client if client is not None else LLMClient(settings.llm)
     sb_cfg = settings.sandbox
+    if sandbox_config is None:
+        # Raise only the web app's sandbox config; SandboxConfig() global
+        # default (64) is deliberately left untouched for CLI/library callers.
+        sb_cfg = replace(sb_cfg, nproc=max(int(sb_cfg.nproc), WEB_SANDBOX_NPROC))
+        settings.sandbox = sb_cfg
+    if int(sb_cfg.nproc) < WEB_SANDBOX_NPROC_MIN_WARN:
+        logging.getLogger(__name__).warning(
+            "web sandbox nproc=%s < %s: build123d/OCP thread creation may fail or hit "
+            "the wall-clock timeout; set AIS_SANDBOX_NPROC=4096 or omit the sandbox_config override",
+            sb_cfg.nproc,
+            WEB_SANDBOX_NPROC_MIN_WARN,
+        )
 
     app = FastAPI(
         title="AI Design Studio",

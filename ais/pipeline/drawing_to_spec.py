@@ -2398,6 +2398,23 @@ def map_dimensions_and_parameters(
             continue
         roles[role] = p
 
+    # Context-aware role disambiguation: a rectangular plate whose holes are
+    # named bolt_hole_diameter / bolt_hole_count (no PCD, no outer_d, no
+    # hole_d) uses the bolt_hole_* names as a naming drift for the generic
+    # plate corner-hole roles. Flange/disk shapes carry pcd/outer_d and are
+    # untouched by this branch.
+    if (
+        "pcd" not in roles
+        and "outer_d" not in roles
+        and "hole_d" not in roles
+        and "bolt_d" in roles
+        and "length" in roles
+        and "width" in roles
+    ):
+        roles["hole_d"] = roles.pop("bolt_d")
+        if "bolt_count" in roles:
+            roles["hole_count"] = roles.pop("bolt_count")
+
     family = _classify(roles, dims, desc)
 
     # ---- family mapping ---------------------------------------------------
