@@ -14,6 +14,10 @@
   ⑥ 异常/日志/结果/配置摘要中 API Key 与图片 base64 脱敏 0 泄漏。
 外加：错误分类与重试上限、安全拦截、模型 ``confirmed=true`` 被强制改回 ``false``、
 缺失 confidence/evidence_ref 判 ``invalid_output``、不读取 MEGASEEK_API_KEY。
+模型回退链（#205，#206）：首个模型 503 自动回退次模型 200 并准确记录
+``model_used`` / ``model_attempted_chain`` / ``model_failures``；全链 503 按硬上限终止并诚实报错；
+401/403（及 400）立即终止不回退；429/超时回退但坏 JSON/合同违规/安全拦截不回退；
+回退日志与错误脱敏（无 Key、无图片 base64）。
 """
 
 from __future__ import annotations
@@ -31,10 +35,13 @@ from ais.llm.redact import sha256_prefix
 from ais.llm.vlm_client import (
     ALLOWED_IMAGE_MIME_TYPES,
     DEFAULT_GEMINI_BASE_URL,
+    DEFAULT_GEMINI_FALLBACK_MODELS,
     DEFAULT_GEMINI_MODEL,
+    DEFAULT_GEMINI_MODEL_CHAIN,
     DEFAULT_OPENAI_BASE_URL,
     DEFAULT_OPENAI_MODEL,
     MAX_IMAGE_BYTES,
+    MAX_MODEL_CHAIN_LENGTH,
     MAX_RETRIES_HARD_CAP,
     GeminiVLMClient,
     OpenAICompatVLMClient,
@@ -227,6 +234,14 @@ def test_contract_doc_covers_required_boundaries():
         "重试上限",
         "MAX_RETRIES_HARD_CAP",
         "尚未做真图在线调用冒烟",
+        "#205",
+        "503 UNAVAILABLE",
+        "gemini-flash-lite-latest",
+        "模型回退链",
+        "model_attempted_chain",
+        "model_used",
+        "AIS_VLM_FALLBACK_MODELS",
+        "MAX_MODEL_CHAIN_LENGTH",
     ):
         assert needle in text, f"contract doc missing {needle!r}"
 
@@ -996,3 +1011,376 @@ def test_result_to_dict_is_safe_summary_without_raw_text_or_image_data():
     # clarification questions are serializable and sanitized
     assert isinstance(d["output_check"]["clarification_questions"], list)
     assert all("suggested_question" in q for q in d["output_check"]["clarification_questions"])
+
+
+# ===========================================================================
+# Model fallback chain (#205 smoke → #206): 503/429/timeout fall back, auth/4xx/bad body do not
+# ===========================================================================
+_UNAVAILABLE_503 = json.dumps(
+    {
+        "error": {
+            "code": 503,
+            "message": "The model is overloaded. UNAVAILABLE (high demand)",
+            "status": "UNAVAILABLE",
+        }
+    }
+)
+
+
+def _gemini_chain_client(
+    transport: StubTransport,
+    *,
+    model: str = DEFAULT_GEMINI_MODEL,
+    fallback_models: Any = None,
+    max_retries: int = 2,
+    retry_backoff_seconds: float = 0.0,
+    sleep_fn=None,
+    api_key: str = SECRET,
+) -> GeminiVLMClient:
+    """Gemini client with an explicit fallback chain (None → #205 default chain)."""
+    cfg = VLMConfig(
+        provider="gemini",
+        model=model,
+        fallback_models=fallback_models,
+        base_url=DEFAULT_GEMINI_BASE_URL,
+        api_key=api_key,
+        max_retries=max_retries,
+        retry_backoff_seconds=retry_backoff_seconds,
+    )
+    return GeminiVLMClient(cfg, transport=transport, sleep_fn=sleep_fn)
+
+
+def test_gemini_503_falls_back_to_next_model_and_records_chain(caplog):
+    spec_json = json.dumps(_example_v2())
+    transport = StubTransport([(503, _UNAVAILABLE_503), (200, _gemini_envelope(spec_json))])
+    client = _gemini_chain_client(transport, max_retries=2)
+
+    with caplog.at_level(logging.DEBUG, logger="ais.llm.vlm"):
+        res = client.recognize(_images())
+
+    # First model 503 UNAVAILABLE → automatic fallback to the second model in the chain.
+    assert len(transport.calls) == 2
+    assert client.call_count == 2
+    assert transport.calls[0]["url"].endswith("/models/gemini-2.5-flash:generateContent")
+    assert transport.calls[1]["url"].endswith("/models/gemini-flash-lite-latest:generateContent")
+    assert res.attempts == 2
+    assert res.model == "gemini-flash-lite-latest"
+    assert res.model_used == "gemini-flash-lite-latest"
+    assert res.model_attempted_chain == ["gemini-2.5-flash", "gemini-flash-lite-latest"]
+    assert res.model_failures == [
+        {
+            "model": "gemini-2.5-flash",
+            "attempt": 1,
+            "status": 503,
+            "code": "server_error",
+            "retryable": True,
+        }
+    ]
+
+    d = res.to_dict()
+    assert d["model_used"] == "gemini-flash-lite-latest"
+    assert d["model_attempted_chain"] == ["gemini-2.5-flash", "gemini-flash-lite-latest"]
+    assert d["model_failures"][0]["status"] == 503
+    assert d["model_failures"][0]["code"] == "server_error"
+
+    # Audit logs explicitly record the chain, model used, and the redacted failure code.
+    assert (
+        "vlm_model_fallback from=gemini-2.5-flash to=gemini-flash-lite-latest "
+        "status=503 code=server_error"
+    ) in caplog.text
+    assert "vlm_response" in caplog.text
+    assert "model_used=gemini-flash-lite-latest" in caplog.text
+    assert "model_attempted_chain=['gemini-2.5-flash', 'gemini-flash-lite-latest']" in caplog.text
+    assert SECRET not in caplog.text
+
+    # Existing hard gates still hold on the fallback model's output: unconfirmed criticals
+    # still block codegen and route to clarification with no v1 spec.
+    assert res.status == "needs_clarification"
+    assert res.blocks_codegen is True
+    assert res.v1_spec is None
+
+
+def test_all_models_503_stops_at_hard_cap_and_reports_chain_honestly():
+    # Persistent 503 on every model: max_retries=99 is clamped to MAX_RETRIES_HARD_CAP=3
+    # → total attempts ≤ 4 (1 initial + 3 retries), never unbounded.
+    transport = StubTransport((503, _UNAVAILABLE_503))
+    client = _gemini_chain_client(transport, max_retries=99)
+    assert client.config.max_retries == MAX_RETRIES_HARD_CAP == 3
+    assert client.config.model_chain == DEFAULT_GEMINI_MODEL_CHAIN
+    assert len(DEFAULT_GEMINI_MODEL_CHAIN) == MAX_MODEL_CHAIN_LENGTH == 4
+
+    with pytest.raises(VLMHTTPError) as ei:
+        client.recognize(_images())
+    err = ei.value
+    assert err.code == "server_error"
+    assert err.status == 503
+    assert err.retryable is True
+    assert client.call_count == 4
+    assert len(transport.calls) == 4
+    assert err.details["model_used"] is None
+    assert err.details["attempts"] == 4
+    assert err.details["model_attempted_chain"] == list(DEFAULT_GEMINI_MODEL_CHAIN)
+    assert [f["model"] for f in err.details["model_failures"]] == list(DEFAULT_GEMINI_MODEL_CHAIN)
+    assert all(
+        f["status"] == 503 and f["code"] == "server_error"
+        for f in err.details["model_failures"]
+    )
+    msg = str(err)
+    assert "model_attempted_chain=" in msg
+    assert "gemini-flash-lite-latest=503(server_error)" in msg
+
+    # Default budget (max_retries=2 → 3 total attempts): chain walks in order and stops.
+    transport2 = StubTransport((503, _UNAVAILABLE_503))
+    client2 = _gemini_chain_client(transport2, max_retries=2)
+    with pytest.raises(VLMHTTPError) as ei2:
+        client2.recognize(_images())
+    assert len(transport2.calls) == 3
+    assert ei2.value.details["model_attempted_chain"] == [
+        "gemini-2.5-flash",
+        "gemini-flash-lite-latest",
+        "gemini-flash-latest",
+    ]
+
+    # Short custom chain + max_retries=3: once the chain is exhausted the tail model is
+    # retried with backoff, still bounded by the hard cap of 4 total attempts.
+    transport3 = StubTransport((503, _UNAVAILABLE_503))
+    sleeps3: list[float] = []
+    client3 = _gemini_chain_client(
+        transport3,
+        model="m-a",
+        fallback_models=("m-b",),
+        max_retries=3,
+        retry_backoff_seconds=0.1,
+        sleep_fn=sleeps3.append,
+    )
+    with pytest.raises(VLMHTTPError) as ei3:
+        client3.recognize(_images())
+    assert len(transport3.calls) == 4
+    assert [c["url"].split("/models/")[1].split(":")[0] for c in transport3.calls] == [
+        "m-a",
+        "m-b",
+        "m-b",
+        "m-b",
+    ]
+    assert ei3.value.details["model_attempted_chain"] == ["m-a", "m-b"]
+    assert len(ei3.value.details["model_failures"]) == 4
+    assert sleeps3 == pytest.approx([0.1, 0.2, 0.4])
+
+
+def test_auth_401_and_403_abort_immediately_without_model_fallback():
+    for status in (401, 403):
+        transport = StubTransport((status, f"permission denied key={SECRET}"))
+        client = _gemini_chain_client(transport, max_retries=3)
+        with pytest.raises(VLMHTTPError) as ei:
+            client.recognize(_images())
+        err = ei.value
+        assert err.code == "auth_error"
+        assert err.status == status
+        assert err.retryable is False
+        # No meaningless cross-model fallback on auth failures: exactly one request.
+        assert len(transport.calls) == 1
+        assert client.call_count == 1
+        assert err.details["model_attempted_chain"] == ["gemini-2.5-flash"]
+        assert err.details["model_failures"] == [
+            {
+                "model": "gemini-2.5-flash",
+                "attempt": 1,
+                "status": status,
+                "code": "auth_error",
+                "retryable": False,
+            }
+        ]
+        assert SECRET not in str(err)
+        assert "[REDACTED]" in str(err)
+
+    # 400 client_error is likewise non-transient: no fallback.
+    transport400 = StubTransport((400, "bad request payload"))
+    c400 = _gemini_chain_client(transport400, max_retries=3)
+    with pytest.raises(VLMHTTPError) as ei400:
+        c400.recognize(_images())
+    assert ei400.value.code == "client_error"
+    assert len(transport400.calls) == 1
+    assert ei400.value.details["model_attempted_chain"] == ["gemini-2.5-flash"]
+
+
+def test_fallback_logs_result_and_error_never_leak_key_or_image_base64(caplog):
+    png_b64 = base64.b64encode(TINY_PNG).decode("ascii")
+    leaky_503 = f"503 UNAVAILABLE high demand; key={SECRET}; image={png_b64}"
+    spec_json = json.dumps(_example_v2())
+
+    # 503 → 200: logs, result summary and failure records stay redacted.
+    transport = StubTransport([(503, leaky_503), (200, _gemini_envelope(spec_json))])
+    client = _gemini_chain_client(transport, max_retries=2)
+    with caplog.at_level(logging.DEBUG, logger="ais.llm.vlm"):
+        res = client.recognize(_images())
+    assert res.model_used == "gemini-flash-lite-latest"
+    assert SECRET not in caplog.text
+    assert png_b64 not in caplog.text
+    dumped = json.dumps(res.to_dict(), ensure_ascii=False)
+    assert SECRET not in dumped
+    assert png_b64 not in dumped
+    # Failure records only carry model/attempt/status/code/retryable — never a body snippet.
+    assert set(res.model_failures[0].keys()) == {
+        "model",
+        "attempt",
+        "status",
+        "code",
+        "retryable",
+    }
+    assert SECRET not in json.dumps(res.model_failures, ensure_ascii=False)
+    assert png_b64 not in json.dumps(res.model_failures, ensure_ascii=False)
+
+    # All-503 error path with leaky bodies: exception text and details stay redacted.
+    caplog.clear()
+    t_all = StubTransport((503, leaky_503))
+    c_all = _gemini_chain_client(t_all, model="m-a", fallback_models=("m-b",), max_retries=2)
+    with caplog.at_level(logging.DEBUG, logger="ais.llm.vlm"):
+        with pytest.raises(VLMHTTPError) as ei:
+            c_all.recognize(_images())
+    assert SECRET not in str(ei.value)
+    assert png_b64 not in str(ei.value)
+    assert "[REDACTED]" in str(ei.value)
+    assert "[IMAGE_REDACTED]" in str(ei.value)
+    assert SECRET not in caplog.text
+    assert png_b64 not in caplog.text
+    details_dump = json.dumps(ei.value.details, ensure_ascii=False, default=str)
+    assert SECRET not in details_dump
+    assert png_b64 not in details_dump
+    assert "m-a=503(server_error)" in str(ei.value)
+    assert "m-b=503(server_error)" in str(ei.value)
+
+
+def test_429_and_timeout_fall_back_but_nontransient_failures_do_not():
+    spec_json = json.dumps(_example_v2())
+
+    # 429 RESOURCE_EXHAUSTED is a retryable transient error → fall back to the next model.
+    t429 = StubTransport([(429, "RESOURCE_EXHAUSTED"), (200, _gemini_envelope(spec_json))])
+    res429 = _gemini_chain_client(t429, max_retries=2).recognize(_images())
+    assert res429.model_used == "gemini-flash-lite-latest"
+    assert res429.model_failures[0]["status"] == 429
+    assert res429.model_failures[0]["code"] == "rate_limited"
+
+    # Timeout / transport jitter → fall back to the next model.
+    def timeout_then_ok(url, headers, payload, timeout):
+        if "gemini-2.5-flash" in url:
+            raise VLMTransportError("VLM transport timeout", code="timeout", retryable=True)
+        return 200, _gemini_envelope(spec_json)
+
+    t_to = StubTransport(timeout_then_ok)
+    res_to = _gemini_chain_client(t_to, max_retries=2).recognize(_images())
+    assert res_to.model_used == "gemini-flash-lite-latest"
+    assert res_to.model_failures[0]["status"] is None
+    assert res_to.model_failures[0]["code"] == "timeout"
+
+    # 2xx but unparseable JSON (non-transient) → original strategy, no cross-model masking.
+    t_bad = StubTransport(
+        [(200, _gemini_envelope("not json at all")), (200, _gemini_envelope(spec_json))]
+    )
+    c_bad = _gemini_chain_client(t_bad, max_retries=2)
+    with pytest.raises(VLMResponseError) as ei_bad:
+        c_bad.recognize(_images())
+    assert ei_bad.value.code == "response_invalid"
+    assert len(t_bad.calls) == 1
+    assert ei_bad.value.details["model_used"] == "gemini-2.5-flash"
+    assert ei_bad.value.details["model_attempted_chain"] == ["gemini-2.5-flash"]
+
+    # Contract violation (invalid_output) is returned as-is without falling back to another model.
+    raw_bad = _example_v2()
+    raw_bad["evidence"] = []
+    t_viol = StubTransport(
+        [
+            (200, _gemini_envelope(json.dumps(raw_bad))),
+            (200, _gemini_envelope(spec_json)),
+        ]
+    )
+    res_viol = _gemini_chain_client(t_viol, max_retries=2).recognize(_images())
+    assert res_viol.status == "invalid_output"
+    assert res_viol.blocks_codegen is True
+    assert len(t_viol.calls) == 1
+    assert res_viol.model_used == "gemini-2.5-flash"
+    assert res_viol.model_attempted_chain == ["gemini-2.5-flash"]
+    assert res_viol.model_failures == []
+
+    # Safety block (200 envelope) also stays non-retryable, no fallback.
+    blocked = json.dumps({"promptFeedback": {"blockReason": "SAFETY"}})
+    t_block = StubTransport([(200, blocked), (200, _gemini_envelope(spec_json))])
+    with pytest.raises(VLMContentBlockedError):
+        _gemini_chain_client(t_block, max_retries=2).recognize(_images())
+    assert len(t_block.calls) == 1
+
+
+def test_model_chain_config_defaults_parsing_truncation_and_backward_compat():
+    # 1) Single-value `model` stays backward compatible and is always chain[0]; an explicit
+    #    Gemini VLMConfig gets the #205-derived default fallback chain when fallback_models
+    #    is not set (None) — configurable, never a hard-coded single model name.
+    cfg = VLMConfig(provider="gemini", model="gemini-2.5-flash", api_key=SECRET)
+    assert cfg.model == "gemini-2.5-flash"
+    assert cfg.fallback_models is None
+    assert cfg.resolved_fallback_models == DEFAULT_GEMINI_FALLBACK_MODELS
+    assert cfg.model_chain == DEFAULT_GEMINI_MODEL_CHAIN
+    assert DEFAULT_GEMINI_MODEL_CHAIN[0] == DEFAULT_GEMINI_MODEL
+    assert DEFAULT_GEMINI_MODEL_CHAIN[1] == "gemini-flash-lite-latest"  # #205 实测可用者排第一
+    assert "gemini-flash-latest" in DEFAULT_GEMINI_FALLBACK_MODELS
+    assert "gemini-3.5-flash" in DEFAULT_GEMINI_FALLBACK_MODELS
+
+    # 2) Explicit fallback_models (tuple or comma-separated string), deduped order-preserving.
+    cfg2 = VLMConfig(provider="gemini", model="a", fallback_models=("b", "a", "c", "b", " d "))
+    assert cfg2.model_chain == ("a", "b", "c", "d")
+    cfg3 = VLMConfig(provider="gemini", model="a", fallback_models="b, c")
+    assert cfg3.model_chain == ("a", "b", "c")
+
+    # 3) Truncated to MAX_MODEL_CHAIN_LENGTH hard cap.
+    cfg4 = VLMConfig(provider="gemini", model="m0", fallback_models=("m1", "m2", "m3", "m4", "m5"))
+    assert cfg4.model_chain == ("m0", "m1", "m2", "m3")
+    assert len(cfg4.model_chain) == MAX_MODEL_CHAIN_LENGTH == 4
+
+    # 4) Env override: AIS_VLM_FALLBACK_MODELS replaces the chain; empty string disables it.
+    c_env = build_vlm_client(
+        env={"GEMINI_API_KEY": SECRET, "AIS_VLM_FALLBACK_MODELS": "x1, x2"}
+    )
+    assert isinstance(c_env, GeminiVLMClient)
+    assert c_env.config.model_chain == (DEFAULT_GEMINI_MODEL, "x1", "x2")
+    c_off = build_vlm_client(env={"GEMINI_API_KEY": SECRET, "AIS_VLM_FALLBACK_MODELS": ""})
+    assert c_off.config.model_chain == (DEFAULT_GEMINI_MODEL,)
+    c_default = build_vlm_client(env={"GEMINI_API_KEY": SECRET})
+    assert c_default.config.model_chain == DEFAULT_GEMINI_MODEL_CHAIN
+
+    # 5) OpenAI-compatible provider never inherits the Gemini default chain.
+    cfg_oa = VLMConfig(provider="openai_compatible", model="gpt-4o-mini", api_key=OPENAI_SECRET)
+    assert cfg_oa.model_chain == ("gpt-4o-mini",)
+    cfg_oa2 = VLMConfig(
+        provider="openai_compatible", model="gpt-4o-mini", fallback_models=("gpt-4o",)
+    )
+    assert cfg_oa2.model_chain == ("gpt-4o-mini", "gpt-4o")
+
+    # 6) safe_dict / describe expose the chain and never contain the key.
+    sd = cfg.safe_dict()
+    assert sd["model_chain"] == list(DEFAULT_GEMINI_MODEL_CHAIN)
+    assert sd["fallback_models"] == list(DEFAULT_GEMINI_FALLBACK_MODELS)
+    assert SECRET not in repr(cfg)
+    assert SECRET not in json.dumps(sd, ensure_ascii=False)
+
+
+def test_openai_compat_fallback_updates_payload_model():
+    transport = StubTransport(
+        [
+            (503, "overloaded"),
+            (200, _openai_envelope(json.dumps(_example_v2()), model="gpt-4o")),
+        ]
+    )
+    cfg = VLMConfig(
+        provider="openai_compatible",
+        model="gpt-4o-mini",
+        fallback_models=("gpt-4o",),
+        base_url="https://api.example.test/v1",
+        api_key=OPENAI_SECRET,
+        max_retries=1,
+        retry_backoff_seconds=0.0,
+    )
+    client = OpenAICompatVLMClient(cfg, transport=transport)
+    res = client.recognize(_images())
+    assert [c["payload"]["model"] for c in transport.calls] == ["gpt-4o-mini", "gpt-4o"]
+    assert res.model_used == "gpt-4o"
+    assert res.model_attempted_chain == ["gpt-4o-mini", "gpt-4o"]
+    assert res.model_failures[0]["status"] == 503
+    assert OPENAI_SECRET not in json.dumps(res.to_dict(), ensure_ascii=False)

@@ -1,15 +1,21 @@
 # VLM 厂商无关接口契约（Provider-Agnostic VLM Contract）
 
-> 状态：**契约 + 适配器代码 + 纯 mock 契约单测**。
-> ⚠️ **尚未做真图在线调用冒烟**（待 Gemini Key 到位后补）；现有测试全部注入 stub transport，
+> 状态：**契约 + 适配器代码 + 纯 mock 契约单测 + 模型回退链（#206，2026-12-31）**。
+> ⚠️ **本仓库自身尚未做真图在线调用冒烟**（待 Gemini Key 到位后补）；现有测试全部注入 stub transport，
 > 零真实网络调用、零真实 VLM 调用，也不代表端到端图生 CAD 已实测。
+>
+> **#205 外部冒烟对账（2026-12-31）**：外部合作端 Gemini 连接器做过一次**真冒烟**——
+> 1000×700 安装板工程图，`gemini-flash-lite-latest` **2.2s 读全 4/4** 工程图标注；同批
+> `gemini-flash-latest` 与 `gemini-3.5-flash` 返回 **`503 UNAVAILABLE`**（high demand）。
+> **仅证看图连通，不等于图纸转 PartSpec 已达标**：本仓库代码未接入该连接器、未消耗本仓库 Key，
+> 也不能把这次结果计为端到端评测通过。据此本次为 Gemini 适配器补上**有序模型回退链**。
 
 对应实现：
 
 | 文件 | 作用 |
 | --- | --- |
-| `ais/llm/vlm_client.py` | `VLMProvider` 协议 + 数据结构 + `GeminiVLMClient` + `OpenAICompatVLMClient` + `UnavailableVLMClient` + `build_vlm_client()` + `check_vlm_output()` |
-| `tests/unit/test_vlm_client_contract.py` | 纯 mock 契约单测（6 类必测 + 重试/安全拦截/文档约束） |
+| `ais/llm/vlm_client.py` | `VLMProvider` 协议 + 数据结构 + `GeminiVLMClient` + `OpenAICompatVLMClient` + `UnavailableVLMClient` + `build_vlm_client()` + `check_vlm_output()` + 模型回退链 |
+| `tests/unit/test_vlm_client_contract.py` | 纯 mock 契约单测（6 类必测 + 重试/安全拦截/文档约束 + 模型回退链 mock 用例） |
 | `docs/VLM_PROVIDER_CONTRACT.md` | 本文件 |
 
 本契约**不修改** `ais/llm/prompts.py`、`docs/schema/prompt_lock.m3_v2.json`、
@@ -83,7 +89,10 @@ img = VLMImage.from_base64(b64, "image/png", image_id="img_001")
 
 | 字段 | 说明 |
 | --- | --- |
-| `provider` / `model` | 实际使用的适配器与模型名 |
+| `provider` / `model` | 实际使用的适配器与实际成功的模型名（`model` 等同 `model_used`，向后兼容） |
+| `model_used` | 本次成功响应所用的模型（即回退链中最终成功的那个） |
+| `model_attempted_chain` | 按尝试顺序去重保序列出的模型名，如 `["gemini-2.5-flash", "gemini-flash-lite-latest"]` |
+| `model_failures` | 每个失败尝试的脱敏记录 `{model, attempt, status, code, retryable}`（不含响应正文/Key/base64，`status` 在传输层错误时为 `null`） |
 | `real_vlm_connected` | 该客户端是否配置了真实凭据（`UnavailableVLMClient` 恒为 `False`） |
 | `status` | `ready_to_downgrade` / `needs_clarification` / `invalid_output` |
 | `blocks_codegen` | 任何非 `ready_to_downgrade` 或门禁阻塞时为 `True` |
@@ -167,9 +176,10 @@ if res.status == "needs_clarification":
 
 ### 4.1 `GeminiVLMClient`（免费线优先，默认）
 
-- 端点：`{AIS_VLM_BASE_URL}/models/{AIS_VLM_MODEL}:generateContent`
+- 端点：`{AIS_VLM_BASE_URL}/models/{AIS_VLM_MODEL}:generateContent`（每次尝试按当前模型拼 URL）
   - 默认 `base_url = https://generativelanguage.googleapis.com/v1beta`
   - 默认 `model = gemini-2.5-flash`（`AIS_VLM_MODEL` 可改，如 `gemini-2.5-pro`）
+  - 回退链由 `fallback_models` / `AIS_VLM_FALLBACK_MODELS` 配置（见 §4.4）
 - 鉴权：**`x-goog-api-key: <KEY>` 请求头**（Key 不进 URL，避免访问日志记录）。
 - 请求体（原生 `inlineData`）：
   ```json
@@ -211,6 +221,45 @@ if res.status == "needs_clarification":
 文本 LLM 路径仍可继续用 MegaSeek（见 `ais/llm/client.py`）；若日后 MegaSeek 文档明确支持
 图片块，可再新增一个适配器，而不改本契约。
 
+### 4.4 模型回退链（Model fallback chain，#205 实测经验）
+
+**背景**：#205 外部合作端 Gemini 连接器真冒烟（1000×700 安装板工程图）中，
+`gemini-flash-lite-latest` 2.2s 读全 4/4 标注，而同批 `gemini-flash-latest` /
+`gemini-3.5-flash` 返回 `503 UNAVAILABLE`（high demand，瞬态、随模型而异）。因此适配器
+不能把单一模型名写死，要有**有序回退链**。
+
+配置：
+- `VLMConfig.model`：链首单值，**保留向后兼容**（原单模型用法不变）。
+- `VLMConfig.fallback_models: tuple[str, ...] | None`：有序备选（逗号分隔字符串也接受）。
+  - `None`（未显式配置）：Gemini 用 `DEFAULT_GEMINI_FALLBACK_MODELS =
+    ("gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.5-flash")`（按 #205 实测把
+    唯一成功的 lite 排第一）；OpenAI-compatible 不回退（`()`）。
+  - `()` / 环境变量显式空串：禁用回退，只用 `model` 单模型（旧行为）。
+- `AIS_VLM_FALLBACK_MODELS`：逗号分隔覆盖，如 `gemini-flash-lite-latest,gemini-flash-latest`。
+- 有效链 `config.model_chain` = `[model, *fallback_models]` 去重保序，硬截断到
+  `MAX_MODEL_CHAIN_LENGTH = 4` 个不同模型。`DEFAULT_GEMINI_MODEL_CHAIN = (DEFAULT_GEMINI_MODEL, *DEFAULT_GEMINI_FALLBACK_MODELS)`。
+
+尝试规则（硬上限写死并记录）：
+- 总尝试数 `max_attempts = 1 + max_retries`（`AIS_VLM_MAX_RETRIES` 默认 **2** → 3 次；
+  `MAX_RETRIES_HARD_CAP = 3` → **硬上限 4 次**，配置更大也被钳制）。
+- 第 k 次尝试使用 `chain[min(k-1, len(chain)-1)]`：
+  - 可重试瞬态错误（`503`、`429 RESOURCE_EXHAUSTED`、`408`、其余 5xx、超时、网络抖动）
+    → 日志 `vlm_model_fallback from=<旧> to=<新> status=<码> code=<分类> attempt=k/n`，
+    立即换链中下一个模型（不先死磕同一个 503 模型）。
+  - 链已耗尽而预算尚余 → 重试链尾模型（指数退避 `base·2^(k-1)`，日志 `vlm_http_retry` /
+    `vlm_transport_retry`）。
+  - 非瞬态错误 → **立即终止、不跨模型掩盖**：`400/401/403`（`auth_error` / `client_error`，
+    只发 1 次）、安全拦截（`content_blocked`）、2xx 但信封/JSON 不可解析（`response_invalid`）、
+    合同违规/低置信（`invalid_output` / `needs_clarification`，不抛异常也不换模型）、
+    图片前置校验失败（`invalid_image`，0 请求）。
+- 审计与脱敏：成功时 `VLMResult.model_used` / `model_attempted_chain` / `model_failures` 与
+  `vlm_response` 日志都显式记录链、成功模型、每个失败模型的脱敏 `status`/`code`；全部模型失败
+  时抛最后一次的 `VLMHTTPError` / `VLMTransportError`，`err.details` 携带
+  `model_attempted_chain`、`model_failures`、`model_used=None`、`attempts`，消息尾部带
+  `(model_attempted_chain=...; failures: <model>=<status>(<code>), ...)`。正文只用于异常摘要
+  并已 `redact_text` + `[IMAGE_REDACTED]`；审计字段与日志**绝不出现 Key 或图片 base64**。
+- OpenAI-compatible 适配器复用同一机制：回退时重新构造 `payload.model = 当前模型`。
+
 ---
 
 ## 5. 工厂 `build_vlm_client()` 与环境变量
@@ -229,7 +278,8 @@ client = build_vlm_client(env=os.environ)   # 或 env={...} 便于单测
 | `AIS_VLM_API_KEY` | 空 | 通用 Key（优先于厂商专用键） |
 | `GEMINI_API_KEY` | 空 | Gemini Key（免费线优先） |
 | `AIS_VLM_OPENAI_API_KEY` / `OPENAI_API_KEY` | 空 | OpenAI-compatible Key |
-| `AIS_VLM_MODEL` | `gemini-2.5-flash` / `gpt-4o-mini` | 模型名（可配置） |
+| `AIS_VLM_MODEL` | `gemini-2.5-flash` / `gpt-4o-mini` | 主模型（链首，可配置） |
+| `AIS_VLM_FALLBACK_MODELS` | Gemini 缺省 lite→flash-latest→3.5-flash；OpenAI 空 | 逗号分隔有序回退链；显式空串=禁用回退 |
 | `AIS_VLM_BASE_URL` | 见上 | 自定义端点（代理/网关/本地兼容服务） |
 | `AIS_VLM_TIMEOUT_SECONDS` | `90` | 单次请求超时 |
 | `AIS_VLM_MAX_OUTPUT_TOKENS` | `4096` | 输出 token 上限 |
@@ -280,10 +330,12 @@ c.recognize(img)               # raises VLMNotConfiguredError(code="vlm_not_conf
 | `response_invalid` | 2xx 但信封非 JSON、缺 `candidates[0]`/`choices[0]`、无文本、JSON 修复后仍无法解析 | 否 | 不空耗额度 |
 | `output_contract_violation`（非异常，见 `status=invalid_output`） | 合法 JSON 但合同/schema 不达标 | 否 | **不抛异常**：返回 `VLMResult(status="invalid_output", blocks_codegen=True)`，`output_check.contract_violations` / `errors` 列明原因 |
 
-重试规则：只在 **可重试** 的传输/HTTP 错误（429、408、5xx、超时、网络）上自动重试；
-`AIS_VLM_MAX_RETRIES` 默认 **2**，硬上限 `MAX_RETRIES_HARD_CAP = 3`（配置更大也会被钳制），
-即最多 **1 次首调 + 3 次重试 = 4 次尝试**。退避为 `base · 2^(attempt-1)`，可注入
-`sleep_fn` 便于确定性测试。非重试错误（401/403/400/内容拦截/JSON 无法解析）只发 1 次。
+重试规则：只在 **可重试** 的传输/HTTP 错误（429、408、5xx（含 `503 UNAVAILABLE`）、超时、网络）
+上自动重试或换模型；`AIS_VLM_MAX_RETRIES` 默认 **2**，硬上限 `MAX_RETRIES_HARD_CAP = 3`
+（配置更大也会被钳制），即最多 **1 次首调 + 3 次重试 = 4 次总尝试**。重试顺序按模型回退链
+（§4.4）：第 k 次尝试用 `chain[min(k-1, len(chain)-1)]`，即优先换下一个模型，链耗尽后才重试
+链尾模型；退避为 `base · 2^(attempt-1)`，可注入 `sleep_fn` 便于确定性测试。非重试错误
+（401/403/400/内容拦截/JSON 无法解析/合同违规）**不跨模型回退**，按原策略立即终止或返回结果。
 
 ---
 
@@ -321,15 +373,31 @@ c.recognize(img)               # raises VLMNotConfiguredError(code="vlm_not_conf
   .venv/bin/python -m pytest -q tests/unit/test_vlm_client_contract.py \
       tests/unit/test_v2_to_v1_downgrade.py tests/unit/test_v2_clarification_loop.py
   ```
-- **mock 契约测试，尚未做真图在线调用冒烟（待 Gemini Key 到位）**。真图冒烟前需要：
+- **mock 契约测试，本仓库尚未做真图在线调用冒烟（待 Gemini Key 到位）**。真图冒烟前需要：
   用户批准使用 Gemini Key（免费线优先）→ 安全卡录入（Key 不进群、不入仓、用完擦除）→
   用 1 张带尺寸标注的样图跑 `build_vlm_client().recognize(...)`，记录原始计数/模型/用量，
   并如实报告是否为真实 VLM 输出。
+- **#205 外部冒烟对账（2026-12-31，外部合作端 Gemini 连接器，非本仓库代码）**：
+  - 输入：1 张 1000×700 安装板工程图；
+  - `gemini-flash-lite-latest`：**2.2s 读全 4/4 工程图标注**（成功）；
+  - `gemini-flash-latest`、`gemini-3.5-flash`：同批返回 **`503 UNAVAILABLE`**（high demand）；
+  - 结论边界：**仅证看图连通，不等于图纸转 PartSpec 已达标**（未跑本模块的
+    `check_vlm_output` / `v2_compat` 门禁，不计入端到端评测，也不替代本仓库自己的真图冒烟）。
+  - 据此新增的 #206 单测（全部 mock，零真实请求）：首模型 503 → 次模型 200 回退并准确记录
+    `model_used` / `model_attempted_chain` / `model_failures`；全链 503 按硬上限 4 次终止并
+    诚实报错；401/403（及 400）立即终止不回退；429/超时回退但坏 JSON/合同违规/安全拦截不回退；
+    回退日志、结果摘要、错误正文脱敏（无 Key、无图片 base64）。
 - 已知限制：
   - 未启用 Gemini 的 `responseSchema` 严格结构化输出（当前依赖 `responseMimeType:
     application/json` + 本模块强校验 + `parse_json_strict` 计数修复）；
   - 不做流式、不做多轮对话式追问（澄清走 `ais/spec/v2_clarify.py`）；
-  - 不自动重试「内容不合规 JSON」或合同违规（避免空耗额度），由调用方决定是否重拍/重问；
-  - OpenAI-compatible 适配器依赖目标端点支持 `image_url` data URI；
+  - 不自动重试「内容不合规 JSON」或合同违规（避免空耗额度），也不跨模型掩盖，由调用方决定
+    是否重拍/重问；
+  - 模型回退链默认长度 4、总尝试硬上限 4（`max_retries ≤ 3`）：默认 `max_retries=2` 下默认链
+    只走到第 3 个模型（`gemini-2.5-flash → gemini-flash-lite-latest → gemini-flash-latest`），
+    要把 `gemini-3.5-flash` 也纳入尝试需设 `AIS_VLM_MAX_RETRIES=3`；
+  - 默认回退链来自 #205 单次外部冒烟（仅一个型号的安装板图），属于合理起点而非普适最优排序，
+    可用 `AIS_VLM_FALLBACK_MODELS` 替换；
+  - OpenAI-compatible 适配器依赖目标端点支持 `image_url` data URI，且默认不回退（需显式配置链）；
   - Gemini 免费线有速率/每日配额限制，真实调用受上游限额影响；
   - 图片会上传给所配置的厂商端点（Gemini / OpenAI-compatible），敏感图纸不应发给不可信端点。

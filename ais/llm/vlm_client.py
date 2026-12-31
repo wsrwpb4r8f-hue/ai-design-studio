@@ -4,7 +4,11 @@
 --------
 本模块**只实现接口契约与请求/响应适配层**；配套单测
 ``tests/unit/test_vlm_client_contract.py`` 是**纯 mock 契约测试**（注入 stub transport，
-零真实网络调用、零真实 VLM 调用）。**尚未做真图在线调用冒烟**（待 Gemini Key 到位）。
+零真实网络调用、零真实 VLM 调用）。本仓库自身**尚未做真图在线调用冒烟**（待 Gemini Key 到位）。
+#205（2026-12-31）外部合作端 Gemini 连接器的真冒烟（1000×700 安装板工程图：
+``gemini-flash-lite-latest`` 2.2s 读全 4/4 标注；同批 ``gemini-flash-latest`` 与
+``gemini-3.5-flash`` 返回 ``503 UNAVAILABLE`` high demand）**仅证看图连通，不等于图纸转
+PartSpec 已达标**；根据这次实测，本模块补上有序**模型回退链**（见下）。
 
 设计要点（详见 ``docs/VLM_PROVIDER_CONTRACT.md``）
 --------------------------------------------------
@@ -13,6 +17,15 @@
 * ``GeminiVLMClient``：Gemini 原生 ``inlineData`` base64 图片块，免费线优先，
   默认模型 ``gemini-2.5-flash``（``AIS_VLM_MODEL`` 可配置）；API Key 放
   ``x-goog-api-key`` 请求头（绝不进 URL）。
+* **有序模型回退链（model fallback chain）**：``VLMConfig.model`` 仍是链首单值（向后兼容），
+  ``fallback_models`` 是有序备选（缺省为 ``DEFAULT_GEMINI_FALLBACK_MODELS``——按 #205 实测把
+  ``gemini-flash-lite-latest`` 排第一，可用 ``AIS_VLM_FALLBACK_MODELS`` 覆盖或置空禁用）；
+  有效链 ``config.model_chain`` = 去重保序、最长 ``MAX_MODEL_CHAIN_LENGTH`` 个模型。
+  仅对**可重试瞬态错误**（503/429/408/5xx/超时/网络抖动）按链顺序换下一个模型；
+  **非瞬态错误**（400/401/403、信封/JSON 不可解析、安全拦截、合同违规、图片校验失败）
+  按原策略立即处理、不跨模型掩盖。总尝试数 = ``1 + max_retries``（默认 3，硬上限 4）。
+  ``VLMResult`` 与错误 ``details`` 显式记录 ``model_used``、``model_attempted_chain``、
+  ``model_failures``（每个失败模型的脱敏状态码/分类），绝不记录 Key 或图片 base64。
 * ``OpenAICompatVLMClient``：``image_url`` data URI 备用适配器（``/chat/completions``）。
 * ``build_vlm_client()``：**无 Key 时返回显式 ``real_vlm_connected=False`` 的
   ``UnavailableVLMClient``**，调用 ``recognize()`` 诚实抛 ``VLMNotConfiguredError``，
@@ -68,12 +81,15 @@ __all__ = [
     "ALLOWED_IMAGE_MIME_TYPES",
     "ALLOWED_VIEW_TYPES",
     "DEFAULT_GEMINI_BASE_URL",
+    "DEFAULT_GEMINI_FALLBACK_MODELS",
     "DEFAULT_GEMINI_MODEL",
+    "DEFAULT_GEMINI_MODEL_CHAIN",
     "DEFAULT_MAX_RETRIES",
     "DEFAULT_OPENAI_BASE_URL",
     "DEFAULT_OPENAI_MODEL",
     "GeminiVLMClient",
     "MAX_IMAGE_BYTES",
+    "MAX_MODEL_CHAIN_LENGTH",
     "MAX_RETRIES_HARD_CAP",
     "OpenAICompatVLMClient",
     "REJECTED_IMAGE_MIME_TYPES",
@@ -133,6 +149,18 @@ ALLOWED_VIEW_TYPES: tuple[str, ...] = (
 )
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"  # 免费线优先，可用 AIS_VLM_MODEL 覆盖
+#: #205 实测（2026-12-31，外部合作端 Gemini 连接器，1000×700 安装板工程图）：
+#: ``gemini-flash-lite-latest`` 2.2s 读全 4/4 标注；同批 ``gemini-flash-latest`` 与
+#: ``gemini-3.5-flash`` 返回 ``503 UNAVAILABLE``（high demand）。默认回退链据此把
+#: lite 排在第一位，但始终可配置（``VLMConfig.fallback_models`` /
+#: ``AIS_VLM_FALLBACK_MODELS``），不是写死的唯一模型名。
+DEFAULT_GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-flash-lite-latest",
+    "gemini-flash-latest",
+    "gemini-3.5-flash",
+)
+DEFAULT_GEMINI_MODEL_CHAIN: tuple[str, ...] = (DEFAULT_GEMINI_MODEL, *DEFAULT_GEMINI_FALLBACK_MODELS)
+MAX_MODEL_CHAIN_LENGTH = 4  # 有效链（model + fallbacks）最多 4 个不同模型，超出截断
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
@@ -522,10 +550,15 @@ class VLMConfig:
         ``AIS_VLM_MAX_OUTPUT_TOKENS`` / ``AIS_VLM_MAX_RETRIES`` /
         ``AIS_VLM_TEMPERATURE`` / ``AIS_VLM_RETRY_BACKOFF_SECONDS`` /
         ``AIS_VLM_MAX_IMAGE_BYTES`` / ``AIS_VLM_USER_AGENT``
+      * ``AIS_VLM_FALLBACK_MODELS``：逗号分隔的有序回退模型链（如
+        ``gemini-flash-lite-latest,gemini-flash-latest``）；环境变量缺省时 Gemini 使用
+        ``DEFAULT_GEMINI_FALLBACK_MODELS``（#205 实测经验），其他 provider 默认不回退；
+        显式空串（``AIS_VLM_FALLBACK_MODELS=``）表示禁用回退。
     """
 
     provider: str = "auto"  # auto | gemini | openai_compatible | none
     model: str = ""
+    fallback_models: tuple[str, ...] | None = None
     base_url: str = ""
     api_key: str = field(default="", repr=False)
     timeout: float = DEFAULT_TIMEOUT_SECONDS
@@ -552,6 +585,19 @@ class VLMConfig:
         }
         self.provider = aliases.get(p, "auto")
         self.model = str(self.model or "").strip()
+        if self.fallback_models is not None:
+            if isinstance(self.fallback_models, str):
+                raw_items: Sequence[Any] = self.fallback_models.split(",")
+            elif isinstance(self.fallback_models, (list, tuple)):
+                raw_items = self.fallback_models
+            else:
+                raw_items = ()
+            cleaned: list[str] = []
+            for item in raw_items:
+                name = str(item or "").strip()
+                if name and name != self.model and name not in cleaned:
+                    cleaned.append(name)
+            self.fallback_models = tuple(cleaned[: max(0, MAX_MODEL_CHAIN_LENGTH - 1)])
         self.base_url = str(self.base_url or "").strip().rstrip("/")
         self.api_key = str(self.api_key or "").strip()
         try:
@@ -639,9 +685,17 @@ class VLMConfig:
             model = model_env
             base_url = base_env
 
+        fallback_models: tuple[str, ...] | None
+        if "AIS_VLM_FALLBACK_MODELS" in e:
+            raw_fb = str(e.get("AIS_VLM_FALLBACK_MODELS") or "")
+            fallback_models = tuple(part.strip() for part in raw_fb.split(",") if part.strip())
+        else:
+            fallback_models = None  # 未显式配置：Gemini 在 model_chain 中用 #205 默认链
+
         return cls(
             provider=resolved,
             model=model,
+            fallback_models=fallback_models,
             base_url=base_url,
             api_key=api_key,
             timeout=_env_float(e, "AIS_VLM_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS),
@@ -663,11 +717,34 @@ class VLMConfig:
     def real_vlm_connected(self) -> bool:
         return bool(self.api_key and self.model and self.provider in ("gemini", "openai_compatible"))
 
+    @property
+    def resolved_fallback_models(self) -> tuple[str, ...]:
+        """生效的回退模型：未显式配置时 Gemini 用 #205 实测默认链，其他 provider 为空。"""
+        if self.fallback_models is not None:
+            return tuple(self.fallback_models)
+        if self.provider == "gemini":
+            return tuple(DEFAULT_GEMINI_FALLBACK_MODELS)
+        return ()
+
+    @property
+    def model_chain(self) -> tuple[str, ...]:
+        """有序模型回退链：``model`` 在链首，随后是去重保序的 fallback，最长 MAX_MODEL_CHAIN_LENGTH。"""
+        chain: list[str] = []
+        if self.model:
+            chain.append(self.model)
+        for name in self.resolved_fallback_models:
+            clean = str(name or "").strip()
+            if clean and clean not in chain:
+                chain.append(clean)
+        return tuple(chain[:MAX_MODEL_CHAIN_LENGTH])
+
     def safe_dict(self) -> dict[str, Any]:
         """安全配置摘要（绝不含 API Key）。"""
         return {
             "provider": self.provider,
             "model": self.model,
+            "fallback_models": list(self.resolved_fallback_models),
+            "model_chain": list(self.model_chain),
             "base_url": self.base_url,
             "key_configured": self.key_configured,
             "real_vlm_connected": self.real_vlm_connected,
@@ -986,6 +1063,9 @@ class VLMResult:
     blocks_codegen: bool
     spec: dict[str, Any] | None
     output_check: VLMOutputCheck
+    model_used: str = ""
+    model_attempted_chain: list[str] = field(default_factory=list)
+    model_failures: list[dict[str, Any]] = field(default_factory=list)
     raw_text: str = field(default="", repr=False)
     json_repair_attempts: int = 0
     repairs_applied: list[str] = field(default_factory=list)
@@ -1023,6 +1103,9 @@ class VLMResult:
         return {
             "provider": self.provider,
             "model": self.model,
+            "model_used": self.model_used or self.model,
+            "model_attempted_chain": list(self.model_attempted_chain) or [self.model],
+            "model_failures": [dict(f) for f in self.model_failures],
             "real_vlm_connected": self.real_vlm_connected,
             "status": self.status,
             "blocks_codegen": self.blocks_codegen,
@@ -1182,15 +1265,62 @@ class _BaseVLMClient:
 
     def _request_with_retry(
         self,
-        url: str,
-        headers: dict[str, str],
-        payload: dict[str, Any],
-        images: Sequence[VLMImage],
-        timeout: float,
-    ) -> tuple[int, str, int]:
+        imgs: Sequence[VLMImage],
+        user_text: str,
+        *,
+        max_output_tokens: int | None,
+        temperature: float | None,
+    ) -> tuple[int, str, int, str, list[str], list[dict[str, Any]]]:
+        """按模型回退链顺序发请求。
+
+        返回 ``(status, body, attempts, model_used, attempted_chain, failures)``。
+
+        尝试预算：``max_attempts = 1 + config.max_retries``（默认 3，硬上限 4，配置更大
+        也会在 ``VLMConfig`` 里被钳制到 ``MAX_RETRIES_HARD_CAP``）。第 k 次尝试使用
+        ``chain[min(k-1, len(chain)-1)]``：
+          * 遇到可重试瞬态错误（503/429/408/5xx/超时/网络抖动）→ 立即换链中下一个模型；
+          * 链已耗尽 → 重试链尾模型（指数退避）；
+          * 非瞬态错误（400/401/403 等、非重试传输错误）→ 立即终止，不跨模型掩盖；
+          * 200 但信封/JSON 不可解析、安全拦截、合同违规 → 在 ``recognize`` 后段按原策略
+            处理，不触发模型回退。
+
+        每个失败模型都记录脱敏后的 ``{model, attempt, status, code, retryable}``，
+        绝不记录响应正文、API Key 或图片 base64。
+        """
+        chain = self.config.model_chain or (self.config.model,)
         max_attempts = 1 + self.config.max_retries
-        last_error: VLMError | None = None
+        attempted: list[str] = []
+        failures: list[dict[str, Any]] = []
+        timeout = self.config.timeout
+        err: VLMError | None = None
         for attempt in range(1, max_attempts + 1):
+            model = chain[min(attempt - 1, len(chain) - 1)]
+            url = self._endpoint_url(model)
+            headers = self._headers()
+            payload = self._build_payload(
+                imgs,
+                user_text,
+                max_output_tokens=max_output_tokens,
+                temperature=temperature,
+                model=model,
+            )
+            redacted = redact_headers(headers)
+            if model not in attempted:
+                attempted.append(model)
+            self.logger.info(
+                "vlm_request provider=%s model=%s url=%s headers=%s images=%d image_bytes=%d "
+                "image_sha256=%s text_chars=%d attempt=%d/%d",
+                self.provider_name,
+                model,
+                url,
+                redacted,
+                len(imgs),
+                sum(i.size_bytes for i in imgs),
+                [i.sha256[:12] for i in imgs],
+                len(user_text),
+                attempt,
+                max_attempts,
+            )
             self.call_count += 1
             try:
                 status, body = self._transport(url, headers, payload, timeout)
@@ -1201,68 +1331,95 @@ class _BaseVLMClient:
                     retryable=bool(exc.retryable),
                     status=getattr(exc, "status", None),
                 )
-                if err.retryable and attempt < max_attempts:
-                    last_error = err
-                    self.logger.warning(
-                        "vlm_transport_retry attempt=%d/%d code=%s error=%s",
-                        attempt,
-                        max_attempts,
-                        err.code,
-                        str(err),
-                    )
-                    self._backoff(attempt)
-                    continue
-                raise err from None
             except Exception as exc:
                 msg = self._redact(f"{type(exc).__name__}: {exc}")
-                err = VLMTransportError(f"VLM transport error: {msg}", code="network_error", retryable=True)
-                if attempt < max_attempts:
-                    last_error = err
-                    self.logger.warning(
-                        "vlm_transport_retry attempt=%d/%d code=%s error=%s",
-                        attempt,
-                        max_attempts,
-                        err.code,
-                        str(err),
-                    )
-                    self._backoff(attempt)
-                    continue
-                raise err from None
+                err = VLMTransportError(
+                    f"VLM transport error: {msg}", code="network_error", retryable=True
+                )
+            else:
+                status = int(status)
+                body = body or ""
+                if 200 <= status < 300:
+                    return status, body, attempt, model, attempted, failures
+                code, retryable = classify_http_status(status)
+                snippet = self._redact_body(body, imgs)
+                err = VLMHTTPError(
+                    f"VLM HTTP {status} ({code}): {snippet}",
+                    code=code,
+                    retryable=retryable,
+                    status=status,
+                )
 
-            status = int(status)
-            body = body or ""
-            if 200 <= status < 300:
-                return status, body, attempt
-
-            code, retryable = classify_http_status(status)
-            snippet = self._redact_body(body, images)
-            err = VLMHTTPError(
-                f"VLM HTTP {status} ({code}): {snippet}",
-                code=code,
-                retryable=retryable,
-                status=status,
+            failures.append(
+                {
+                    "model": model,
+                    "attempt": attempt,
+                    "status": err.status,
+                    "code": err.code,
+                    "retryable": bool(err.retryable),
+                }
             )
-            if retryable and attempt < max_attempts:
-                last_error = err
+            if not err.retryable:
+                # 非瞬态错误（401/403/400/非重试传输错误）：立即终止，绝不跨模型掩盖。
+                break
+            if attempt >= max_attempts:
+                break
+            next_model = chain[min(attempt, len(chain) - 1)]
+            if next_model != model:
                 self.logger.warning(
-                    "vlm_http_retry attempt=%d/%d status=%s code=%s",
+                    "vlm_model_fallback from=%s to=%s status=%s code=%s attempt=%d/%d",
+                    model,
+                    next_model,
+                    err.status,
+                    err.code,
                     attempt,
                     max_attempts,
-                    status,
-                    code,
                 )
-                self._backoff(attempt)
-                continue
-            raise err
-        if last_error is not None:
-            raise last_error
-        raise VLMError("VLM request failed without a response")
+            elif err.code in ("timeout", "network_error"):
+                self.logger.warning(
+                    "vlm_transport_retry attempt=%d/%d model=%s code=%s",
+                    attempt,
+                    max_attempts,
+                    model,
+                    err.code,
+                )
+            else:
+                self.logger.warning(
+                    "vlm_http_retry attempt=%d/%d model=%s status=%s code=%s",
+                    attempt,
+                    max_attempts,
+                    model,
+                    err.status,
+                    err.code,
+                )
+            self._backoff(attempt)
+
+        if err is None:  # pragma: no cover - max_attempts >= 1 always yields an error here
+            raise VLMError("VLM request failed without a response")
+        # 诚实报错：错误里带上去重脱敏的尝试链与每个失败模型的错误码/状态码（无正文）。
+        if len(attempted) > 1 or len(failures) > 1:
+            failure_summary = ", ".join(
+                f"{f['model']}={f['status'] if f['status'] is not None else f['code']}({f['code']})"
+                for f in failures
+            )
+            err.args = (
+                f"{err} (model_attempted_chain={list(attempted)}; failures: {failure_summary})",
+            )
+        err.details.update(
+            {
+                "model_attempted_chain": list(attempted),
+                "model_failures": [dict(f) for f in failures],
+                "model_used": None,
+                "attempts": len(failures),
+            }
+        )
+        raise err
 
     # -- provider hooks -----------------------------------------------------
     def _headers(self) -> dict[str, str]:  # pragma: no cover - overridden
         raise NotImplementedError
 
-    def _endpoint_url(self) -> str:  # pragma: no cover - overridden
+    def _endpoint_url(self, model: str | None = None) -> str:  # pragma: no cover - overridden
         raise NotImplementedError
 
     def _build_payload(
@@ -1272,6 +1429,7 @@ class _BaseVLMClient:
         *,
         max_output_tokens: int | None,
         temperature: float | None,
+        model: str | None = None,
     ) -> dict[str, Any]:  # pragma: no cover - overridden
         raise NotImplementedError
 
@@ -1294,30 +1452,28 @@ class _BaseVLMClient:
         if len(user_text) > MAX_USER_TEXT_CHARS:
             user_text = user_text[:MAX_USER_TEXT_CHARS]
 
-        url = self._endpoint_url()
         headers = self._headers()
-        payload = self._build_payload(
-            imgs, user_text, max_output_tokens=max_output_tokens, temperature=temperature
-        )
         redacted = redact_headers(headers)
-        self.logger.info(
-            "vlm_request provider=%s model=%s url=%s headers=%s images=%d image_bytes=%d "
-            "image_sha256=%s text_chars=%d",
-            self.provider_name,
-            self.config.model,
-            url,
-            redacted,
-            len(imgs),
-            sum(i.size_bytes for i in imgs),
-            [i.sha256[:12] for i in imgs],
-            len(user_text),
-        )
 
-        status, body, attempts = self._request_with_retry(
-            url, headers, payload, imgs, self.config.timeout
+        status, body, attempts, model_used, attempted_chain, failures = self._request_with_retry(
+            imgs,
+            user_text,
+            max_output_tokens=max_output_tokens,
+            temperature=temperature,
         )
+        failure_summary = [
+            f"{f['model']}={f['status'] if f['status'] is not None else f['code']}({f['code']})"
+            for f in failures
+        ]
         self.logger.info(
-            "vlm_response status=%s bytes=%d attempts=%d", status, len(body), attempts
+            "vlm_response status=%s bytes=%d attempts=%d model_used=%s "
+            "model_attempted_chain=%s model_failures=%s",
+            status,
+            len(body),
+            attempts,
+            model_used,
+            attempted_chain,
+            failure_summary,
         )
         raw_text, usage, finish_reason = self._parse_envelope(body)
         if not raw_text.strip():
@@ -1329,7 +1485,7 @@ class _BaseVLMClient:
             msg = self._redact(str(exc))
             self.logger.warning(
                 "vlm_json parse_ok=false model=%s json_repair_attempts=%d repairs=%s error=%s",
-                self.config.model,
+                model_used,
                 exc.json_repair_attempts,
                 exc.repairs,
                 msg,
@@ -1339,6 +1495,8 @@ class _BaseVLMClient:
                 details={
                     "json_repair_attempts": exc.json_repair_attempts,
                     "repairs": list(exc.repairs),
+                    "model_used": model_used,
+                    "model_attempted_chain": list(attempted_chain),
                 },
             ) from None
 
@@ -1349,17 +1507,21 @@ class _BaseVLMClient:
         )
         self.logger.info(
             "vlm_contract status=%s blocks_codegen=%s violations=%d errors=%d "
-            "questions=%d json_repair_attempts=%d",
+            "questions=%d json_repair_attempts=%d model_used=%s",
             check.status,
             check.blocks_codegen,
             len(check.contract_violations),
             len(check.errors),
             len(check.clarification_questions),
             repair_attempts,
+            model_used,
         )
         return VLMResult(
             provider=self.provider_name,
-            model=self.config.model,
+            model=model_used,
+            model_used=model_used,
+            model_attempted_chain=list(attempted_chain),
+            model_failures=[dict(f) for f in failures],
             real_vlm_connected=self.real_vlm_connected,
             status=check.status,
             blocks_codegen=check.blocks_codegen,
@@ -1384,12 +1546,12 @@ class GeminiVLMClient(_BaseVLMClient):
 
     provider_name = "gemini"
 
-    def _endpoint_url(self) -> str:
-        model = self.config.model.strip()
-        if model.startswith("models/"):
-            model = model[len("models/") :]
+    def _endpoint_url(self, model: str | None = None) -> str:
+        m = str(model or self.config.model).strip()
+        if m.startswith("models/"):
+            m = m[len("models/") :]
         base = (self.config.base_url or DEFAULT_GEMINI_BASE_URL).rstrip("/")
-        return f"{base}/models/{model}:generateContent"
+        return f"{base}/models/{m}:generateContent"
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -1407,6 +1569,7 @@ class GeminiVLMClient(_BaseVLMClient):
         *,
         max_output_tokens: int | None,
         temperature: float | None,
+        model: str | None = None,
     ) -> dict[str, Any]:
         parts: list[dict[str, Any]] = []
         for img in images:
@@ -1476,7 +1639,7 @@ class OpenAICompatVLMClient(_BaseVLMClient):
 
     provider_name = "openai_compatible"
 
-    def _endpoint_url(self) -> str:
+    def _endpoint_url(self, model: str | None = None) -> str:
         base = (self.config.base_url or DEFAULT_OPENAI_BASE_URL).rstrip("/")
         return f"{base}/chat/completions"
 
@@ -1495,6 +1658,7 @@ class OpenAICompatVLMClient(_BaseVLMClient):
         *,
         max_output_tokens: int | None,
         temperature: float | None,
+        model: str | None = None,
     ) -> dict[str, Any]:
         content: list[dict[str, Any]] = []
         for img in images:
@@ -1507,7 +1671,7 @@ class OpenAICompatVLMClient(_BaseVLMClient):
         content.append({"type": "text", "text": "请只输出一个 PartSpec v2.0 JSON 对象。"})
         max_tokens = self.config.max_output_tokens if max_output_tokens is None else int(max_output_tokens)
         return {
-            "model": self.config.model,
+            "model": model or self.config.model,
             "messages": [
                 {"role": "system", "content": VLM_SYSTEM_INSTRUCTION},
                 {"role": "user", "content": content},
@@ -1583,6 +1747,8 @@ class UnavailableVLMClient:
             "provider": "none",
             "requested_provider": self.config.provider,
             "model": self.config.model,
+            "fallback_models": list(self.config.resolved_fallback_models),
+            "model_chain": list(self.config.model_chain),
             "base_url": self.config.base_url,
             "real_vlm_connected": False,
             "key_configured": False,
