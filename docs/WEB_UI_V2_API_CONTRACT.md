@@ -8,7 +8,7 @@
 > - **未挂载**进 `ais/server.py`（不改变任何既有运行时）。
 > - 本契约不产生也不伪造任何基准分数（响应中不存在 `is_real_llm_benchmark` 字段）。
 >
-> **落地文件**（W4 仅新增以下 3 个文件，未改任何既有文件）：
+> **落地文件**（W4 初版仅新增以下 3 个文件，未改任何既有文件；后续 W4 multipart 升级只在原边界内修改了 `pyproject.toml` 与 `THIRD_PARTY_NOTICES.md`）：
 > - `docs/WEB_UI_V2_API_CONTRACT.md`（本文档）
 > - `ais/api_v2_contract.py`（独立 `APIRouter` + `create_v2_contract_app()` 工厂 + 内存 `SessionStore`）
 > - `tests/unit/test_w4_v2_api_contract.py`（`fastapi.testclient.TestClient` 实跑单测）
@@ -108,6 +108,10 @@ client = TestClient(create_v2_contract_app())
     "allowed_media_types": ["image/png", "image/jpeg", "image/webp"],
     "allowed_extensions": [".jpeg", ".jpg", ".png", ".webp"],
     "rejected_media_types": ["image/svg+xml", "text/html", "application/xhtml+xml", "application/xml", "text/xml", "application/javascript", "text/javascript"],
+    "upload_encodings_supported": ["multipart/form-data", "application/json"],
+    "multipart_file_field": "file",
+    "multipart_mock_spec_field": "mock_v2_spec",
+    "multipart_parser": "python-multipart 0.0.37 (Apache-2.0) via Starlette request.form()",
     "confidence_threshold": 0.8,
     "session_storage": "in-memory SessionStore only (cleared on process exit)"
   },
@@ -120,8 +124,16 @@ client = TestClient(create_v2_contract_app())
 
 ### 3.2 `POST /api/v2/sessions` → `201`
 
-**上传编码**：本工作区**未安装** `python-multipart`，且 W4 禁止装新依赖，因此草案使用
-`application/json` + 标准 base64（RFC 4648，不带 `data:` 前缀、不含空白/换行）：
+**上传编码**（两条路径走完全相同的校验语义，优先用 `multipart/form-data`）：
+
+- **首选：真 `multipart/form-data`**（由 `python-multipart` 0.0.37、Apache-2.0 解析，经 Starlette `request.form()`）：
+  - 文件字段名固定为 `file`（**恰好 1 个**），`filename` 与 `Content-Type` 取自该分段头；
+  - 可选文本字段 `mock_v2_spec`：一个 JSON 对象字符串（仅契约测试用，**不是真实 VLM 输出**）；
+  - 业务错误码与 JSON 路径一致（`415` 扩展名/MIME/魔数/XSS、`413` 超大、`400` 空文件）；
+    协议层错误：缺 `file` 字段 / 多 `file` 字段 / 文件字段名不对 → `422 INVALID_REQUEST`；
+    multipart 请求体畸形（缺 boundary、分段头非法）→ `400 INVALID_MULTIPART`；
+    `mock_v2_spec` 不是合法 JSON 对象 → `422 INVALID_V2_SPEC`。
+- **向后兼容：`application/json` + 标准 base64**（RFC 4648，不带 `data:` 前缀、不含空白/换行）：
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -130,14 +142,16 @@ client = TestClient(create_v2_contract_app())
 | `image_base64` | string | 是 | 原始图像字节的标准 base64 |
 | `mock_v2_spec` | object \| null | 否 | 仅契约测试用：手写 mock PartSpec v2.0（**不是真实 VLM 输出**） |
 
+- 请求 `Content-Type` 既不是 `multipart/form-data` 也不是 `application/json` → `415 UNSUPPORTED_REQUEST_CONTENT_TYPE`。
+
 **校验顺序与规则**（任一失败即拒绝，不创建会话）：
 
 1. 文件名：空/`..`/NUL/超 200 字符 → `400 INVALID_FILENAME`；取 basename，防路径穿越。
 2. 扩展名不在白名单 → `415 UNSUPPORTED_EXTENSION`（含 `.svg`/`.html`/`.txt`）。
 3. 声明 MIME 不在白名单（或为 `image/svg+xml`/`text/html`/XML/JS）→ `415 UNSUPPORTED_MEDIA_TYPE`。
 4. 声明 MIME 与扩展名不一致（如 `.png` 声明 `image/jpeg`）→ `415 MIME_EXTENSION_MISMATCH`。
-5. base64 非法 / 带 `data:` 前缀 / 含空白 → `400 INVALID_BASE64`；base64 文本长度预检超限 → `413 FILE_TOO_LARGE`。
-6. 解码后字节 > 10 MiB（`10 * 1024 * 1024`）→ `413 FILE_TOO_LARGE`；0 字节 → `400 EMPTY_FILE`。
+5. （仅 JSON 路径）base64 非法 / 带 `data:` 前缀 / 含空白 → `400 INVALID_BASE64`；base64 文本长度预检超限 → `413 FILE_TOO_LARGE`。
+6. 字节数 > 10 MiB（`10 * 1024 * 1024`）→ `413 FILE_TOO_LARGE`（multipart 路径先看 `UploadFile.size`，最多只读 `max+1` 字节）；0 字节 → `400 EMPTY_FILE`。
 7. **真实文件头魔数**必须命中且与声明 MIME 一致：
    - PNG `\x89PNG\r\n\x1a\n`，JPEG `\xff\xd8\xff`，WebP `RIFF....WEBP`（偏移 8–11 为 `WEBP`）；
    - 魔数命中但类型不符 → `415 MAGIC_MISMATCH`；
@@ -298,7 +312,8 @@ old_confirmed / new_confirmed / reason / evidence_ref`），明确确认时在 v
 |---|---|---|
 | 400 | `INVALID_FILENAME` | 文件名为空 / `.` / `..` / 含 NUL / 超 200 字符 |
 | 400 | `EMPTY_FILE` | 上传字节为 0 |
-| 400 | `INVALID_BASE64` | `image_base64` 非法、带 `data:` 前缀或含空白/换行 |
+| 400 | `INVALID_BASE64` | `image_base64` 非法、带 `data:` 前缀或含空白/换行（仅 JSON 路径） |
+| 400 | `INVALID_MULTIPART` | multipart/form-data 请求体畸形（缺 boundary、分段头非法、字段数超限） |
 | 404 | `SESSION_NOT_FOUND` | `session_id` 不存在（从未创建或已 DELETE） |
 | 404 | `TARGET_NOT_FOUND` | `clarify` 的 `target_id` 不在当前 v2 spec 的参数/约束中 |
 | 409 | `AWAITING_VLM` | 会话是 `awaiting_vlm`（无 v2 spec）时调用 `clarify`/`downgrade` |
@@ -310,10 +325,11 @@ old_confirmed / new_confirmed / reason / evidence_ref`），明确确认时在 v
 | 415 | `MIME_EXTENSION_MISMATCH` | 声明 MIME 与扩展名不一致 |
 | 415 | `MAGIC_MISMATCH` | 真实文件头魔数不是允许的栅格图格式，或与声明 MIME 不一致 |
 | 415 | `XSS_CONTENT_REJECTED` | 内容为 SVG/XML/HTML/脚本（含伪装 `.png` 的载荷） |
-| 422 | `INVALID_V2_SPEC` | `POST /sessions` 的 `mock_v2_spec` 未通过 v2 结构/语义校验（返回 `errors` 明细，不创建会话） |
+| 415 | `UNSUPPORTED_REQUEST_CONTENT_TYPE` | 请求 `Content-Type` 既不是 `multipart/form-data` 也不是 `application/json`（错误里带 `allowed_request_content_types`） |
+| 422 | `INVALID_V2_SPEC` | `POST /sessions` 的 `mock_v2_spec` 未通过 v2 结构/语义校验，或 multipart 下不是合法 JSON 对象（返回 `errors` 明细，不创建会话） |
 | 422 | `AMBIGUOUS_BLOCKED` | `clarify` 答复含糊/不确定（`outcome: ambiguous_blocked`，未确认、保持阻塞） |
 | 422 | `CLARIFICATION_REJECTED` | `clarify` 答复数值越界/非法（`outcome: rejected`，不写回、保持阻塞） |
-| 422 | `INVALID_REQUEST` | 请求体字段校验失败（FastAPI/Pydantic，`issues` 明细） |
+| 422 | `INVALID_REQUEST` | 请求体字段校验失败（JSON 字段缺失/类型错，或 multipart 缺/多个/错名 `file` 字段；`issues` 明细） |
 
 ---
 
@@ -322,11 +338,11 @@ old_confirmed / new_confirmed / reason / evidence_ref`），明确确认时在 v
 | 约束 | 实现 |
 |---|---|
 | 仅内存存储 | `SessionStore` 为进程内 dict；不写文件、不写数据库；进程退出即清空 |
-| 不落盘用户上传原图 | 校验后仅保留 `filename`（basename）、`content_type`、`extension`、`size_bytes`、`sha256`、`magic_verified`；**原始字节不保留**（`stored_on_disk: false`、`raw_bytes_retained: false`） |
+| 不落盘用户上传原图 | 校验后仅保留 `filename`（basename）、`content_type`、`extension`、`size_bytes`、`sha256`、`magic_verified`；**原始字节不保留**（`stored_on_disk: false`、`raw_bytes_retained: false`）。注意：Starlette 解析 `multipart/form-data` 时会把超过 1 MiB 的文件分段放进临时 `SpooledTemporaryFile`，在 `form.close()`（请求处理结束）后即删除——这是解析器行为，不是本服务保存上传文件 |
 | 只绑 `127.0.0.1` | 契约声明 `default_bind_host: "127.0.0.1"`；本模块不启动服务器，宿主服务须沿用本地回环绑定 |
 | 禁 SVG 防 XSS/脚本 | 扩展名、MIME、魔数三层拒绝 `.svg`/`image/svg+xml`/XML/HTML/`<script>`（`415`） |
 | 魔数强校验 | PNG `\x89PNG\r\n\x1a\n`、JPEG `\xff\xd8\xff`、WebP `RIFF....WEBP`，且必须与声明 MIME 一致 |
-| 体积上限 | 10 MiB（base64 长度预检 + 解码后字节数双重检查，`413`） |
+| 体积上限 | 10 MiB（JSON：base64 长度预检 + 解码后字节数双重检查；multipart：先看 `UploadFile.size`，最多读 `max+1` 字节再查；`413`） |
 | 不泄露 Key/服务端路径 | 响应不含 API Key、环境变量值、仓库绝对路径、prompt lock 文件路径（单测全响应扫描 `/workspace`、`str(REPO_ROOT)`、`.venv`、`lock_path`、`is_real_llm_benchmark`） |
 | 不修改历史证据 | `clarify` 只改会话内 v2 spec 副本的 `confirmed/value/note/assumptions/open_questions`；`evidence_history` 快照与 `evidence_unchanged` 标志可核对 |
 | 不含糊猜测 | 含糊答复由真实 `v2_clarify` 判定 `ambiguous_blocked`，绝不自动置 `confirmed=true` |
@@ -337,7 +353,8 @@ old_confirmed / new_confirmed / reason / evidence_ref`），明确确认时在 v
 ## 6. 诚实标注（验收口径）
 
 - 本契约是 **Phase 2.5 W4 的 API 契约草案 + 可执行骨架**，不是生产运行时；**仅契约草案**。
-- **零真实 VLM/LLM 调用、零网络、零新依赖**；`real_vlm_connected: false` 贯穿所有响应；`awaiting_vlm` 明确表示真实图片→v2 spec 尚未接入。
+- **零真实 VLM/LLM 调用、零网络**；`real_vlm_connected: false` 贯穿所有响应；`awaiting_vlm` 明确表示真实图片→v2 spec 尚未接入。
+- **新增的唯一运行时依赖是 `python-multipart>=0.0.37,<0.1`**（已装 0.0.37，`License-Expression: Apache-2.0`，wheel `python_multipart-0.0.37-py3-none-any.whl`，零传递依赖），已登记在 `pyproject.toml` 与 `THIRD_PARTY_NOTICES.md` §2，用于真 `multipart/form-data` 解析；`scripts/license_scan.py` 仍 PASS（0 GPL/AGPL）。
 - **未挂载进 `ais/server.py`**；**未做**浏览器 UI 渲染与真实 GPU 预览。
 - 单测中的 `mock_v2_spec`、PNG/JPEG/WebP 字节、用户答复均为手写 mock 数据；降级产出的 v1 spec 只证明复用链路（真实 `v2_clarify`/`v2_compat`/`validate_spec`）的确定性正确，不代表真实图生 CAD 端到端实测。
-- 上传草案采用 JSON base64 而非 `multipart/form-data`：原因是环境未装 `python-multipart` 且 W4 禁止新增依赖；后续允许时可在保持同一校验语义下替换编码层。
+- `POST /api/v2/sessions` 现以真 `multipart/form-data` 为主上传编码（文件字段 `file`，可选文本字段 `mock_v2_spec`），并保留 `application/json` + `image_base64` 向后兼容路径；两条路径共用同一套校验语义（扩展名/MIME/真实魔数/10 MiB/拒 SVG·HTML·脚本）。

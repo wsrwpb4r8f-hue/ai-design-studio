@@ -11,9 +11,16 @@
 //      angle goes straight onto the node's own quaternion and offsets go
 //      straight onto node.position — no extra pivot Group conversion.
 //
-// Verification status: syntax-checked with `node --check` only. This file
-// has NOT been rendered in a real browser/GPU in this environment (no
-// browser, no vendored three.js) — see README.md.
+// Offline vendoring: three.js 0.188.0 (MIT) lives under ./vendor/three/.
+// index.html's importmap maps the bare specifiers 'three' and 'three/addons/'
+// to those local files; the relative fallback below also works when served
+// without an importmap. No CDN/network import anywhere (see
+// vendor/VENDOR_MANIFEST.json for exact bytes/SHA-256).
+//
+// Verification status: syntax-checked with `node --check`, vendored ES modules
+// import-smoke-tested in Node, and the vendored GLTFLoader parses demo.glb in
+// Node; the page has NOT been rendered in a real browser/GPU in this
+// environment — see README.md.
 
 let THREE = null;
 let GLTFLoader = null;
@@ -21,16 +28,21 @@ try {
   THREE = await import('three');
   ({ GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js'));
 } catch (err) {
-  const banner = document.getElementById('banner');
-  if (banner) {
-    banner.hidden = false;
-    banner.className = 'error';
-    banner.textContent =
-      '未找到本地 three.js（./vendor/three/…）。请按 README.md 放入 ' +
-      'three.module.js、addons/loaders/GLTFLoader.js、addons/utils/BufferGeometryUtils.js，' +
-      '再用本地 HTTP 服务器打开本页（python -m http.server）。';
+  try {
+    THREE = await import('./vendor/three/three.module.js');
+    ({ GLTFLoader } = await import('./vendor/three/addons/loaders/GLTFLoader.js'));
+  } catch (fallbackErr) {
+    const banner = document.getElementById('banner');
+    if (banner) {
+      banner.hidden = false;
+      banner.className = 'error';
+      banner.textContent =
+        '未找到本地 vendored three.js（./vendor/three/…）。请确认 vendor/ 目录完整，' +
+        '并用本地 HTTP 服务器打开本页（例如 python3 -m http.server 8017 --bind 127.0.0.1），' +
+        '不要直接用 file:// 打开。';
+    }
+    throw fallbackErr;
   }
-  throw err;
 }
 
 const DEG2RAD = Math.PI / 180;

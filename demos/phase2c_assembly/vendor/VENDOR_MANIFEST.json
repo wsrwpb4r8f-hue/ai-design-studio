@@ -1,0 +1,78 @@
+{
+  "schema_version": "1.0",
+  "component": "three.js",
+  "package_name": "three",
+  "version": "0.188.0",
+  "revision": "188",
+  "spdx_license": "MIT",
+  "license_file": "LICENSE",
+  "upstream": {
+    "homepage": "https://threejs.org/",
+    "repository": "https://github.com/mrdoob/three.js",
+    "npm_package": "https://www.npmjs.com/package/three/v/0.188.0",
+    "npm_tarball": "https://registry.npmjs.org/three/-/three-0.188.0.tgz",
+    "npm_tarball_sha256": "6a831e501974e52888e996ef7f02dd6e4d964e469717f3171249a14049d8b8d9",
+    "npm_tarball_bytes": 4490394,
+    "cdn_base_url": "https://unpkg.com/three@0.188.0/"
+  },
+  "path_base": "demos/phase2c_assembly/vendor/",
+  "generated_on": "2026-12-31",
+  "files": [
+    {
+      "path": "three/three.module.js",
+      "upstream_path": "build/three.module.js",
+      "source_url": "https://unpkg.com/three@0.188.0/build/three.module.js",
+      "bytes": 675006,
+      "sha256": "39285d39d35cc2200d6f702a4ecdd72289ee905fdc47efee823b3b254221e25d",
+      "spdx_license": "MIT"
+    },
+    {
+      "path": "three/three.core.js",
+      "upstream_path": "build/three.core.js",
+      "source_url": "https://unpkg.com/three@0.188.0/build/three.core.js",
+      "bytes": 1500994,
+      "sha256": "d1b39908842386771ba74ea324af1e0e9778f9c3667a95fb2e4bef07038519a7",
+      "spdx_license": "MIT"
+    },
+    {
+      "path": "three/addons/loaders/GLTFLoader.js",
+      "upstream_path": "examples/jsm/loaders/GLTFLoader.js",
+      "source_url": "https://unpkg.com/three@0.188.0/examples/jsm/loaders/GLTFLoader.js",
+      "bytes": 119952,
+      "sha256": "717f702725ebd3b22b5af22f89695b6389b4e0d9c8b5c30ac2a1031f1ed4a671",
+      "spdx_license": "MIT"
+    },
+    {
+      "path": "three/addons/controls/OrbitControls.js",
+      "upstream_path": "examples/jsm/controls/OrbitControls.js",
+      "source_url": "https://unpkg.com/three@0.188.0/examples/jsm/controls/OrbitControls.js",
+      "bytes": 41008,
+      "sha256": "8801a6fbfe0775849c8f2abb0708c102517168520a777ee91c7770d8fa03de01",
+      "spdx_license": "MIT"
+    },
+    {
+      "path": "three/addons/utils/BufferGeometryUtils.js",
+      "upstream_path": "examples/jsm/utils/BufferGeometryUtils.js",
+      "source_url": "https://unpkg.com/three@0.188.0/examples/jsm/utils/BufferGeometryUtils.js",
+      "bytes": 41512,
+      "sha256": "fd5a27dce7880979e264b79395d35f123a86835a9ef5b90dc5b4db697abc40c6",
+      "spdx_license": "MIT"
+    },
+    {
+      "path": "three/addons/utils/SkeletonUtils.js",
+      "upstream_path": "examples/jsm/utils/SkeletonUtils.js",
+      "source_url": "https://unpkg.com/three@0.188.0/examples/jsm/utils/SkeletonUtils.js",
+      "bytes": 11535,
+      "sha256": "b1632a703206c3d830de9fcbe515696770d04b71a15ee6b50afa6d2c3298c86f",
+      "spdx_license": "MIT"
+    },
+    {
+      "path": "LICENSE",
+      "upstream_path": "LICENSE",
+      "source_url": "https://unpkg.com/three@0.188.0/LICENSE",
+      "bytes": 1081,
+      "sha256": "8b378ebe60e2fe500158cb0ac71cb5e8b7d92953c2abcc63a0eb90499653b5bc",
+      "spdx_license": "MIT"
+    }
+  ]
+}

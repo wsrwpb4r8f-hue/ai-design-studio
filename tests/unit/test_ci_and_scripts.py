@@ -290,11 +290,11 @@ def test_license_scan_on_repo_passes_zero_strong_copyleft():
     assert report["gpl_agpl_strong_copyleft_in_main_deps"] == 0
     assert report["strong_copyleft_packages"] == []
     assert report["errors"] == []
-    # 10 direct deps (7 runtime + pytest/pyyaml/httpx2 dev) all covered in THIRD_PARTY_NOTICES.md §2
+    # 11 direct deps (8 runtime + pytest/pyyaml/httpx2 dev) all covered in THIRD_PARTY_NOTICES.md §2
     assert report["direct_dependencies_covered_by_ledger"] == f"{len(report['direct_dependencies'])}/{len(report['direct_dependencies'])}"
     assert set(report["direct_dependencies"]) == {
         "build123d", "nanocct", "trimesh", "numpy", "fastapi", "uvicorn", "pydantic",
-        "pytest", "pyyaml", "httpx2",
+        "python-multipart", "pytest", "pyyaml", "httpx2",
     }
     comp_names = {c["name"] for c in report["sbom"]["components"]}
     assert {"build123d", "nanocct", "trimesh", "numpy"} <= comp_names

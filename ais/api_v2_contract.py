@@ -33,10 +33,14 @@
 
 上传编码说明
 ------------
-本工作区环境**未安装** ``python-multipart``，且 W4 硬要求「禁止装新依赖」，因此
-本草案的 ``POST /api/v2/sessions`` 使用 JSON（``application/json``）：
-``image_base64`` 为标准 RFC 4648 base64（不带 ``data:`` 前缀），其余字段同 JSON。
-后续若允许安装 multipart 依赖，可在不改变校验语义的前提下换成 ``multipart/form-data``。
+``POST /api/v2/sessions`` 优先接受真 ``multipart/form-data``（依赖 ``python-multipart``，
+Apache-2.0）：单个文件字段 ``file``（带 filename 与 Content-Type），可选文本字段
+``mock_v2_spec``（一个 JSON 对象字符串）。同时保留向后兼容的 ``application/json``
+路径：``image_base64`` 为标准 RFC 4648 base64（不带 ``data:`` 前缀，不含空白），
+其余字段同 multipart。两条路径走同一套校验语义（扩展名/MIME/真实魔数/10 MiB/
+拒 SVG·HTML·脚本）。multipart 解析由 Starlette 完成，超过 1 MiB 的文件分段会
+进入临时 ``SpooledTemporaryFile``，在 ``form.close()`` 后立即删除；本模块不保存
+上传字节，只保留 sha256/字节数/MIME/扩展名/魔数摘要等元数据。
 
 用法
 ----
@@ -65,8 +69,10 @@ from typing import Any, Literal
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.formparsers import MultiPartException
 
 from ais.llm.prompt_lock import (
     DEFAULT_LOCK_PATH,
@@ -89,9 +95,14 @@ __all__ = [
     "CONTRACT_VERSION",
     "ContractSession",
     "DEFAULT_BIND_HOST",
+    "JSON_ENCODING",
     "MAX_UPLOAD_BYTES",
+    "MULTIPART_ENCODING",
+    "MULTIPART_FILE_FIELD",
+    "MULTIPART_MOCK_SPEC_FIELD",
     "S11_MAPPING_NOTE",
     "SessionStore",
+    "UPLOAD_MEDIA_TYPES",
     "UploadValidationError",
     "V2_SCHEMA_PATH",
     "build_router",
@@ -100,6 +111,7 @@ __all__ = [
     "prompt_binding",
     "router",
     "validate_image_upload",
+    "validate_image_upload_bytes",
 ]
 
 # ---------------------------------------------------------------------------
@@ -108,6 +120,11 @@ __all__ = [
 CONTRACT_VERSION = "web-ui-v2-api-contract-draft-1"
 DEFAULT_BIND_HOST = "127.0.0.1"
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB
+JSON_ENCODING = "application/json"
+MULTIPART_ENCODING = "multipart/form-data"
+UPLOAD_MEDIA_TYPES: tuple[str, ...] = (MULTIPART_ENCODING, JSON_ENCODING)
+MULTIPART_FILE_FIELD = "file"
+MULTIPART_MOCK_SPEC_FIELD = "mock_v2_spec"
 ALLOWED_MEDIA_TYPES: tuple[str, ...] = ("image/png", "image/jpeg", "image/webp")
 ALLOWED_EXTENSIONS: dict[str, str] = {
     ".png": "image/png",
@@ -287,7 +304,10 @@ def contract_metadata() -> dict[str, Any]:
         {
             "method": "POST",
             "path": "/api/v2/sessions",
-            "summary": "上传图像元数据/受限字节校验（JSON base64），可选 mock_v2_spec 供契约测试",
+            "summary": (
+                "上传图像（multipart/form-data 文件字段 file，或兼容的 JSON+image_base64）做受限字节校验，"
+                "可选 mock_v2_spec 供契约测试"
+            ),
         },
         {
             "method": "GET",
@@ -330,10 +350,14 @@ def contract_metadata() -> dict[str, Any]:
             "rejected_media_types": list(REJECTED_MEDIA_TYPES),
             "magic_signatures": dict(_MAGIC_SIGNATURES),
             "upload_encoding": (
-                "application/json with standard base64 in image_base64 (no data: prefix); "
-                "multipart/form-data is not used in this draft because python-multipart is "
-                "not installed and W4 forbids new dependencies"
+                "multipart/form-data with one file part named 'file' (and optional text field "
+                "mock_v2_spec containing a JSON object); application/json with standard base64 in "
+                "image_base64 (no data: prefix) remains supported for backward compatibility"
             ),
+            "upload_encodings_supported": list(UPLOAD_MEDIA_TYPES),
+            "multipart_file_field": MULTIPART_FILE_FIELD,
+            "multipart_mock_spec_field": MULTIPART_MOCK_SPEC_FIELD,
+            "multipart_parser": "python-multipart 0.0.37 (Apache-2.0) via Starlette request.form()",
             "confidence_threshold": DEFAULT_CONFIDENCE_THRESHOLD,
             "session_storage": "in-memory SessionStore only (cleared on process exit)",
             "max_clarify_reply_chars": 2000,
@@ -388,6 +412,7 @@ def contract_metadata() -> dict[str, Any]:
             {"status": 400, "code": "INVALID_FILENAME", "meaning": "文件名为空/非法/过长"},
             {"status": 400, "code": "EMPTY_FILE", "meaning": "上传字节为空"},
             {"status": 400, "code": "INVALID_BASE64", "meaning": "image_base64 不是合法标准 base64（或带了 data: 前缀）"},
+            {"status": 400, "code": "INVALID_MULTIPART", "meaning": "multipart/form-data 请求体畸形（缺 boundary、分段头非法等）"},
             {"status": 404, "code": "SESSION_NOT_FOUND", "meaning": "session_id 不存在（内存会话已删除或从未创建）"},
             {"status": 404, "code": "TARGET_NOT_FOUND", "meaning": "clarify 的 target_id 不在当前 v2 spec 中"},
             {"status": 409, "code": "AWAITING_VLM", "meaning": "会话处于 awaiting_vlm（无 v2 spec），clarify/downgrade 被拒"},
@@ -398,16 +423,22 @@ def contract_metadata() -> dict[str, Any]:
             {"status": 415, "code": "MIME_EXTENSION_MISMATCH", "meaning": "声明 MIME 与扩展名不一致"},
             {"status": 415, "code": "MAGIC_MISMATCH", "meaning": "真实文件头魔数与声明的栅格图类型不一致或不是允许的图片格式"},
             {"status": 415, "code": "XSS_CONTENT_REJECTED", "meaning": "SVG/XML/HTML/脚本内容（含伪装成 .png 的载荷）被拒"},
-            {"status": 422, "code": "INVALID_V2_SPEC", "meaning": "POST /sessions 传入的 mock_v2_spec 未通过 v2 结构/语义校验"},
+            {"status": 415, "code": "UNSUPPORTED_REQUEST_CONTENT_TYPE", "meaning": "请求 Content-Type 既不是 multipart/form-data 也不是 application/json"},
+            {"status": 422, "code": "INVALID_V2_SPEC", "meaning": "POST /sessions 传入的 mock_v2_spec 未通过 v2 结构/语义校验（multipart 下须为 JSON 对象字符串）"},
             {"status": 422, "code": "AMBIGUOUS_BLOCKED", "meaning": "clarify 答复含糊（outcome=ambiguous_blocked），保持未确认并阻塞"},
             {"status": 422, "code": "CLARIFICATION_REJECTED", "meaning": "clarify 答复数值越界/非法（outcome=rejected），不写回并阻塞"},
-            {"status": 422, "code": "INVALID_REQUEST", "meaning": "请求体字段校验失败（FastAPI/Pydantic）"},
+            {"status": 422, "code": "INVALID_REQUEST", "meaning": "请求体字段校验失败（缺 file 字段/多个 file 字段/JSON 字段缺失或类型错）"},
         ],
         "security": {
             "default_bind_host": DEFAULT_BIND_HOST,
             "in_memory_store_only": True,
             "user_uploads_written_to_disk": False,
             "raw_image_bytes_retained": False,
+            "multipart_parser_transient_spool": (
+                "Starlette spools file parts larger than 1 MiB to a transient SpooledTemporaryFile "
+                "during request parsing; it is closed (deleted) right after validation and "
+                "never kept by this app"
+            ),
             "upload_metadata_kept": ["filename (basename only)", "content_type", "extension", "size_bytes", "sha256", "magic_verified"],
             "svg_html_script_rejected": True,
             "mime_extension_magic_must_agree": True,
@@ -532,17 +563,14 @@ def _sniff_magic(raw: bytes) -> str | None:
     return None
 
 
-def validate_image_upload(
-    filename: Any,
-    content_type: Any,
-    image_base64: Any,
-    *,
-    max_upload_bytes: int = MAX_UPLOAD_BYTES,
+def _finalize_image_validation(
+    name: str,
+    ext: str,
+    declared: str,
+    raw: bytes,
+    max_upload_bytes: int,
 ) -> dict[str, Any]:
-    """校验上传图像（扩展名 + MIME + 真实魔数 + 大小），返回仅元数据摘要（不保留字节）。"""
-    name, ext, declared, _ext_mime = _validate_name_and_type(filename, content_type)
-    raw = _decode_image_base64(image_base64, max_upload_bytes)
-
+    """**原始字节**上的剩余校验（大小 / 空文件 / 真实魔数 / XSS），返回元数据摘要。"""
     if len(raw) > max_upload_bytes:
         raise UploadValidationError(
             413,
@@ -591,6 +619,31 @@ def validate_image_upload(
         "stored_on_disk": False,
         "raw_bytes_retained": False,
     }
+
+
+def validate_image_upload(
+    filename: Any,
+    content_type: Any,
+    image_base64: Any,
+    *,
+    max_upload_bytes: int = MAX_UPLOAD_BYTES,
+) -> dict[str, Any]:
+    """校验 JSON+base64 上传图像（扩展名 + MIME + 真实魔数 + 大小），返回仅元数据摘要（不保留字节）。"""
+    name, ext, declared, _ext_mime = _validate_name_and_type(filename, content_type)
+    raw = _decode_image_base64(image_base64, max_upload_bytes)
+    return _finalize_image_validation(name, ext, declared, raw, max_upload_bytes)
+
+
+def validate_image_upload_bytes(
+    filename: Any,
+    content_type: Any,
+    raw: bytes,
+    *,
+    max_upload_bytes: int = MAX_UPLOAD_BYTES,
+) -> dict[str, Any]:
+    """同 ``validate_image_upload``，但直接收原始字节（用于真 ``multipart/form-data`` 上传）。"""
+    name, ext, declared, _ext_mime = _validate_name_and_type(filename, content_type)
+    return _finalize_image_validation(name, ext, declared, bytes(raw), max_upload_bytes)
 
 
 # ---------------------------------------------------------------------------
@@ -770,6 +823,173 @@ def _not_found(session_id: str, binding: dict[str, Any]) -> JSONResponse:
 
 
 # ---------------------------------------------------------------------------
+# Request parsing (real multipart/form-data + backward-compatible JSON+base64)
+# ---------------------------------------------------------------------------
+def _request_media_type(request: Request) -> str:
+    raw = request.headers.get("content-type", "")
+    return raw.split(";", 1)[0].strip().lower()
+
+
+def _validation_issues(exc: ValidationError, prefix: tuple[str, ...] = ("body",)) -> list[dict[str, Any]]:
+    return [
+        {
+            "loc": [*prefix, *list(err.get("loc", []))],
+            "msg": err.get("msg"),
+            "type": err.get("type"),
+        }
+        for err in exc.errors()
+    ]
+
+
+async def _parse_json_session_request(request: Request) -> SessionCreateIn:
+    """向后兼容路径：``application/json`` + ``image_base64``。"""
+    body = await request.body()
+    try:
+        data = json.loads(body)
+    except (UnicodeDecodeError, ValueError):
+        raise UploadValidationError(
+            422,
+            "INVALID_REQUEST",
+            "request validation failed",
+            issues=[
+                {
+                    "loc": ["body"],
+                    "msg": "request body is not valid JSON",
+                    "type": "json_invalid",
+                }
+            ],
+        ) from None
+    try:
+        return SessionCreateIn.model_validate(data)
+    except ValidationError as exc:
+        raise UploadValidationError(
+            422,
+            "INVALID_REQUEST",
+            "request validation failed",
+            issues=_validation_issues(exc),
+        ) from None
+
+
+async def _parse_multipart_session_request(
+    request: Request, max_upload_bytes: int
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """解析真 ``multipart/form-data``：单个文件字段 ``file`` + 可选 JSON 文本字段 ``mock_v2_spec``。
+
+    返回 ``(image_meta, mock_v2_spec)``。文件字节只用于校验与 sha256，返回前已从
+    UploadFile 读出并在 ``form.close()`` 后释放（不落盘保留）。
+    """
+    try:
+        form = await request.form(max_files=8, max_fields=16)
+    except StarletteHTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, str) else "malformed multipart/form-data request"
+        raise UploadValidationError(
+            400, "INVALID_MULTIPART", f"malformed multipart/form-data request: {detail}"
+        ) from None
+    except MultiPartException as exc:
+        raise UploadValidationError(
+            400, "INVALID_MULTIPART", f"malformed multipart/form-data request: {exc.message}"
+        ) from None
+
+    try:
+        file_parts: list[tuple[str, UploadFile]] = []
+        text_fields: dict[str, str] = {}
+        for key, value in form.multi_items():
+            if isinstance(value, UploadFile):
+                file_parts.append((key, value))
+            else:
+                text_fields[key] = value
+
+        wrong_file_fields = sorted({k for k, _ in file_parts if k != MULTIPART_FILE_FIELD})
+        target_parts = [v for k, v in file_parts if k == MULTIPART_FILE_FIELD]
+        if wrong_file_fields:
+            raise UploadValidationError(
+                422,
+                "INVALID_REQUEST",
+                "request validation failed",
+                issues=[
+                    {
+                        "loc": ["body", wrong_file_fields[0]],
+                        "msg": f"file parts are only accepted under field {MULTIPART_FILE_FIELD!r}",
+                        "type": "value_error",
+                    }
+                ],
+            )
+        if not target_parts:
+            raise UploadValidationError(
+                422,
+                "INVALID_REQUEST",
+                "request validation failed",
+                issues=[
+                    {
+                        "loc": ["body", MULTIPART_FILE_FIELD],
+                        "msg": "multipart/form-data must include one file part named 'file'",
+                        "type": "missing",
+                    }
+                ],
+            )
+        if len(target_parts) > 1:
+            raise UploadValidationError(
+                422,
+                "INVALID_REQUEST",
+                "request validation failed",
+                issues=[
+                    {
+                        "loc": ["body", MULTIPART_FILE_FIELD],
+                        "msg": "exactly one file part named 'file' is allowed",
+                        "type": "value_error",
+                    }
+                ],
+            )
+        upload = target_parts[0]
+
+        mock_spec: dict[str, Any] | None = None
+        if MULTIPART_MOCK_SPEC_FIELD in text_fields:
+            raw_spec = text_fields[MULTIPART_MOCK_SPEC_FIELD]
+            try:
+                parsed = json.loads(raw_spec)
+            except (TypeError, ValueError) as exc:
+                raise UploadValidationError(
+                    422,
+                    "INVALID_V2_SPEC",
+                    "mock_v2_spec field must be a JSON-encoded object",
+                    errors=[f"mock_v2_spec is not valid JSON: {exc}"],
+                    warnings=[],
+                    gate_issues=[],
+                    blocks_codegen=True,
+                ) from None
+            if not isinstance(parsed, dict):
+                raise UploadValidationError(
+                    422,
+                    "INVALID_V2_SPEC",
+                    "mock_v2_spec field must be a JSON-encoded object",
+                    errors=["mock_v2_spec must be a JSON object"],
+                    warnings=[],
+                    gate_issues=[],
+                    blocks_codegen=True,
+                )
+            mock_spec = parsed
+
+        # 先校验文件名/扩展名/声明 MIME（不读字节就能拒的尽早拒）
+        name, ext, declared, _ext_mime = _validate_name_and_type(upload.filename, upload.content_type)
+
+        size_hint = getattr(upload, "size", None)
+        if isinstance(size_hint, int) and size_hint > max_upload_bytes:
+            raise UploadValidationError(
+                413,
+                "FILE_TOO_LARGE",
+                f"uploaded image is {size_hint} bytes; max upload is {max_upload_bytes} bytes",
+                max_upload_bytes=max_upload_bytes,
+                received_bytes=size_hint,
+            )
+        # 最多读 max+1 字节，避免超限请求把内存赌满
+        raw = await upload.read(max_upload_bytes + 1)
+        image_meta = _finalize_image_validation(name, ext, declared, raw, max_upload_bytes)
+        return image_meta, mock_spec
+    finally:
+        await form.close()
+
+
+# ---------------------------------------------------------------------------
 # Router
 # ---------------------------------------------------------------------------
 def build_router() -> APIRouter:
@@ -782,15 +1002,33 @@ def build_router() -> APIRouter:
 
     # ------------------------------------------------------------------ sessions
     @api.post("/sessions", status_code=201)
-    def create_session(payload: SessionCreateIn, request: Request) -> JSONResponse:
+    async def create_session(request: Request) -> JSONResponse:
         binding = prompt_binding()
+        max_upload_bytes = _max_upload_bytes(request)
+        media_type = _request_media_type(request)
+        mock_v2_spec: dict[str, Any] | None = None
         try:
-            image_meta = validate_image_upload(
-                payload.filename,
-                payload.content_type,
-                payload.image_base64,
-                max_upload_bytes=_max_upload_bytes(request),
-            )
+            if media_type == MULTIPART_ENCODING:
+                image_meta, mock_v2_spec = await _parse_multipart_session_request(
+                    request, max_upload_bytes
+                )
+            elif media_type == JSON_ENCODING:
+                payload = await _parse_json_session_request(request)
+                image_meta = validate_image_upload(
+                    payload.filename,
+                    payload.content_type,
+                    payload.image_base64,
+                    max_upload_bytes=max_upload_bytes,
+                )
+                mock_v2_spec = payload.mock_v2_spec
+            else:
+                raise UploadValidationError(
+                    415,
+                    "UNSUPPORTED_REQUEST_CONTENT_TYPE",
+                    "request Content-Type must be multipart/form-data (preferred) or application/json",
+                    received_content_type=media_type or None,
+                    allowed_request_content_types=list(UPLOAD_MEDIA_TYPES),
+                )
         except UploadValidationError as exc:
             return _error_response(exc.status_code, exc.code, exc.message, binding=binding, **exc.details)
 
@@ -803,8 +1041,8 @@ def build_router() -> APIRouter:
         gate_issues: list[str] = []
         evidence_history: list[dict[str, Any]] = []
 
-        if payload.mock_v2_spec is not None:
-            spec = copy.deepcopy(payload.mock_v2_spec)
+        if mock_v2_spec is not None:
+            spec = copy.deepcopy(mock_v2_spec)
             val = validate_v2_spec(spec, confidence_threshold=threshold)
             if val.errors:
                 return _error_response(

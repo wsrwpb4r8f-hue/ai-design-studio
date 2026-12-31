@@ -354,6 +354,147 @@ def _envelope_note(env: dict[str, Any]) -> str:
     return " | ENVELOPE ASSUMPTION: " + "; ".join(f"[{a['code']}] {a['message']}" for a in env["assumptions"])
 
 
+# Tolerance for coalescing expected holes that describe one physical bore
+# (#185): radial axis-line distance, diameter difference, axial continuity.
+COAXIAL_HOLE_MERGE_TOL_MM = 0.05
+
+
+def _coaxial_axial_intervals(cyls: list[dict[str, Any]]) -> dict[str, tuple[float, float]]:
+    """Axial interval ``[z0, z1]`` of each coaxial cylinder/tube feature.
+
+    PartSpec v1.0 has no axial-offset field, so the two readings of
+    ``_coaxial_axial_extent`` are applied per axis direction:
+
+    * **declared envelope + details**: when a feature's height references a
+      ``total_*`` parameter, that value is the axial envelope ``[0, E]`` and
+      the other coaxial features are details anchored at the envelope start
+      ``[0, H]`` (P05/P07 reference notation, e.g. the P07 flange lives at
+      z = 0..6 inside the 40 mm tube).
+    * **stacked segments** (default): features stack end-to-end in feature
+      order, ``[cursor, cursor + H]``. A solid ``cylinder`` advances the
+      cursor too, so two same-axis tubes separated by a solid segment keep a
+      real axial gap between their bores.
+    """
+    by_axis: dict[str, list[dict[str, Any]]] = {}
+    for c in cyls:
+        axis = c.get("axis", "z")
+        by_axis.setdefault(axis if axis in ("x", "y", "z") else "z", []).append(c)
+    intervals: dict[str, tuple[float, float]] = {}
+    for group in by_axis.values():
+        declared = [float(c["H"]) for c in group if _is_total_extent_ref(c.get("height_ref"))]
+        if declared:
+            env = max(declared)
+            for c in group:
+                intervals[c["id"]] = (0.0, max(0.0, min(float(c["H"]), env)))
+        else:
+            cursor = 0.0
+            for c in group:
+                h = float(c["H"])
+                intervals[c["id"]] = (cursor, cursor + h)
+                cursor += h
+    return intervals
+
+
+def _hole_axis_point(desc: dict[str, Any], bbox: list[float]) -> tuple[float, float]:
+    """Perpendicular (plane) coordinates of a hole's axis line.
+
+    Expected-hole u/v are stored either relative to the axis / bbox centre
+    (``origin == "center"``) or to the bbox min corner (``origin == "corner"``).
+    Both frames are converted to the same absolute frame so radial distance
+    between two descriptors can be compared.
+    """
+    axis = desc["axis"]
+    if axis == "z":
+        idx = (0, 1)
+    elif axis == "y":
+        idx = (0, 2)
+    elif axis == "x":
+        idx = (1, 2)
+    else:
+        raise ValueError(axis)
+    if desc["origin"] == "center":
+        return (float(bbox[idx[0]]) / 2.0 + float(desc["u"]), float(bbox[idx[1]]) / 2.0 + float(desc["v"]))
+    return (float(desc["u"]), float(desc["v"]))
+
+
+def _axial_overlap_or_contiguous(
+    a: tuple[float, float] | None, b: tuple[float, float] | None, tol: float
+) -> bool:
+    """True when two axial intervals overlap or touch within ``tol``.
+
+    ``None`` marks a through hole (spans the whole axis), so it overlaps any
+    interval on the same axis line.
+    """
+    if a is None or b is None:
+        return True
+    return a[0] <= b[1] + tol and b[0] <= a[1] + tol
+
+
+def _counterbores_compatible(a: dict[str, Any] | None, b: dict[str, Any] | None, tol: float) -> bool:
+    if a is None or b is None:
+        return True
+    return abs(float(a["diameter"]) - float(b["diameter"])) <= tol and abs(float(a["depth"]) - float(b["depth"])) <= tol
+
+
+def _dedupe_coaxial_holes(
+    entries: list[tuple[dict[str, Any], tuple[float, float] | None]], bbox: list[float]
+) -> list[dict[str, Any]]:
+    """Merge expected-hole descriptors for the same physical bore (#185).
+
+    Two descriptors merge only when ALL three conditions hold:
+
+    1. same axis line: same axis direction and radial distance of the axis
+       lines <= ``COAXIAL_HOLE_MERGE_TOL_MM``;
+    2. same diameter: difference <= tolerance;
+    3. axial intervals overlap or are contiguous (touching within tolerance).
+
+    Distinct-position holes, stepped coaxial bores with different diameters,
+    and coaxial same-diameter bores with a clear axial gap therefore stay
+    separate. Merged descriptors keep the first feature's label/u/v/origin;
+    the axial interval is the union of the cluster (``None`` when one member
+    is a through hole).
+    """
+    tol = COAXIAL_HOLE_MERGE_TOL_MM
+    clusters: list[dict[str, Any]] = []
+    for desc, interval in entries:
+        xy = _hole_axis_point(desc, bbox)
+        target = None
+        for cl in clusters:
+            if cl["desc"]["axis"] != desc["axis"]:
+                continue
+            if math.hypot(cl["xy"][0] - xy[0], cl["xy"][1] - xy[1]) > tol:
+                continue
+            if abs(float(cl["desc"]["diameter"]) - float(desc["diameter"])) > tol:
+                continue
+            if not _axial_overlap_or_contiguous(cl["interval"], interval, tol):
+                continue
+            if not _counterbores_compatible(cl["counterbore"], desc["counterbore"], tol):
+                continue
+            target = cl
+            break
+        if target is None:
+            clusters.append(
+                {
+                    "desc": dict(desc),
+                    "xy": xy,
+                    "interval": interval,
+                    "counterbore": desc["counterbore"],
+                }
+            )
+        else:
+            if target["interval"] is not None and interval is not None:
+                target["interval"] = (
+                    min(target["interval"][0], interval[0]),
+                    max(target["interval"][1], interval[1]),
+                )
+            else:
+                target["interval"] = None
+            if target["counterbore"] is None and desc["counterbore"] is not None:
+                target["counterbore"] = desc["counterbore"]
+                target["desc"]["counterbore"] = desc["counterbore"]
+    return [cl["desc"] for cl in clusters]
+
+
 def expected_holes(spec: dict[str, Any]) -> list[dict[str, Any]]:
     """Derive expected hole descriptors (diameter, axis, plane coords, origin rule).
 
@@ -361,27 +502,37 @@ def expected_holes(spec: dict[str, Any]) -> list[dict[str, Any]]:
     coordinates of ``corners`` / ``explicit_xy`` are relative to the bbox min
     corner; for cylinder/tube parts, ``polar_array`` coordinates and the bore
     centre are relative to the axis (bbox centre in the perpendicular plane).
+
+    Coaxial tube bores that describe one physical hole are coalesced per #185
+    (``_dedupe_coaxial_holes``): P07's body tube + flange tube both sharing
+    ``bore_d`` yield a single expected bore instead of two.
     """
     info = _spec_parts(spec)
     pmap = info["pmap"]
-    out: list[dict[str, Any]] = []
+    intervals = _coaxial_axial_intervals(info["cyls"])
+    tubes = {c["id"]: c for c in info["cyls"] if c["type"] == "tube"}
+    raw: list[tuple[dict[str, Any], tuple[float, float] | None]] = []
     for f in info["features"]:
         ftype = f["type"]
         fp = f.get("params", {})
-        if ftype == "tube" and info["cyl"] and info["cyl"]["inner"] is not None:
-            inner = float(info["cyl"]["inner"])
-            if inner > 0:
+        if ftype == "tube":
+            tube = tubes.get(f["id"])
+            inner = None if tube is None else tube.get("inner")
+            if inner is not None and float(inner) > 0:
                 axis = f.get("axis", "z")
-                out.append(
-                    {
-                        "label": f"{f['id']}:bore",
-                        "diameter": inner,
-                        "axis": axis,
-                        "u": 0.0,
-                        "v": 0.0,
-                        "origin": "center",
-                        "counterbore": None,
-                    }
+                raw.append(
+                    (
+                        {
+                            "label": f"{f['id']}:bore",
+                            "diameter": float(inner),
+                            "axis": axis,
+                            "u": 0.0,
+                            "v": 0.0,
+                            "origin": "center",
+                            "counterbore": None,
+                        },
+                        intervals.get(f["id"]),
+                    )
                 )
         if ftype in ("through_hole", "counterbored_hole"):
             d = _res(fp["diameter"], pmap)
@@ -404,8 +555,11 @@ def expected_holes(spec: dict[str, Any]) -> list[dict[str, Any]]:
                     (box["L"] - inset, box["W"] - inset),
                 ]
                 for i, (u, v) in enumerate(pts):
-                    out.append(
-                        {"label": f"{f['id']}:hole{i + 1}", "diameter": d, "axis": axis, "u": u, "v": v, "origin": "corner", "counterbore": cb}
+                    raw.append(
+                        (
+                            {"label": f"{f['id']}:hole{i + 1}", "diameter": d, "axis": axis, "u": u, "v": v, "origin": "corner", "counterbore": cb},
+                            None,
+                        )
                     )
             elif kind == "polar_array":
                 pcd = float(pmap[pos["pcd_param"]])
@@ -413,31 +567,38 @@ def expected_holes(spec: dict[str, Any]) -> list[dict[str, Any]]:
                 count = int(pos["count"])
                 for i in range(count):
                     a = math.radians(start) + 2 * math.pi * i / count
-                    out.append(
-                        {
-                            "label": f"{f['id']}:hole{i + 1}",
-                            "diameter": d,
-                            "axis": axis,
-                            "u": pcd / 2 * math.cos(a),
-                            "v": pcd / 2 * math.sin(a),
-                            "origin": "center",
-                            "counterbore": cb,
-                        }
+                    raw.append(
+                        (
+                            {
+                                "label": f"{f['id']}:hole{i + 1}",
+                                "diameter": d,
+                                "axis": axis,
+                                "u": pcd / 2 * math.cos(a),
+                                "v": pcd / 2 * math.sin(a),
+                                "origin": "center",
+                                "counterbore": cb,
+                            },
+                            None,
+                        )
                     )
             elif kind == "explicit_xy":
                 for i, pt in enumerate(pos["points"]):
-                    out.append(
-                        {
-                            "label": f"{f['id']}:hole{i + 1}",
-                            "diameter": d,
-                            "axis": axis,
-                            "u": _res(pt["x"], pmap),
-                            "v": _res(pt["y"], pmap),
-                            "origin": "corner",
-                            "counterbore": cb,
-                        }
+                    raw.append(
+                        (
+                            {
+                                "label": f"{f['id']}:hole{i + 1}",
+                                "diameter": d,
+                                "axis": axis,
+                                "u": _res(pt["x"], pmap),
+                                "v": _res(pt["y"], pmap),
+                                "origin": "corner",
+                                "counterbore": cb,
+                            },
+                            None,
+                        )
                     )
-    return out
+    bbox, _ = expected_bbox(spec)
+    return _dedupe_coaxial_holes(raw, bbox)
 
 
 def _plane_coords(center: list[float], axis: str, bbox_min: list[float], bbox_max: list[float], origin: str) -> tuple[float, float]:

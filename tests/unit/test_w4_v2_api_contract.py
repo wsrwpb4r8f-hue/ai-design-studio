@@ -22,6 +22,11 @@
   7. ``DELETE`` 后再次 ``GET`` 404。
   8. 全响应扫描：不含伪造 ``is_real_llm_benchmark``、不含服务端绝对路径泄漏，
      且每个响应都显式带 ``contract_draft_only: true`` / ``real_vlm_connected: false``。
+  9. 真 ``multipart/form-data`` 上传（``python-multipart`` 后端）：正例（PNG/JPEG/WebP、
+     带 ``mock_v2_spec`` 文本字段 → 降级）、反例（超大 413、SVG/HTML/XSS 415、
+     扩展名/MIME/真实魔数不符 415、空文件 400、缺/多 ``file`` 字段 422、畸形
+     multipart 400、``mock_v2_spec`` 非法 JSON 422、请求 Content-Type 不支持 415）；
+     仍保留 JSON+base64 向后兼容路径的原有单测。
 """
 
 from __future__ import annotations
@@ -898,3 +903,304 @@ def test_no_fake_benchmark_flag_or_server_path_in_any_response(client):
 
     # 确认覆盖了成功与主要错误状态
     assert {200, 201, 404, 409, 422} <= seen_statuses
+
+
+# ---------------------------------------------------------------------------
+# 8. Real multipart/form-data upload (python-multipart backend)
+# ---------------------------------------------------------------------------
+def _multipart_upload(
+    client: TestClient,
+    *,
+    filename: str = "plate.png",
+    content_type: str = "image/png",
+    data: bytes = VALID_PNG,
+    mock_v2_spec: dict | str | None = None,
+    field_name: str = "file",
+):
+    files = {field_name: (filename, data, content_type)}
+    form_data = {}
+    if mock_v2_spec is not None:
+        form_data["mock_v2_spec"] = (
+            mock_v2_spec if isinstance(mock_v2_spec, str) else json.dumps(mock_v2_spec)
+        )
+    resp = client.post("/api/v2/sessions", files=files, data=form_data)
+    _assert_clean(resp)
+    return resp
+
+
+def test_multipart_upload_png_enters_awaiting_vlm(client):
+    resp = _multipart_upload(client, data=VALID_PNG)
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["status"] == "awaiting_vlm"
+    assert body["awaiting_vlm"] is True
+    assert body["v2_spec_present"] is False
+    assert body["v2_spec_source"] == "none"
+    assert body["can_downgrade"] is False
+    assert body["blocks_codegen"] is True
+    assert body["open_questions"] == []
+
+    img = body["image"]
+    assert img["filename"] == "plate.png"
+    assert img["extension"] == ".png"
+    assert img["content_type"] == "image/png"
+    assert img["size_bytes"] == len(VALID_PNG)
+    assert img["sha256"] == __import__("hashlib").sha256(VALID_PNG).hexdigest()
+    assert img["magic_verified"] is True
+    assert img["magic_signature"] == "image/png"
+    assert img["stored_on_disk"] is False
+    assert img["raw_bytes_retained"] is False
+    assert body["prompt_binding"]["prompt_template_version"] == "m3-v2"
+
+    sid = body["session_id"]
+    g = client.get(f"/api/v2/sessions/{sid}")
+    assert g.status_code == 200
+    _assert_clean(g)
+    assert g.json()["status"] == "awaiting_vlm"
+    assert g.json()["image"] == img
+
+
+def test_multipart_and_json_paths_produce_identical_image_metadata(client):
+    mp = _multipart_upload(client, data=VALID_JPEG, filename="photo.jpg", content_type="image/jpeg")
+    js = _upload(client, filename="photo.jpg", content_type="image/jpeg", data=VALID_JPEG)
+    assert mp.status_code == 201 and js.status_code == 201
+    assert mp.json()["image"] == js.json()["image"]
+
+
+@pytest.mark.parametrize(
+    "filename,content_type,data,expected_magic",
+    [
+        ("plate.png", "image/png", VALID_PNG, "image/png"),
+        ("photo.jpg", "image/jpeg", VALID_JPEG, "image/jpeg"),
+        ("photo.jpeg", "image/jpeg", VALID_JPEG, "image/jpeg"),
+        ("scan.webp", "image/webp", VALID_WEBP, "image/webp"),
+    ],
+)
+def test_multipart_accepts_png_jpeg_webp(client, filename, content_type, data, expected_magic):
+    resp = _multipart_upload(client, filename=filename, content_type=content_type, data=data)
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["status"] == "awaiting_vlm"
+    assert body["image"]["magic_signature"] == expected_magic
+    assert body["image"]["content_type"] == content_type
+    assert body["image"]["magic_verified"] is True
+
+
+def test_multipart_with_example_mock_spec_ready_to_downgrade_and_downgrades(client):
+    resp = _multipart_upload(client, mock_v2_spec=_example())
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["status"] == "ready_to_downgrade"
+    assert body["v2_spec_present"] is True
+    assert body["v2_spec_source"] == "client_mock"
+    assert body["can_downgrade"] is True
+    assert body["blocks_codegen"] is False
+    sid = body["session_id"]
+    g = client.get(f"/api/v2/sessions/{sid}")
+    assert g.status_code == 200
+    _assert_clean(g)
+    assert g.json()["v2_spec"]["schema_version"] == "2.0"
+
+    d = client.post(f"/api/v2/sessions/{sid}/downgrade")
+    assert d.status_code == 200
+    _assert_clean(d)
+    assert d.json()["status"] == "downgraded"
+    assert d.json()["v1_validation"]["ok"] is True
+    _assert_legal_v1(d.json()["v1_spec"])
+
+
+def test_multipart_with_blurred_mock_spec_clarify_then_downgrade(client):
+    create = _multipart_upload(client, mock_v2_spec=_blurred_length())
+    assert create.status_code == 201
+    body = create.json()
+    assert body["status"] == "needs_clarification"
+    assert [q["id"] for q in body["open_questions"]] == ["Q1"]
+    sid = body["session_id"]
+
+    r = client.post(
+        f"/api/v2/sessions/{sid}/clarify",
+        json={"target_kind": "parameter", "target_id": "length", "reply": "确认，改为 120 mm"},
+    )
+    assert r.status_code == 200
+    _assert_clean(r)
+    assert r.json()["outcome"] == "confirmed"
+    assert r.json()["can_downgrade"] is True
+
+    d = client.post(f"/api/v2/sessions/{sid}/downgrade")
+    assert d.status_code == 200
+    _assert_clean(d)
+    _assert_legal_v1(d.json()["v1_spec"])
+
+
+def test_multipart_rejects_oversize_upload_413(client):
+    oversize = VALID_PNG + b"\x00" * (MAX_UPLOAD_BYTES + 1 - len(VALID_PNG))
+    assert len(oversize) == MAX_UPLOAD_BYTES + 1
+    resp = _multipart_upload(client, data=oversize)
+    assert resp.status_code == 413
+    body = resp.json()
+    assert body["error"]["code"] == "FILE_TOO_LARGE"
+    assert body["error"]["max_upload_bytes"] == MAX_UPLOAD_BYTES
+    assert body["error"]["received_bytes"] == MAX_UPLOAD_BYTES + 1
+    assert "session_id" not in body
+
+
+def test_multipart_rejects_svg_and_html_disguised_as_png(client):
+    r_svg = _multipart_upload(client, filename="logo.png", content_type="image/png", data=SVG_PAYLOAD)
+    assert r_svg.status_code == 415
+    assert r_svg.json()["error"]["code"] == "XSS_CONTENT_REJECTED"
+    assert r_svg.json()["error"]["declared_content_type"] == "image/png"
+    assert "session_id" not in r_svg.json()
+
+    r_html = _multipart_upload(client, filename="page.png", content_type="image/png", data=HTML_PAYLOAD)
+    assert r_html.status_code == 415
+    assert r_html.json()["error"]["code"] == "XSS_CONTENT_REJECTED"
+
+
+@pytest.mark.parametrize(
+    "filename,content_type,data,status,code",
+    [
+        ("drawing.svg", "image/svg+xml", SVG_PAYLOAD, 415, "UNSUPPORTED_EXTENSION"),
+        ("notes.txt", "image/png", VALID_PNG, 415, "UNSUPPORTED_EXTENSION"),
+        ("script.html", "text/html", HTML_PAYLOAD, 415, "UNSUPPORTED_EXTENSION"),
+        ("plate.png", "text/html", VALID_PNG, 415, "UNSUPPORTED_MEDIA_TYPE"),
+        ("plate.png", "image/svg+xml", VALID_PNG, 415, "UNSUPPORTED_MEDIA_TYPE"),
+        ("plate.png", "image/jpeg", VALID_JPEG, 415, "MIME_EXTENSION_MISMATCH"),
+        ("plate.png", "image/png", VALID_JPEG, 415, "MAGIC_MISMATCH"),  # 真魔数是 JPEG 却声明 PNG
+        ("plate.jpg", "image/jpeg", VALID_PNG, 415, "MAGIC_MISMATCH"),
+        ("plate.png", "image/png", b"just some plain text bytes, not an image", 415, "MAGIC_MISMATCH"),
+        ("plate.png", "image/png", b"RIFF\x00\x00\x00\x00WAVEfmt ", 415, "MAGIC_MISMATCH"),
+    ],
+)
+def test_multipart_rejects_unsupported_type_mismatch_and_magic(
+    client, filename, content_type, data, status, code
+):
+    resp = _multipart_upload(client, filename=filename, content_type=content_type, data=data)
+    assert resp.status_code == status
+    body = resp.json()
+    assert body["error"]["code"] == code
+    assert "session_id" not in body
+
+
+def test_multipart_rejects_empty_file_400(client):
+    resp = _multipart_upload(client, data=b"")
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "EMPTY_FILE"
+    assert "session_id" not in resp.json()
+
+
+def test_multipart_filename_path_traversal_is_stripped(client):
+    resp = _multipart_upload(client, filename="../../etc/passwd.png", content_type="image/png", data=VALID_PNG)
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["image"]["filename"] == "passwd.png"
+    assert "/etc" not in resp.text
+    _assert_clean(resp)
+
+
+def test_multipart_missing_wrong_or_duplicate_file_field_422(client):
+    # 错误的文件字段名
+    r_wrong = _multipart_upload(client, field_name="image")
+    assert r_wrong.status_code == 422
+    assert r_wrong.json()["error"]["code"] == "INVALID_REQUEST"
+    assert r_wrong.json()["error"]["issues"][0]["loc"] == ["body", "image"]
+
+    # 重复的 file 字段
+    r_dup = client.post(
+        "/api/v2/sessions",
+        files=[("file", ("a.png", VALID_PNG, "image/png")), ("file", ("b.png", VALID_PNG, "image/png"))],
+    )
+    assert r_dup.status_code == 422
+    _assert_clean(r_dup)
+    assert r_dup.json()["error"]["code"] == "INVALID_REQUEST"
+
+    # 根本没有 file 分段（只有文本字段）
+    boundary = "----w4testboundary"
+    raw_body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="mock_v2_spec"\r\n\r\n'
+        "{}\r\n"
+        f"--{boundary}--\r\n"
+    ).encode("utf-8")
+    r_none = client.post(
+        "/api/v2/sessions",
+        content=raw_body,
+        headers={"content-type": f"multipart/form-data; boundary={boundary}"},
+    )
+    assert r_none.status_code == 422
+    _assert_clean(r_none)
+    assert r_none.json()["error"]["code"] == "INVALID_REQUEST"
+    assert r_none.json()["error"]["issues"][0]["loc"] == ["body", "file"]
+
+
+def test_multipart_malformed_body_returns_clean_invalid_multipart_400(client):
+    # 缺 boundary 参数
+    r_missing_boundary = client.post(
+        "/api/v2/sessions",
+        content=b"--garbage--",
+        headers={"content-type": "multipart/form-data"},
+    )
+    assert r_missing_boundary.status_code == 400
+    _assert_clean(r_missing_boundary)
+    assert r_missing_boundary.json()["error"]["code"] == "INVALID_MULTIPART"
+
+    # boundary 存在但正文畸形
+    r_bad_body = client.post(
+        "/api/v2/sessions",
+        content=b"not a multipart body at all",
+        headers={"content-type": "multipart/form-data; boundary=----w4bad"},
+    )
+    assert r_bad_body.status_code == 400
+    _assert_clean(r_bad_body)
+    assert r_bad_body.json()["error"]["code"] == "INVALID_MULTIPART"
+
+
+def test_multipart_invalid_mock_v2_spec_json_422(client):
+    r_bad_json = _multipart_upload(client, mock_v2_spec="{not json")
+    assert r_bad_json.status_code == 422
+    assert r_bad_json.json()["error"]["code"] == "INVALID_V2_SPEC"
+    assert r_bad_json.json()["error"]["blocks_codegen"] is True
+    assert r_bad_json.json()["error"]["errors"]
+
+    r_not_object = _multipart_upload(client, mock_v2_spec="[1, 2, 3]")
+    assert r_not_object.status_code == 422
+    assert r_not_object.json()["error"]["code"] == "INVALID_V2_SPEC"
+
+    bad = _example()
+    bad["schema_version"] = "1.0"
+    r_invalid_spec = _multipart_upload(client, mock_v2_spec=bad)
+    assert r_invalid_spec.status_code == 422
+    assert r_invalid_spec.json()["error"]["code"] == "INVALID_V2_SPEC"
+    assert "session_id" not in r_invalid_spec.json()
+
+
+def test_unsupported_request_content_type_415(client):
+    resp = client.post(
+        "/api/v2/sessions",
+        content=b"filename=plate.png",
+        headers={"content-type": "text/plain"},
+    )
+    assert resp.status_code == 415
+    _assert_clean(resp)
+    body = resp.json()
+    assert body["error"]["code"] == "UNSUPPORTED_REQUEST_CONTENT_TYPE"
+    assert body["error"]["received_content_type"] == "text/plain"
+    assert body["error"]["allowed_request_content_types"] == ["multipart/form-data", "application/json"]
+
+
+def test_contract_metadata_advertises_multipart_upload(client):
+    body = client.get("/api/v2/contract").json()
+    limits = body["limits"]
+    assert limits["upload_encodings_supported"] == ["multipart/form-data", "application/json"]
+    assert limits["multipart_file_field"] == "file"
+    assert limits["multipart_mock_spec_field"] == "mock_v2_spec"
+    assert "multipart/form-data" in limits["upload_encoding"]
+    assert "application/json" in limits["upload_encoding"]
+    assert limits["multipart_parser"].startswith("python-multipart 0.0.37 (Apache-2.0)")
+
+    codes = {(e["status"], e["code"]) for e in body["error_codes"]}
+    assert (400, "INVALID_MULTIPART") in codes
+    assert (415, "UNSUPPORTED_REQUEST_CONTENT_TYPE") in codes
+    sec = body["security"]
+    assert sec["user_uploads_written_to_disk"] is False
+    assert "SpooledTemporaryFile" in sec["multipart_parser_transient_spool"]
+

@@ -13,10 +13,19 @@
 | `generate_demo.py` | 18,301 B | 用仓库现有 `build123d 0.15.0` 构建装配体、**一次**导出 `demo.glb`、写 `assembly.json`，并用 `pygltflib` 读回校验（`--verify-only` 只校验） |
 | `demo.glb` | 184,880 B | 静态二进制 glTF：5 个节点（根 `assembly` + 4 个零件节点）、4 个 mesh、`animations = 0` |
 | `assembly.json` | 3,518 B | 前端 manifest：`schema_version`、`glb_file`、`bind_by: "node.name"`、`units: "mm"`、`coord_note`、`nodes[]` |
-| `index.html` | 5,900 B | 极简离线可读页面（importmap 指向本地 `./vendor/three/`，零 CDN、零构建步骤） |
-| `app.js` | 12,099 B | 原生 ES Module + Three.js：按 `node.name` 绑定、关节滑杆、爆炸滑杆、播放/暂停、重置、实时数值 |
+| `index.html` | 6,380 B | 极简离线可读页面（importmap 指向本地 `./vendor/three/`，零 CDN、零构建步骤） |
+| `app.js` | 12,717 B | 原生 ES Module + Three.js：按 `node.name` 绑定、关节滑杆、爆炸滑杆、播放/暂停、重置、实时数值 |
+| `vendor/three/three.module.js` | 675,006 B | **three.js 0.188.0**（MIT）浏览器 ES module（上游 `build/three.module.js`，原样未改） |
+| `vendor/three/three.core.js` | 1,500,994 B | three.js 0.188.0 核心模块（`three.module.js` 的本地相对导入） |
+| `vendor/three/addons/loaders/GLTFLoader.js` | 119,952 B | Three.js GLTFLoader（依赖本地 `BufferGeometryUtils.js` 与 `SkeletonUtils.js`） |
+| `vendor/three/addons/controls/OrbitControls.js` | 41,008 B | Three.js OrbitControls（随包 vendored、清单与 HTTP 冒烟覆盖；当前页面保留自带极简轨道交互） |
+| `vendor/three/addons/utils/BufferGeometryUtils.js` | 41,512 B | GLTFLoader 的相对导入依赖 |
+| `vendor/three/addons/utils/SkeletonUtils.js` | 11,535 B | GLTFLoader 的相对导入依赖（r188 起） |
+| `vendor/LICENSE` | 1,081 B | three.js 上游 MIT 许可原文（未改动） |
+| `vendor/VENDOR_MANIFEST.json` | — | 记录精确版本号 `0.188.0`、revision `188`、每个文件来源 URL / 字节数 / SHA-256 / SPDX `MIT` |
 | `README.md` | — | 本文件 |
 | `tests/unit/test_phase2c_demo_manifest.py` | 13,262 B | 契约测试（15 项）：标准库读 GLB JSON chunk，**不新增依赖**；`--verify-only` 子进程测试在无 `pygltflib` 时干净跳过 |
+| `tests/unit/test_threejs_offline_vendor.py` | — | 离线 vendor 验证：零外网 import/CDN、manifest 字节/SHA-256/许可证、`node --check`、零 `mesh.name`、Node 端模块导入与 `demo.glb` 解析、本地 `127.0.0.1` http.server 全路由 200 |
 
 > ⚠️ 仓库根 `.gitignore` 里有 `*.glb`，所以提交 `demo.glb` 时需要 `git add -f demos/phase2c_assembly/demo.glb`（或由主代理统一处理；本任务未修改 `.gitignore`）。
 
@@ -104,30 +113,38 @@ cd /workspace/ai-design-studio
 .venv/bin/python -m pytest tests/unit/test_phase2c_demo_manifest.py -q
 ```
 
-### 5.2 在浏览器里看（本沙盒**未做**真实浏览器验证）
+### 5.2 离线运行（three.js 已随仓 vendored，**断网可用**）
 
-本目录**不包含** three.js 文件（未下载、未 vendored，属装软件/下载审批红线）。在用户本机使用步骤：
+本目录已经随仓 vendored **three.js 0.188.0（MIT）** 到 `./vendor/three/`，并使用 `index.html` 的本地 importmap 把 `three` 与 `three/addons/` 映到 `./vendor/three/`；**不需要下载、不需要 `npm install`、零外网请求、零构建步骤**。
 
-1. 准备本地 three.js（r150+ 现代版本；MIT 许可），放到本目录的 `vendor/three/` 下，保持与 `index.html` 的 importmap 一致：
+- **上游版本**：npm 包 `three@0.188.0`（`REVISION = '188'`，`three.core.js` 内写死）
+- **来源**：npm registry tarball `https://registry.npmjs.org/three/-/three-0.188.0.tgz`（4,490,394 B，SHA-256 `6a831e501974e52888e996ef7f02dd6e4d964e469717f3171249a14049d8b8d9`），并逐文件与 `https://unpkg.com/three@0.188.0/` 交叉核对 SHA-256 完全一致
+- **许可**：MIT；上游原文保留在 `vendor/LICENSE`（1,081 B，SHA-256 `8b378ebe60e2fe500158cb0ac71cb5e8b7d92953c2abcc63a0eb90499653b5bc`）
+- **机器可读清单**：`vendor/VENDOR_MANIFEST.json`（每个 vendored 文件的 `path` / `upstream_path` / `source_url` / `bytes` / `sha256` / `spdx_license`）
 
-   ```
-   demos/phase2c_assembly/vendor/three/three.module.js                     ← three/build/three.module.js
-   demos/phase2c_assembly/vendor/three/addons/loaders/GLTFLoader.js        ← three/examples/jsm/loaders/GLTFLoader.js
-   demos/phase2c_assembly/vendor/three/addons/utils/BufferGeometryUtils.js ← three/examples/jsm/utils/BufferGeometryUtils.js
-   ```
+| Vendored 文件（`demos/phase2c_assembly/vendor/` 下） | 上游路径（`three@0.188.0`） | 字节 | SHA-256 |
+|---|---|---:|---|
+| `three/three.module.js` | `build/three.module.js` | 675,006 | `39285d39d35cc2200d6f702a4ecdd72289ee905fdc47efee823b3b254221e25d` |
+| `three/three.core.js` | `build/three.core.js` | 1,500,994 | `d1b39908842386771ba74ea324af1e0e9778f9c3667a95fb2e4bef07038519a7` |
+| `three/addons/loaders/GLTFLoader.js` | `examples/jsm/loaders/GLTFLoader.js` | 119,952 | `717f702725ebd3b22b5af22f89695b6389b4e0d9c8b5c30ac2a1031f1ed4a671` |
+| `three/addons/controls/OrbitControls.js` | `examples/jsm/controls/OrbitControls.js` | 41,008 | `8801a6fbfe0775849c8f2abb0708c102517168520a777ee91c7770d8fa03de01` |
+| `three/addons/utils/BufferGeometryUtils.js` | `examples/jsm/utils/BufferGeometryUtils.js` | 41,512 | `fd5a27dce7880979e264b79395d35f123a86835a9ef5b90dc5b4db697abc40c6` |
+| `three/addons/utils/SkeletonUtils.js` | `examples/jsm/utils/SkeletonUtils.js` | 11,535 | `b1632a703206c3d830de9fcbe515696770d04b71a15ee6b50afa6d2c3298c86f` |
+| `LICENSE` | `LICENSE` | 1,081 | `8b378ebe60e2fe500158cb0ac71cb5e8b7d92953c2abcc63a0eb90499653b5bc` |
 
-   （`GLTFLoader.js` 会 `import { ... } from 'three'` 并引用 `../utils/BufferGeometryUtils.js`；三个文件齐全即可，无需构建工具。）
-2. 在本目录起本地 HTTP 服务器（ES Module 与 `fetch()` 不允许 `file://`）：
+> 注：`GLTFLoader.js` 在 r188 会 `import { ... } from 'three'` 并相对导入 `../utils/BufferGeometryUtils.js` 与 `../utils/SkeletonUtils.js`；`three.module.js` 相对导入 `./three.core.js`。全部传递依赖都已落在 `./vendor/three/` 中。当前 `app.js` 沿用内建的极简 pointer orbit + wheel zoom；`OrbitControls.js` 也随包 vendored 并纳入清单与本地 HTTP 200 冒烟，供后续交互增强直接使用。
 
-   ```bash
-   cd demos/phase2c_assembly
-   python -m http.server 8017
-   # 浏览器打开 http://127.0.0.1:8017/
-   ```
+在浏览器里看（ES Module 与 `fetch()` 不允许 `file://`，必须起本地 HTTP 服务器；只绑 `127.0.0.1`）：
 
-3. 页面：拖动旋转视角 / 滚轮缩放；`arm_a`、`arm_b` 两个角度滑杆、`slider_a` 平移滑杆、爆炸滑杆；「播放动画 / 暂停动画」「重置」；右侧显示 `bind_by: node.name`、节点绑定命中列表和各关节实时数值。
+```bash
+cd /workspace/ai-design-studio/demos/phase2c_assembly
+python3 -m http.server 8017 --bind 127.0.0.1
+# 浏览器打开 http://127.0.0.1:8017/
+```
 
-若 `vendor/three/` 缺失，`app.js` 的 `import('three')` 会被捕获并在页面顶部显示中文提示（不会白屏无说明）。
+页面：拖动旋转视角 / 滚轮缩放；`arm_a`、`arm_b` 两个角度滑杆、`slider_a` 平移滑杆、爆炸滑杆；「播放动画 / 暂停动画」「重置」；右侧显示 `bind_by: node.name`、节点绑定命中列表和各关节实时数值。
+
+若 `vendor/three/` 缺失，`app.js` 的 `import('three')` 与相对兜底 import 都会被捕获并在页面顶部显示中文提示（不会白屏无说明）。
 
 ---
 
@@ -136,12 +153,13 @@ cd /workspace/ai-design-studio
 已实际运行：
 
 - `.venv/bin/python -m pytest tests/unit/test_phase2c_demo_manifest.py -q` → **15 passed**（测试用标准库读 GLB 的 JSON chunk，CI 只装 `.[dev]` 也不需要 `pygltflib`；生成器自身的 `--verify-only` 读回仍用已装的 `pygltflib`，缺库时该单项测试 `importorskip` 跳过）。
-- `/workspace/.tools/node22/bin/node --check demos/phase2c_assembly/app.js` → 退出码 0。
+- `.venv/bin/python -m pytest tests/unit/test_threejs_offline_vendor.py -q` → **8 passed**。
+- `/workspace/.tools/node22/bin/node --check demos/phase2c_assembly/app.js` → 退出码 0；`node --test tests/node/test_phase2c_app_mock.mjs` → **8 pass / 0 fail**；`.venv/bin/python -m pytest tests/unit/test_phase2c_node_mock.py -q` → **2 passed**。
 - `.venv/bin/python demos/phase2c_assembly/generate_demo.py --verify-only` → `VERIFICATION OK`。
 
 **未做 / 未验证（诚实标注）**：
 
-- ❌ **没有真实浏览器 / 无头浏览器 / GPU 渲染截图验证**：本沙盒无浏览器、无 Playwright、无 GPU，也未下载 three.js。页面的像素效果、WebGL 帧率、鼠标交互手感、`GLTFLoader` 实际加载表现 **均未实测**，仅通过 `pygltflib` 读回校验 GLB 结构 + `node --check` 校验 JS 语法 + 静态代码审阅逻辑。
-- ❌ 未随仓 vendored three.js（未联网下载、未装包）；未部署到任何公网/本地服务；未修改 `ais/`、`docs/PROGRESS.md`、`.gitignore` 等任何既有文件。
+- ❌ **仍未做真实浏览器 / 无头浏览器 / GPU 渲染截图验证**：本沙盒无浏览器、无 Playwright、无 GPU，页面的像素效果、WebGL 帧率、鼠标交互手感 **均未实测**。已做的是：`pygltflib` 读回校验 GLB 结构 + `node --check` 校验 JS 语法 + 静态代码审阅 + Node 22 实际导入本地 vendored three.js 0.188.0 模块并用真实 `GLTFLoader` 解析 `demo.glb` + 本地 `127.0.0.1` `http.server` 全 `.js`/`.glb` 路由 HTTP 200 冒烟（见 `tests/unit/test_threejs_offline_vendor.py`）。
+- ✅ three.js 0.188.0（MIT）已随仓 vendored 到 `demos/phase2c_assembly/vendor/`（未执行 npm 全局安装、未入库 `node_modules`）；未部署到任何公网/本地对外服务；未修改 `ais/`、`docs/PROGRESS.md`、`.gitignore` 等任何既有文件。
 - 演示几何只含 Box/Cylinder 基本体（平面 + 圆柱面），不含倒角/样条/NURBS 曲面；与压测同口径。
 - 本演示只覆盖 1 个装配体、4 个零件节点（1 固定 + 2 铰接 + 1 平移），是「最小演示页」，不是 `ais serve` 里的产品功能集成。

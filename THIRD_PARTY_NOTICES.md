@@ -46,6 +46,7 @@ file path, commit SHA, and the ported block.
 | `scipy` | 1.18.1 | **BSD-3-Clause** | Pulled in by build123d dependency closure. |
 | `ezdxf` | 1.4.5 | **MIT** | DXF read/write (optional export in M4; already installed with build123d). |
 | `fastapi` / `uvicorn` / `pydantic` | 0.170.3 / 0.58.0 / 2.14.4 | **MIT / BSD-3-Clause / MIT** | Local web API (M4) and data schemas. |
+| `python-multipart` | 0.0.37 | **Apache-2.0** | Streaming `multipart/form-data` parser required by Starlette/FastAPI form parsing; used by the W4 draft `/api/v2/sessions` real multipart upload. Upstream: <https://github.com/Kludex/python-multipart> (PyPI wheel `python_multipart-0.0.37-py3-none-any.whl`, `License-Expression: Apache-2.0`; permissive, no copyleft). |
 | `pytest` | 9.2.0 | **MIT** | Test runner (dev dependency). |
 | `PyYAML` | 6.0.5 | **MIT** | YAML parsing for the CI workflow structure tests (dev dependency; not GPL/AGPL). |
 | `httpx2` | 2.18.4 | **BSD-3-Clause AND MIT** | HTTP client required by `starlette.testclient` for FastAPI `TestClient` tests (dev dependency; not GPL/AGPL). |
@@ -56,14 +57,18 @@ file path, commit SHA, and the ported block.
 only as an external independent process for A3 reconciliation (not a library
 dependency; not installed in the M1 sandbox).
 
-### 2.2 M5-prep CI pins & external tools (no new library dependencies)
+### 2.2 M5-prep CI pins & external tools (one new runtime dependency: `python-multipart`)
 
-- **No new runtime dependencies** were added in M5-prep (`feat/phase1-m5-prep-10parts`):
-  `pyproject.toml` still lists only `build123d==0.15.*`, `nanocct==8.0.*`,
-  `trimesh`, `numpy`, `fastapi`, `uvicorn`, `pydantic` as runtime dependencies
-  (+ dev `pytest`, `PyYAML`, `httpx2`; the two test-only dev extras were added so
-  CI `pytest` collects `tests/unit/test_ci_and_scripts.py` (yaml) and
-  `tests/unit/test_server_api.py` (httpx2 via starlette.testclient)).
+- M5-prep (`feat/phase1-m5-prep-10parts`) originally added **no new runtime
+  dependencies**. The only addition since then is `python-multipart>=0.0.37,<0.1`
+  (installed 0.0.37, **Apache-2.0**, see the §2 runtime table) for the W4 draft
+  `/api/v2/sessions` real `multipart/form-data` upload; Starlette/FastAPI require
+  it for form parsing and it has zero transitive dependencies. The other runtime
+  dependencies remain `build123d==0.15.*`, `nanocct==8.0.*`, `trimesh`, `numpy`,
+  `fastapi`, `uvicorn`, `pydantic` (+ dev `pytest`, `PyYAML`, `httpx2`; the two
+  test-only dev extras were added so CI `pytest` collects
+  `tests/unit/test_ci_and_scripts.py` (yaml) and `tests/unit/test_server_api.py`
+  (httpx2 via starlette.testclient)).
 - **FreeCAD 26.3** (LGPL-2.1) is used in the `freecad-a3` CI job **only** as an
   external independent process for STEP A3 reconciliation, never linked into
   our code: official GitHub release AppImage
@@ -76,7 +81,9 @@ dependency; not installed in the M1 sandbox).
   `scripts/license_scan.py`, `scripts/freecad_open_check.FCMacro`,
   `scripts/freecad_a3_check.py`, `eval/run_benchmark.py`, `eval/param_edits.py`
   and `.github/workflows/ci.yml` are original code for this repository
-  (Apache-2.0). No third-party code or JS was vendored.
+  (Apache-2.0). No third-party code or JS was vendored by the M5-prep work;
+  the separate Phase 2c demo's vendored `three.js 0.188.0` (MIT) is recorded
+  in §4 below.
 - `scripts/license_scan.py` verifies this ledger against `pyproject.toml` +
   installed distribution metadata: **zero GPL/AGPL strong copyleft** in the main
   dependency closure; weak copyleft (LGPL-2.1 OCCT/nanocct) accepted only with
@@ -88,11 +95,13 @@ dependency; not installed in the M1 sandbox).
   written for this repository (Apache-2.0). No minified library, no CDN script,
   no external font is loaded; the STL 3D preview is a native WebGL renderer with
   a Canvas 2D fallback written in `viewer.js`.
-- **three.js is NOT vendored** in this commit. `ais/web/vendor/README.md` only
-  documents the optional hook (`window.AIS_USE_THREE_RENDERER`): if three.js
-  (MIT) is later downloaded with user approval and placed under
+- **`ais/web/` still does NOT bundle three.js** (unchanged in Phase 1 M4).
+  `ais/web/vendor/README.md` only documents the optional hook
+  (`window.AIS_USE_THREE_RENDERER`): if three.js (MIT) is later placed under
   `ais/web/vendor/`, its MIT copyright/license text must be added to the table
-  above at that time.
+  above at that time. Separately, the Phase 2c offline demo under
+  `demos/phase2c_assembly/vendor/` does vendor `three.js 0.188.0` (MIT) —
+  see §4 below.
 - The frontend is served locally by `ais/server.py` (FastAPI `StaticFiles`) on
   `127.0.0.1` only by default.
 
@@ -102,3 +111,35 @@ dependency; not installed in the M1 sandbox).
 
 - `docs/RESEARCH.md` contains public GitHub metadata (stars, license, push dates)
   as of 2026-12-30; it is factual research, not copied source code.
+
+---
+
+## 4. Vendored browser ES modules — Phase 2c offline 3D demo
+
+The Phase 2c static-GLB demo (`demos/phase2c_assembly/`) vendors the following
+**unmodified upstream three.js files** so the 3D preview page loads with **zero
+network access** (no CDN, no runtime `npm install`, no build step).
+
+- **Package / version**: `three` **0.188.0** (revision **188**, `REVISION = '188'` in `three.core.js`)
+- **License**: **MIT** (`SPDX-License-Identifier: MIT` in the core bundles; full upstream
+  MIT text kept verbatim at `demos/phase2c_assembly/vendor/LICENSE`, 1,081 B,
+  SHA-256 `8b378ebe60e2fe500158cb0ac71cb5e8b7d92953c2abcc63a0eb90499653b5bc`)
+- **Upstream**: <https://github.com/mrdoob/three.js> · <https://threejs.org/> ·
+  npm package <https://www.npmjs.com/package/three/v/0.188.0>
+- **Download provenance**: npm registry tarball
+  <https://registry.npmjs.org/three/-/three-0.188.0.tgz> (4,490,394 B, SHA-256
+  `6a831e501974e52888e996ef7f02dd6e4d964e469717f3171249a14049d8b8d9`); every
+  vendored file was cross-checked byte-for-byte against
+  <https://unpkg.com/three@0.188.0/> (identical SHA-256).
+- **Machine-readable manifest**: `demos/phase2c_assembly/vendor/VENDOR_MANIFEST.json`
+  (per-file upstream path, source URL, bytes, SHA-256, SPDX `MIT`).
+
+| Vendored file (under `demos/phase2c_assembly/vendor/`) | Upstream path (`three@0.188.0`) | Bytes | SHA-256 |
+|---|---|---:|---|
+| `three/three.module.js` | `build/three.module.js` | 675,006 | `39285d39d35cc2200d6f702a4ecdd72289ee905fdc47efee823b3b254221e25d` |
+| `three/three.core.js` | `build/three.core.js` | 1,500,994 | `d1b39908842386771ba74ea324af1e0e9778f9c3667a95fb2e4bef07038519a7` |
+| `three/addons/loaders/GLTFLoader.js` | `examples/jsm/loaders/GLTFLoader.js` | 119,952 | `717f702725ebd3b22b5af22f89695b6389b4e0d9c8b5c30ac2a1031f1ed4a671` |
+| `three/addons/controls/OrbitControls.js` | `examples/jsm/controls/OrbitControls.js` | 41,008 | `8801a6fbfe0775849c8f2abb0708c102517168520a777ee91c7770d8fa03de01` |
+| `three/addons/utils/BufferGeometryUtils.js` | `examples/jsm/utils/BufferGeometryUtils.js` | 41,512 | `fd5a27dce7880979e264b79395d35f123a86835a9ef5b90dc5b4db697abc40c6` |
+| `three/addons/utils/SkeletonUtils.js` | `examples/jsm/utils/SkeletonUtils.js` | 11,535 | `b1632a703206c3d830de9fcbe515696770d04b71a15ee6b50afa6d2c3298c86f` |
+| `LICENSE` | `LICENSE` | 1,081 | `8b378ebe60e2fe500158cb0ac71cb5e8b7d92953c2abcc63a0eb90499653b5bc` |
