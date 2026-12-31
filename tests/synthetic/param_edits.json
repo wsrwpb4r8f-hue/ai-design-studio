@@ -1,0 +1,18 @@
+{
+  "version": "synthetic-v1",
+  "note": "Deterministic 0-LLM parameter-edit groups for the 3 synthetic composite parts S1-S3 (2 groups per part, 6 total). These fixtures live in tests/synthetic/ and do NOT touch the public 10-part tests/parts/ denominator or its hash manifest. Every edited PartSpec must pass structural + S1-S12 semantic validation BEFORE the sandbox runs, and the recomputed geometry must pass C1-C5 hard gates within 0.01 mm with 0 LLM calls.",
+  "parts": {
+    "S1": [
+      {"id": "S1-E1", "category": "hole_diameter", "label": "hole_d 6 → 8, hole_inset 10 → 12", "edits": {"hole_d": 8, "hole_inset": 12}},
+      {"id": "S1-E2", "category": "thickness", "label": "base_thickness 8 → 10, boss_height 15 → 20", "edits": {"base_thickness": 10, "boss_height": 20}}
+    ],
+    "S2": [
+      {"id": "S2-E1", "category": "bolt_circle", "label": "bolt_pcd 72 → 78, bolt_d 7 → 8", "edits": {"bolt_pcd": 78, "bolt_d": 8}},
+      {"id": "S2-E2", "category": "diameter", "label": "outer_d 90 → 100, base_thickness 10 → 12", "edits": {"outer_d": 100, "base_thickness": 12}}
+    ],
+    "S3": [
+      {"id": "S3-E1", "category": "hole_diameter", "label": "hole_d 5 → 6, cb_d 9 → 10, cb_depth 3 → 4", "edits": {"hole_d": 6, "cb_d": 10, "cb_depth": 4}},
+      {"id": "S3-E2", "category": "height", "label": "height 12 → 15, side_hole_d 4 → 5, side_hole_z 8 → 10", "edits": {"height": 15, "side_hole_d": 5, "side_hole_z": 10}}
+    ]
+  }
+}

@@ -353,9 +353,23 @@ def semantic_validate(doc: dict[str, Any]) -> SemanticResult:
                 res.add("UNRESOLVED_VALUE", "explicit_xy positions require a box base feature", f"$.features[{fid}]")
                 continue
             L, W = base_box["L"], base_box["W"]
-            # For axis=y the coordinate plane is (x,z) with z extent = base height unless part has taller box
+            # explicit_xy coordinates live in the plane perpendicular to the
+            # feature axis (schema XYPoint): axis=z -> (x,y) ranges (L,W);
+            # axis=y -> (x,z) ranges (L,Z_extent); axis=x -> (y,z) ranges
+            # (W,Z_extent). Z_extent is the tallest box feature (multi-box specs
+            # like an L-bracket have a taller plate than the base box).
+            z_extent = max(
+                [base_box["H"]]
+                + [
+                    resolved.get(ff["id"], {}).get("height") or 0.0
+                    for ff in features
+                    if ff.get("type") == "box"
+                ]
+            )
             if axis == "y":
-                W = max([b["H"] for b in [base_box]] + [resolved.get(ff["id"], {}).get("height") or 0 for ff in features if ff.get("type") == "box"]) or W
+                L, W = base_box["L"], z_extent
+            elif axis == "x":
+                L, W = base_box["W"], z_extent
             for i, pt in enumerate(pos.get("points", [])):
                 cx = _resolve(pt.get("x"), params, res, f"$.features[{fid}].points[{i}].x")
                 cy = _resolve(pt.get("y"), params, res, f"$.features[{fid}].points[{i}].y")
@@ -445,5 +459,26 @@ def semantic_validate(doc: dict[str, Any]) -> SemanticResult:
                     f"open_question {q.get('id')} is resolved but parameter {tgt.get('name')} is still confirmed=false",
                     f"$.open_questions[{q.get('id')}]",
                 )
+
+    # ---- B1: blocking open question on an already user-confirmed parameter --
+    # Stale bookkeeping only: a blocking/open question whose target parameter is
+    # already source=user + confirmed=true is downgraded to a warning and never
+    # blocks codegen. Unconfirmed critical ai_default parameters still block via
+    # S10 above (they can never be source=user + confirmed=true).
+    for q in questions:
+        if q.get("status") != "open" or q.get("blocking") is not True:
+            continue
+        if q.get("target_kind") != "parameter":
+            continue
+        tgt = params.get(q.get("target_id"))
+        if tgt is None:
+            continue
+        if tgt.get("source") == "user" and tgt.get("confirmed") is True:
+            res.warn(
+                "OPEN_QUESTION_ON_CONFIRMED_PARAM",
+                f"open_question {q.get('id')} is blocking/open but parameter {tgt.get('name')} is already "
+                "source=user, confirmed=true; downgraded to warning (not blocking)",
+                f"$.open_questions[{q.get('id')}]",
+            )
 
     return res

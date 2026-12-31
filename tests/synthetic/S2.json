@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "part_type": "flange",
+  "title": "阶梯法兰盘（合成件 S2）",
+  "summary": "底盘 Ø90×10 + 同轴凸台 Ø60×12（总高 22）；中心 Ø24 通孔贯穿；6×Ø7 螺栓孔均布在 Ø72 分度圆上，首孔 0°",
+  "parameters": [
+    {"name": "outer_d", "value": 90, "unit": "mm", "min": 10, "max": 500, "description": "底盘外径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "base_thickness", "value": 10, "unit": "mm", "min": 1, "max": 100, "description": "底盘厚度", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "boss_d", "value": 60, "unit": "mm", "min": 5, "max": 500, "description": "同轴凸台外径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "boss_height", "value": 12, "unit": "mm", "min": 1, "max": 200, "description": "凸台高（凸出底盘顶面）", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "bore_d", "value": 24, "unit": "mm", "min": 1, "max": 200, "description": "中心通孔直径（贯穿全高）", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "bolt_d", "value": 7, "unit": "mm", "min": 1, "max": 30, "description": "螺栓孔直径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "bolt_pcd", "value": 72, "unit": "mm", "min": 10, "max": 400, "description": "螺栓孔分度圆直径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "start_angle", "value": 0, "unit": "deg", "min": -360, "max": 360, "description": "首个螺栓孔起始角（0° 为 +x）", "source": "user", "confirmed": true, "criticality": "critical"}
+  ],
+  "constraints": [
+    {"id": "min_wall", "kind": "min_wall", "value": 1.0, "unit": "mm", "source": "ai_default", "confirmed": false}
+  ],
+  "features": [
+    {"id": "F1", "type": "tube", "params": {"outer_diameter": {"param": "outer_d"}, "inner_diameter": {"param": "bore_d"}, "height": {"param": "base_thickness"}}},
+    {"id": "F2", "type": "tube", "params": {"outer_diameter": {"param": "boss_d"}, "inner_diameter": {"param": "bore_d"}, "height": {"param": "boss_height"}}},
+    {"id": "F3", "type": "through_hole", "params": {"diameter": {"param": "bolt_d"}}, "positions": {"kind": "polar_array", "count": 6, "pcd_param": "bolt_pcd", "start_angle_param": "start_angle"}}
+  ],
+  "assumptions": [
+    {"id": "A1", "text": "未指定最小壁厚要求，采用默认 min_wall=1.0 mm（次要默认约束，留痕不阻塞）", "source": "ai_default", "affects": ["min_wall"]},
+    {"id": "A2", "text": "PartSpec v1.0 无同轴阶梯特征：F1/F2 两个 tube 沿 Z 叠放（base_thickness + boss_height），共用 bore_d 为中心通孔；6 个螺栓孔竖直贯穿底盘、均布在 bolt_pcd 分度圆上，首孔 start_angle 起", "source": "ai_default", "affects": ["F1", "F2", "F3"]}
+  ],
+  "open_questions": []
+}

@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 import time
@@ -281,15 +282,126 @@ def config_readiness(config: LLMConfig) -> dict[str, Any]:
         return {"ready": False, "error_code": exc.code, "error_message": str(exc)}
 
 
-def _answers_for_questions(questions: list[dict[str, Any]], reference_spec: dict[str, Any]) -> dict[str, Any]:
-    ref = {p["name"]: p["value"] for p in reference_spec.get("parameters", []) if isinstance(p, dict)}
+# ---- B2: normalized-token unique matching (Wave 1 track 3) -----------------
+# Audit guardrails (Pachat #292):
+#   * exact parameter-name match always wins and is never counted as a B2 hit;
+#   * otherwise a reference parameter is accepted ONLY if (1) its normalized
+#     token set shares >= 2 tokens with the asked parameter name, (2) the
+#     question's suggested_value is strictly equal (numeric tolerance only
+#     for floats, same type otherwise) to the reference value, and (3) exactly
+#     ONE reference parameter satisfies (1)+(2) — zero or >= 2 candidates is
+#     never answered;
+#   * every B2 hit is audit-traced as {original_parameter, matched_parameter,
+#     shared_tokens, overlap_count, value}.
+B2_MIN_SHARED_TOKENS = 2
+B2_NUMERIC_REL_TOL = 1e-9
+B2_NUMERIC_ABS_TOL = 1e-9
+
+
+def _param_name_tokens(name: Any) -> list[str]:
+    """Lowercase word tokens of a parameter name (``_`` and camelCase aware)."""
+    if not isinstance(name, str):
+        return []
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for t in re.split(r"[^a-z0-9]+", s.lower()):
+        if t and t not in seen:
+            seen.add(t)
+            tokens.append(t)
+    return tokens
+
+
+def _values_strictly_equal(asked_value: Any, ref_value: Any) -> bool:
+    """Strict value equality: numbers by value (tiny float tolerance), else type+value."""
+    if asked_value is None or ref_value is None:
+        return False
+    if isinstance(asked_value, bool) or isinstance(ref_value, bool):
+        return isinstance(asked_value, bool) and isinstance(ref_value, bool) and asked_value == ref_value
+    if isinstance(asked_value, (int, float)) and isinstance(ref_value, (int, float)):
+        a, b = float(asked_value), float(ref_value)
+        if math.isnan(a) or math.isnan(b):
+            return False
+        return math.isclose(a, b, rel_tol=B2_NUMERIC_REL_TOL, abs_tol=B2_NUMERIC_ABS_TOL)
+    return type(asked_value) is type(ref_value) and asked_value == ref_value
+
+
+def _b2_normalized_token_match(
+    asked_parameter: Any,
+    suggested_value: Any,
+    ref_entries: list[tuple[str, Any]],
+) -> dict[str, Any] | None:
+    """Return the unique B2 match (with shared tokens) or ``None``."""
+    if not isinstance(asked_parameter, str) or not asked_parameter:
+        return None
+    if suggested_value is None:
+        return None
+    q_tokens = set(_param_name_tokens(asked_parameter))
+    if len(q_tokens) < B2_MIN_SHARED_TOKENS:
+        return None
+    candidates: list[dict[str, Any]] = []
+    for rname, rvalue in ref_entries:
+        r_tokens = set(_param_name_tokens(rname))
+        shared = sorted(q_tokens & r_tokens)
+        if len(shared) < B2_MIN_SHARED_TOKENS:
+            continue
+        if not _values_strictly_equal(suggested_value, rvalue):
+            continue
+        candidates.append(
+            {
+                "matched_parameter": rname,
+                "shared_tokens": shared,
+                "overlap_count": len(shared),
+                "value": rvalue,
+            }
+        )
+    if len(candidates) != 1:
+        # zero candidates, or ambiguous (>= 2) -> never answer
+        return None
+    return candidates[0]
+
+
+def _answers_for_questions(
+    questions: list[dict[str, Any]],
+    reference_spec: dict[str, Any],
+    *,
+    b2_matches: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Answer clarify questions from the reference PartSpec.
+
+    1. exact parameter-name match (unchanged original logic);
+    2. B2 normalized-token unique match (see guardrails above), with every hit
+       appended to ``b2_matches`` as an audit record;
+    3. unchanged fallback for parameter-less questions with numeric suggested value.
+    """
+    ref: dict[str, Any] = {}
+    ref_entries: list[tuple[str, Any]] = []
+    for p in reference_spec.get("parameters", []) or []:
+        if isinstance(p, dict) and "name" in p and "value" in p:
+            ref[p["name"]] = p["value"]
+            ref_entries.append((p["name"], p["value"]))
     answers: dict[str, Any] = {}
     for q in questions:
         if not isinstance(q, dict):
             continue
         pname = q.get("parameter")
-        if pname in ref:
+        if isinstance(pname, str) and pname in ref:
             answers[str(q.get("id") or pname)] = ref[pname]
+        elif pname is not None and isinstance(pname, str):
+            hit = _b2_normalized_token_match(pname, q.get("suggested_value"), ref_entries)
+            if hit is not None:
+                answers[str(q.get("id") or pname)] = hit["value"]
+                if b2_matches is not None:
+                    b2_matches.append(
+                        {
+                            "original_parameter": pname,
+                            "matched_parameter": hit["matched_parameter"],
+                            "shared_tokens": hit["shared_tokens"],
+                            "overlap_count": hit["overlap_count"],
+                            "value": hit["value"],
+                        }
+                    )
         elif pname is None and isinstance(q.get("suggested_value"), (int, float)):
             answers[str(q.get("id"))] = q["suggested_value"]
     return answers
@@ -355,6 +467,7 @@ def run_llm_suite(
     )
 
     records: list[dict[str, Any]] = []
+    all_b2_matches: list[dict[str, Any]] = []
     first_pass = 0
     post_repair = 0
     t_start = time.perf_counter()
@@ -376,7 +489,10 @@ def run_llm_suite(
             "clarify_questions": 0,
             "first_pass": False,
             "post_repair": False,
+            "b2_fuzzy_answer_hits": 0,
+            "b2_fuzzy_answer_matches": [],
         }
+        part_b2_matches: list[dict[str, Any]] = []
         total_llm = 0
         total_repairs = 0
         total_contract_repairs = 0
@@ -399,7 +515,12 @@ def run_llm_suite(
             while res.state == "CLARIFYING" and clarify_rounds < MAX_CLARIFY_ROUNDS:
                 qs = list(res.questions or [])
                 questions_asked += len(qs)
-                answers = _answers_for_questions(qs, ref_spec)
+                round_b2_matches: list[dict[str, Any]] = []
+                answers = _answers_for_questions(qs, ref_spec, b2_matches=round_b2_matches)
+                if round_b2_matches:
+                    part_b2_matches.extend(round_b2_matches)
+                    rec["b2_fuzzy_answer_hits"] = len(part_b2_matches)
+                    rec["b2_fuzzy_answer_matches"] = list(part_b2_matches)
                 if not answers:
                     rec["clarify_unanswered"] = [{"id": q.get("id"), "parameter": q.get("parameter")} for q in qs]
                     break
@@ -458,8 +579,11 @@ def run_llm_suite(
             rec["error_code"] = getattr(exc, "code", type(exc).__name__)
             rec["error_message"] = str(exc)[:500]
         rec["contract_records"] = _compact_contract_records(all_contract_records)
+        rec["b2_fuzzy_answer_hits"] = len(part_b2_matches)
+        rec["b2_fuzzy_answer_matches"] = list(part_b2_matches)
         rec["duration_s"] = round(time.perf_counter() - t0, 2)
         records.append(rec)
+        all_b2_matches.extend({**m, "part": part_id} for m in part_b2_matches)
 
     total = len(parts)
     return {
@@ -473,6 +597,8 @@ def run_llm_suite(
         "post_repair_percent": round(100.0 * post_repair / total, 2) if total else 0.0,
         "first_pass_meets_bar": first_pass >= QUALIFY_FIRST_PASS[0] and total == QUALIFY_FIRST_PASS[1],
         "post_repair_meets_bar": post_repair >= QUALIFY_POST_REPAIR[0] and total == QUALIFY_POST_REPAIR[1],
+        "b2_fuzzy_answer_hits": sum(int(r.get("b2_fuzzy_answer_hits", 0) or 0) for r in records),
+        "b2_fuzzy_answer_matches": all_b2_matches,
         "duration_s": round(time.perf_counter() - t_start, 2),
         "records": records,
     }

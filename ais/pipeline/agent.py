@@ -47,6 +47,7 @@ from ais.llm.prompts import (
 )
 from ais.llm.redact import redact_text
 from ais.pipeline.parametric import PartRunResult, recompute_with_edits, run_part
+from ais.sandbox.build123d_lint import lint_build123d_015
 from ais.spec import SpecEditError, SpecValidationError, confirm_parameter, validate_spec
 from ais.storage.project_store import ProjectStore
 
@@ -672,6 +673,38 @@ class SingleAgentOrchestrator:
                     project_id, state=AgentState.CLARIFYING.value, outcome="clarifying", spec=spec, questions=questions
                 )
 
+            # B1: a question that points at a parameter already confirmed by the
+            # user (source=user, confirmed=true) is stale bookkeeping, not a real
+            # blocker. Drop it with a warning trace; if nothing blocking remains
+            # the spec falls through to SPEC_READY / CodeGen (never CLARIFYING).
+            warning_trace = [w.to_dict() for w in sem.warnings]
+            if questions:
+                pmap = {
+                    p.get("name"): p
+                    for p in spec.get("parameters", [])
+                    if isinstance(p, dict) and "name" in p
+                }
+                kept_questions: list[dict[str, Any]] = []
+                for q in questions:
+                    pname = q.get("parameter")
+                    p = pmap.get(pname) if pname else None
+                    if p is not None and p.get("source") == "user" and p.get("confirmed") is True:
+                        qid = q.get("id") or "Q?"
+                        warning_trace.append(
+                            {
+                                "code": "OPEN_QUESTION_ON_CONFIRMED_PARAM",
+                                "message": (
+                                    f"question {qid} targets parameter {pname!r} which is already "
+                                    "source=user, confirmed=true; dropped from blocking clarification"
+                                ),
+                                "path": f"$.questions[{qid}]",
+                                "severity": "warning",
+                            }
+                        )
+                        continue
+                    kept_questions.append(q)
+                questions = kept_questions
+
             if need_clar and questions:
                 questions = questions[: self.max_clarify_questions]
                 self._transition(AgentState.CLARIFYING.value, "LLM requested clarification")
@@ -682,6 +715,7 @@ class SingleAgentOrchestrator:
                     pending_text=text,
                     pending_history=hist,
                     draft_spec=spec,
+                    validation_warnings=warning_trace,
                 )
                 return self._result(
                     project_id, state=AgentState.CLARIFYING.value, outcome="clarifying", spec=spec, questions=questions
@@ -689,7 +723,13 @@ class SingleAgentOrchestrator:
 
             # valid + codegen-ready
             self._transition(AgentState.SPEC_READY.value, "PartSpec passed structural + semantic validation; codegen unlocked")
-            self._store_agent(project_id, state=AgentState.SPEC_READY.value, pending_questions=[], pending_text=text)
+            self._store_agent(
+                project_id,
+                state=AgentState.SPEC_READY.value,
+                pending_questions=[],
+                pending_text=text,
+                validation_warnings=warning_trace,
+            )
             return self._generate_and_check(project_id, spec)
 
         # ---- no usable spec ------------------------------------------------
@@ -835,7 +875,9 @@ class SingleAgentOrchestrator:
     def _generate_and_check(self, project_id: str, spec: dict[str, Any]) -> AgentRunResult:
         # ---- CodeGen LLM call ------------------------------------------------
         gen_res = self._call_json(
-            build_codegen_messages(spec), step="codegen", validate=self._extract_script
+            build_codegen_messages(spec),
+            step="codegen",
+            validate=self._extract_and_preflight_script,
         )
         script = self._extract_script(gen_res.value)
         self._transition(AgentState.GENERATED.value, "codegen script received (Spec-First gate passed)")
@@ -1340,6 +1382,19 @@ class SingleAgentOrchestrator:
         if not isinstance(value, dict) or not isinstance(value.get("script"), str) or not value["script"].strip():
             raise AgentLLMContractError("LLM response JSON must contain a non-empty string field 'script'")
         return value["script"]
+
+    def _extract_and_preflight_script(self, value: Any) -> str:
+        script = self._extract_script(value)
+        issues = lint_build123d_015(script)
+        if issues:
+            parts = [
+                f"{iss.code} (L{iss.line}): {iss.message} Suggestion: {iss.suggestion}"
+                for iss in issues
+            ]
+            raise AgentLLMContractError(
+                "Generated script failed build123d 0.15 preflight: " + "; ".join(parts)
+            )
+        return script
 
     def _repair_doc(
         self,

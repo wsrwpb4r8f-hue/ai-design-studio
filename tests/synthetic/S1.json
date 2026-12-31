@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0",
+  "part_type": "mounting_plate",
+  "title": "带凸台安装座（合成件 S1）",
+  "summary": "80×60×8 mm 底板 + 居中 40×30×15 mm 凸台（总高 23）；中心 Ø12 通孔贯穿凸台与底板；底板四角 4×Ø6 通孔距边 10 mm",
+  "parameters": [
+    {"name": "length", "value": 80, "unit": "mm", "min": 20, "max": 500, "description": "底板长 X", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "width", "value": 60, "unit": "mm", "min": 20, "max": 500, "description": "底板宽 Y", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "base_thickness", "value": 8, "unit": "mm", "min": 2, "max": 100, "description": "底板厚 Z", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "boss_length", "value": 40, "unit": "mm", "min": 5, "max": 500, "description": "凸台长 X", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "boss_width", "value": 30, "unit": "mm", "min": 5, "max": 500, "description": "凸台宽 Y", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "boss_height", "value": 15, "unit": "mm", "min": 1, "max": 200, "description": "凸台高 Z（凸出底板顶面的高度）", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "bore_d", "value": 12, "unit": "mm", "min": 1, "max": 100, "description": "中心通孔直径（贯穿凸台与底板）", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_d", "value": 6, "unit": "mm", "min": 1, "max": 30, "description": "四角通孔直径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_inset", "value": 10, "unit": "mm", "min": 0, "max": 100, "description": "四角孔中心距相邻两边", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "center_x", "value": 40, "unit": "mm", "min": 0, "max": 500, "description": "凸台与中心孔的 X 中心坐标", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "center_y", "value": 30, "unit": "mm", "min": 0, "max": 500, "description": "凸台与中心孔的 Y 中心坐标", "source": "user", "confirmed": true, "criticality": "critical"}
+  ],
+  "constraints": [
+    {"id": "min_wall", "kind": "min_wall", "value": 1.0, "unit": "mm", "source": "ai_default", "confirmed": false}
+  ],
+  "features": [
+    {"id": "F1", "type": "box", "params": {"length": {"param": "length"}, "width": {"param": "width"}, "height": {"param": "base_thickness"}}},
+    {"id": "F2", "type": "box", "params": {"length": {"param": "boss_length"}, "width": {"param": "boss_width"}, "height": {"param": "boss_height"}}},
+    {"id": "F3", "type": "through_hole", "params": {"diameter": {"param": "bore_d"}}, "positions": {"kind": "explicit_xy", "points": [{"x": {"param": "center_x"}, "y": {"param": "center_y"}}]}},
+    {"id": "F4", "type": "through_hole", "params": {"diameter": {"param": "hole_d"}}, "positions": {"kind": "corners", "inset_param": "hole_inset"}}
+  ],
+  "assumptions": [
+    {"id": "A1", "text": "未指定最小壁厚要求，采用默认 min_wall=1.0 mm（次要默认约束，留痕不阻塞）", "source": "ai_default", "affects": ["min_wall"]},
+    {"id": "A2", "text": "PartSpec v1.0 无凸台特征：F2 用第二个 box 记录凸台尺寸，与 F1 沿 Z 叠放（总高 = base_thickness + boss_height）；凸台居中叠放在底板中心 (center_x, center_y)，四角孔与中心孔竖直贯穿", "source": "ai_default", "affects": ["F2", "boss_height"]}
+  ],
+  "open_questions": []
+}

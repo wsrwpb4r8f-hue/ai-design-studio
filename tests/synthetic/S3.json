@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0",
+  "part_type": "counterbored_plate",
+  "title": "沉孔+侧孔连接块（合成件 S3）",
+  "summary": "60×40×12 mm 方块；2 个 Ø5 通孔位于 (12,20)/(48,20)，上表面各带 Ø9 深 3 沉孔；1 个 Ø4 沿 Y 向通孔位于 x=30, z=8",
+  "parameters": [
+    {"name": "length", "value": 60, "unit": "mm", "min": 20, "max": 500, "description": "方块长 X", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "width", "value": 40, "unit": "mm", "min": 20, "max": 500, "description": "方块宽 Y", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "height", "value": 12, "unit": "mm", "min": 5, "max": 200, "description": "方块高 Z", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_d", "value": 5, "unit": "mm", "min": 1, "max": 30, "description": "竖直通孔直径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "cb_d", "value": 9, "unit": "mm", "min": 2, "max": 40, "description": "上表面沉孔直径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "cb_depth", "value": 3, "unit": "mm", "min": 0.5, "max": 50, "description": "沉孔深度（自上表面向下）", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_x1", "value": 12, "unit": "mm", "min": 0, "max": 500, "description": "第一个竖直孔 X 坐标", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_x2", "value": 48, "unit": "mm", "min": 0, "max": 500, "description": "第二个竖直孔 X 坐标", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "hole_y", "value": 20, "unit": "mm", "min": 0, "max": 500, "description": "两个竖直孔的 Y 坐标", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "side_hole_d", "value": 4, "unit": "mm", "min": 1, "max": 30, "description": "沿 Y 向侧孔直径", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "side_hole_x", "value": 30, "unit": "mm", "min": 0, "max": 500, "description": "侧孔轴线 X 坐标", "source": "user", "confirmed": true, "criticality": "critical"},
+    {"name": "side_hole_z", "value": 8, "unit": "mm", "min": 0, "max": 500, "description": "侧孔轴线 Z 坐标（explicit_xy 的 y 坐标平面为 (x,z)）", "source": "user", "confirmed": true, "criticality": "critical"}
+  ],
+  "constraints": [
+    {"id": "min_wall", "kind": "min_wall", "value": 1.0, "unit": "mm", "source": "ai_default", "confirmed": false}
+  ],
+  "features": [
+    {"id": "F1", "type": "box", "params": {"length": {"param": "length"}, "width": {"param": "width"}, "height": {"param": "height"}}},
+    {"id": "F2", "type": "counterbored_hole", "params": {"diameter": {"param": "hole_d"}, "counterbore_diameter": {"param": "cb_d"}, "counterbore_depth": {"param": "cb_depth"}}, "positions": {"kind": "explicit_xy", "points": [{"x": {"param": "hole_x1"}, "y": {"param": "hole_y"}}, {"x": {"param": "hole_x2"}, "y": {"param": "hole_y"}}]}},
+    {"id": "F3", "type": "through_hole", "params": {"diameter": {"param": "side_hole_d"}}, "axis": "y", "positions": {"kind": "explicit_xy", "points": [{"x": {"param": "side_hole_x"}, "y": {"param": "side_hole_z"}}]}}
+  ],
+  "assumptions": [
+    {"id": "A1", "text": "未指定最小壁厚要求，采用默认 min_wall=1.0 mm（次要默认约束，留痕不阻塞）", "source": "ai_default", "affects": ["min_wall"]},
+    {"id": "A2", "text": "沉孔位于上表面（+z 端面）；F3 沿 Y 向贯穿（axis=y），其 explicit_xy 点 (side_hole_x, side_hole_z) 在 (x,z) 坐标平面内，孔长等于方块宽度 width", "source": "ai_default", "affects": ["F2", "F3"]}
+  ],
+  "open_questions": []
+}
