@@ -26,6 +26,7 @@
     viewer: null,
     wireframe: false,
     busy: false,
+    drawing: { sessionId: null, mode: null, result: null, schema: null, answers: {}, answered: {} },
   };
 
   function $(id) {
@@ -730,6 +731,323 @@
     return "渲染器 " + b;
   }
 
+  // ------------------------------------------------------------------ drawing intake (工程图 -> 3D)
+  function base64ToArrayBuffer(b64) {
+    var bin = atob(b64);
+    var len = bin.length;
+    var bytes = new Uint8Array(len);
+    for (var i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes.buffer;
+  }
+
+  function setDrawingStatus(text, isErr) {
+    var node = $("drawing-status");
+    if (!node) return;
+    node.textContent = text || "";
+    node.classList.toggle("err", !!isErr);
+  }
+
+  var DRAWING_STATUS_MAP = {
+    ready: ["pass", "ready · 真 3D"],
+    ready_dryrun: ["pass", "ready（dry-run，未建沙箱）"],
+    needs_clarification: ["warn", "needs_clarification · 待澄清"],
+    safe_gate_blocked: ["fail", "safe_gate_blocked · 拒猜拦截"],
+    v2_contract_failed: ["fail", "v2_contract_failed"],
+    invalid_spec_v1: ["fail", "invalid_spec_v1"],
+    build_failed: ["fail", "build_failed"],
+    clarified_ready: ["pass", "clarified_ready · 真 3D"],
+    clarified_ready_dryrun: ["pass", "clarified_ready（dry-run）"],
+    incomplete: ["warn", "incomplete · 仍有未回答问题"],
+    rejected_by_mapper: ["fail", "rejected_by_mapper"],
+    invalid_spec: ["fail", "invalid_spec"],
+  };
+
+  function drawingStatusBadge(status) {
+    var m = DRAWING_STATUS_MAP[status] || ["mut", status || "—"];
+    return el("span", "badge " + m[0], m[1]);
+  }
+
+  function listBlock(title, items) {
+    var wrap = el("div", "muted small");
+    wrap.style.marginTop = "6px";
+    wrap.appendChild(el("b", null, title));
+    var ul = el("ul");
+    ul.style.margin = "4px 0 0 16px";
+    (items || []).forEach(function (it) {
+      ul.appendChild(el("li", null, typeof it === "string" ? it : JSON.stringify(it)));
+    });
+    wrap.appendChild(ul);
+    return wrap;
+  }
+
+  function drawingControlHtml(control) {
+    var box = el("div", "clarify-item");
+    box.style.marginTop = "8px";
+    var answered = !!state.drawing.answered[control.id];
+    var head = el("div", "row between");
+    head.appendChild(el("b", null, control.short_label || control.id));
+    head.appendChild(el("span", "badge " + (answered ? "pass" : "mut"), answered ? "已回答" : "未回答"));
+    box.appendChild(head);
+    var q = el("div", "muted small", control.verbatim_question || "");
+    box.appendChild(q);
+    var prev = state.drawing.answers[control.id];
+    var prefix = "drawing-ctl-" + control.id + "-";
+    if (control.kind === "choice") {
+      var sel = document.createElement("select");
+      sel.id = "drawing-ctl-" + control.id;
+      var opt0 = document.createElement("option");
+      opt0.value = "";
+      opt0.textContent = "— 请选择（未选择 = 不回答）—";
+      sel.appendChild(opt0);
+      (control.options || []).forEach(function (o) {
+        var op = document.createElement("option");
+        op.value = o.value;
+        op.textContent = o.label || o.value;
+        sel.appendChild(op);
+      });
+      var curChoice = typeof prev === "string" ? prev : (prev && prev.choice) || "";
+      sel.value = curChoice;
+      box.appendChild(sel);
+      (control.fields || []).forEach(function (f) {
+        var inp = document.createElement("input");
+        inp.type = "number";
+        inp.step = "any";
+        inp.id = prefix + f.name;
+        inp.placeholder = (f.label || f.name) + (f.unit ? " (" + f.unit + ")" : "");
+        if (prev && prev.fields && prev.fields[f.name] !== undefined) inp.value = prev.fields[f.name];
+        box.appendChild(el("div", "muted small", f.label || f.name));
+        box.appendChild(inp);
+      });
+    } else if (control.kind === "numbers") {
+      (control.fields || []).forEach(function (f) {
+        var inp = document.createElement("input");
+        inp.type = "number";
+        inp.step = "any";
+        inp.id = prefix + f.name;
+        inp.placeholder = (f.label || f.name) + (f.unit ? " (" + f.unit + ")" : "");
+        if (prev && prev[f.name] !== undefined) inp.value = prev[f.name];
+        box.appendChild(el("div", "muted small", f.label || f.name));
+        box.appendChild(inp);
+      });
+    } else if (control.kind === "confirm") {
+      var cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.id = "drawing-ctl-" + control.id;
+      cb.checked = prev === true;
+      var lab = document.createElement("label");
+      lab.className = "muted small";
+      lab.appendChild(cb);
+      lab.appendChild(document.createTextNode(" " + (control.confirm_label || "确认")));
+      box.appendChild(lab);
+    }
+    return box;
+  }
+
+  function collectDrawingAnswers() {
+    var schema = state.drawing.schema;
+    var answers = {};
+    if (!schema) return answers;
+    (schema.controls || []).forEach(function (c) {
+      if (c.kind === "choice") {
+        var sel = document.getElementById("drawing-ctl-" + c.id);
+        var val = sel ? sel.value : "";
+        if (!val) return;
+        var opt = (c.options || []).filter(function (o) { return o.value === val; })[0];
+        if (opt && opt.requires_fields) {
+          var fvals = {};
+          var ok = true;
+          (c.fields || []).forEach(function (f) {
+            var inp = document.getElementById("drawing-ctl-" + c.id + "-" + f.name);
+            var n = inp && inp.value !== "" ? Number(inp.value) : NaN;
+            if (!isFinite(n)) ok = false;
+            else fvals[f.name] = n;
+          });
+          if (!ok) return;
+          answers[c.id] = { choice: val, fields: fvals };
+        } else {
+          answers[c.id] = val;
+        }
+      } else if (c.kind === "numbers") {
+        var obj = {};
+        var all = true;
+        (c.fields || []).forEach(function (f) {
+          var inp = document.getElementById("drawing-ctl-" + c.id + "-" + f.name);
+          var n = inp && inp.value !== "" ? Number(inp.value) : NaN;
+          if (!isFinite(n)) all = false;
+          else obj[f.name] = n;
+        });
+        if (all) answers[c.id] = obj;
+      } else if (c.kind === "confirm") {
+        var cb = document.getElementById("drawing-ctl-" + c.id);
+        if (cb && cb.checked) answers[c.id] = true;
+      }
+    });
+    return answers;
+  }
+
+  function renderDrawingResult() {
+    var box = $("drawing-result");
+    if (!box) return;
+    clear(box);
+    var r = state.drawing.result;
+    if (!r) return;
+
+    var head = el("div", "row gap6 wrap");
+    head.appendChild(drawingStatusBadge(r.status));
+    head.appendChild(el("span", "badge mut", (r.mode || "?") + " · " + (r.source || "")));
+    if (r.image_id) head.appendChild(el("span", "badge mut", r.image_id));
+    head.appendChild(el("span", "badge mut", r.live_vlm_call ? "live VLM 已调用" : "零 LLM/VLM 外呼"));
+    box.appendChild(head);
+
+    if (r.safe_gate && r.safe_gate.triggered) {
+      var sg = el("div", "muted small");
+      sg.style.marginTop = "6px";
+      sg.appendChild(el("b", null, "safe_gate 拒猜拦截 — 未进入 drawing_to_spec / 建模 / 沙箱，无 spec_v1、无 3D"));
+      box.appendChild(sg);
+      box.appendChild(listBlock("拦截原因：", r.safe_gate.reasons || []));
+      if (r.safe_gate.notes) box.appendChild(el("div", "muted small", "原始说明：" + r.safe_gate.notes));
+      if ((r.open_questions || []).length) box.appendChild(listBlock("原始 open_questions（逐字）：", r.open_questions));
+    }
+
+    if (r.clarification && state.drawing.schema && r.status !== "clarified_ready" && r.status !== "ready") {
+      box.appendChild(listBlock("open_questions（逐字，共 " + (r.open_questions || []).length + " 条；全部回答后才会构建）：", r.open_questions || []));
+      (state.drawing.schema.controls || []).forEach(function (c) { box.appendChild(drawingControlHtml(c)); });
+      var btn = el("button", "primary", "提交澄清并构建");
+      btn.type = "button";
+      btn.style.marginTop = "8px";
+      btn.addEventListener("click", onDrawingClarify);
+      box.appendChild(btn);
+    } else if (r.status === "incomplete" || (r.remaining_count && r.remaining_count > 0)) {
+      box.appendChild(listBlock("仍缺 " + r.remaining_count + " 条 open_questions 的回答（ready=false，无 3D）：", r.open_questions || []));
+      if (state.drawing.schema) {
+        (state.drawing.schema.controls || []).forEach(function (c) { box.appendChild(drawingControlHtml(c)); });
+        var btn2 = el("button", "primary", "提交澄清并构建");
+        btn2.type = "button";
+        btn2.style.marginTop = "8px";
+        btn2.addEventListener("click", onDrawingClarify);
+        box.appendChild(btn2);
+      }
+    }
+
+    var rows = r.parameters || (r.spec_v2 && r.spec_v2.parameters) || [];
+    if (rows.length) {
+      var pt = el("table", "checks-table");
+      var th = document.createElement("tr");
+      ["参数", "值", "来源"].forEach(function (t) { th.appendChild(el("th", null, t)); });
+      pt.appendChild(th);
+      rows.forEach(function (p) {
+        var tr = document.createElement("tr");
+        tr.appendChild(el("td", null, p.name));
+        tr.appendChild(el("td", null, fmtNum(p.value) + " " + (p.unit || "")));
+        var prov = p.provenance_label || p.provenance || p.source || "";
+        tr.appendChild(el("td", null, prov));
+        pt.appendChild(tr);
+      });
+      box.appendChild(pt);
+    }
+
+    if (r.build) {
+      var b = r.build;
+      var line = el("div", "muted small");
+      line.style.marginTop = "6px";
+      line.textContent =
+        "validate_spec=" + (b.validate_spec_ok ? "PASS" : "FAIL") +
+        " · build_pass=" + (b.build_pass ? "PASS" : (b.dry_run ? "dry-run" : "FAIL")) +
+        " · gates=" + JSON.stringify(b.gates || {}) +
+        (b.bbox_mm ? " · bbox=" + b.bbox_mm.map(fmtNum).join("×") + " mm" : "") +
+        (b.volume_mm3 !== null && b.volume_mm3 !== undefined ? " · volume=" + fmtNum(b.volume_mm3) + " mm³" : "") +
+        (b.solid_count !== null && b.solid_count !== undefined ? " · solid_count=" + b.solid_count : "");
+      box.appendChild(line);
+    }
+    if (r.stages) {
+      var st = el("div", "muted small");
+      st.style.marginTop = "4px";
+      st.textContent = "stages: " + JSON.stringify(r.stages);
+      box.appendChild(st);
+    }
+
+    if (r.stl_base64) {
+      try {
+        var info = state.viewer.loadStl(base64ToArrayBuffer(r.stl_base64));
+        $("viewport-empty").classList.add("hidden");
+        $("viewer-title").textContent = "3D 预览 — 工程图 " + (r.image_id || "") + (r.build && r.build.bbox_mm ? " · bbox " + r.build.bbox_mm.map(fmtNum).join(" × ") + " mm" : "");
+        $("viewport-stats").textContent = "三角面 " + info.triangles + " · bbox " + info.bbox.map(fmtNum).join(" × ") + " mm";
+        if (state.viewer.render) state.viewer.render();
+      } catch (e) {
+        setDrawingStatus("STL 预览加载失败: " + e.message, true);
+      }
+    }
+  }
+
+  async function onDrawingExtract(ev) {
+    if (ev) ev.preventDefault();
+    var fileInput = $("drawing-file");
+    var file = fileInput && fileInput.files && fileInput.files[0];
+    if (!file) {
+      setDrawingStatus("请先选择一张工程图（PNG/JPEG/WebP）", true);
+      return;
+    }
+    var mode = $("drawing-mode").value || "replay";
+    var fd = new FormData();
+    fd.append("file", file, file.name);
+    fd.append("mode", mode);
+    if (mode === "mock") {
+      var mockText = ($("drawing-mock-prediction").value || "").trim();
+      if (!mockText) {
+        setDrawingStatus("mock 模式需要粘贴 mock_prediction JSON", true);
+        return;
+      }
+      fd.append("mock_prediction", mockText);
+    }
+    setDrawingStatus("上传中… 适配器=" + mode + "（replay/mock 零外呼）", false);
+    try {
+      var res = await fetch("/api/v2/drawing/extract", { method: "POST", body: fd });
+      var data = await res.json().catch(function () { return null; });
+      if (!res.ok) {
+        var em = (data && data.error && data.error.message) || ("HTTP " + res.status);
+        setDrawingStatus("提取失败: " + em, true);
+        return;
+      }
+      state.drawing.sessionId = data.session_id;
+      state.drawing.mode = data.mode;
+      state.drawing.result = data;
+      state.drawing.answers = {};
+      state.drawing.answered = {};
+      state.drawing.schema = data.clarification && data.clarification.schema ? data.clarification.schema : null;
+      setDrawingStatus("完成：" + (data.status || "") + " · image_id=" + (data.image_id || ""), false);
+      renderDrawingResult();
+    } catch (err) {
+      setDrawingStatus("提取失败: " + err.message, true);
+    }
+  }
+
+  async function onDrawingClarify() {
+    if (!state.drawing.sessionId || !state.drawing.schema) return;
+    var answers = collectDrawingAnswers();
+    state.drawing.answers = answers;
+    setDrawingStatus("提交澄清（已回答 " + Object.keys(answers).length + " / " + (state.drawing.schema.controls || []).length + " 条）…", false);
+    try {
+      var res = await fetch("/api/v2/drawing/clarify", jsonPost({
+        session_id: state.drawing.sessionId,
+        answers: answers,
+      }));
+      var data = await res.json().catch(function () { return null; });
+      if (!res.ok) {
+        var em = (data && data.error && data.error.message) || ("HTTP " + res.status);
+        setDrawingStatus("澄清失败: " + em, true);
+        return;
+      }
+      var answered = {};
+      (data.answered_control_ids || []).forEach(function (cid) { answered[cid] = true; });
+      state.drawing.answered = answered;
+      state.drawing.result = data;
+      setDrawingStatus("澄清结果：" + (data.status || "") + " · ready=" + (data.ready ? "true" : "false"), false);
+      renderDrawingResult();
+    } catch (err) {
+      setDrawingStatus("澄清失败: " + err.message, true);
+    }
+  }
+
   // ------------------------------------------------------------------ render all
   function renderAll() {
     renderVersionList();
@@ -761,6 +1079,15 @@
         setRunStatus("新建项目失败: " + err.message, true);
       }
     });
+    var drawingForm = $("drawing-form");
+    if (drawingForm) drawingForm.addEventListener("submit", onDrawingExtract);
+    var drawingMode = $("drawing-mode");
+    if (drawingMode) {
+      drawingMode.addEventListener("change", function () {
+        var mockBox = $("drawing-mock-prediction");
+        if (mockBox) mockBox.classList.toggle("hidden", drawingMode.value !== "mock");
+      });
+    }
     $("btn-generate").addEventListener("click", onGenerate);
     $("btn-confirm").addEventListener("click", onConfirm);
     $("btn-apply-params").addEventListener("click", onApplyParams);

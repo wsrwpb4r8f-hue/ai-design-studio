@@ -12,6 +12,10 @@
   POST /api/projects/{pid}/params                           0-LLM 改参重算（非法值进沙箱前 400）
   GET  /api/projects/{pid}/versions/{v}/artifacts/{kind}    白名单产物下载：step/stl/measure/check/repair_log/spec/script/meta
   GET  /api/approvals                                       只读查看待批红线请求（data/audit/approvals.jsonl）
+  GET  /api/v2/drawing/contract                             工程图管线契约（默认 replay 零外呼；live 默认关闭）
+  POST /api/v2/drawing/extract                              上传工程图 → 适配器 → v2 校验 → safe_gate → drawing_to_spec → 3D/澄清
+  POST /api/v2/drawing/clarify                              澄清答复 → apply_answers → 真 build123d 3D
+  GET  /api/v2/drawing/sessions/{session_id}                读取工程图会话最新结果
 
 安全约束：
   * 默认只绑 ``127.0.0.1``（``ais serve --host`` 可改，但默认不对外暴露）。
@@ -36,6 +40,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ais import __version__
+from ais.api_drawing import DrawingSessionStore, build_drawing_router
 from ais.config import Settings, load_settings
 from ais.engines.build123d_adapter import ENGINE_AVAILABLE, ENGINE_VERSION
 from ais.llm.client import LLMClient, LLMConfig
@@ -48,6 +53,7 @@ from ais.pipeline import (
     LLMBudgetExceeded,
     SingleAgentOrchestrator,
 )
+from ais.pipeline.drawing_intake import DrawingIntakeAdapter
 from ais.sandbox import SandboxConfig, get_backend
 from ais.spec import SpecEditError
 from ais.spec.schema import validator_backend
@@ -112,8 +118,15 @@ def create_app(
     client: LLMClient | None = None,
     llm_config: LLMConfig | None = None,
     sandbox_config: SandboxConfig | None = None,
+    enable_live_vlm: bool = False,
+    drawing_adapter: DrawingIntakeAdapter | None = None,
 ) -> FastAPI:
-    """Build the FastAPI app. All collaborators can be injected (tests use a MockLLM client)."""
+    """Build the FastAPI app. All collaborators can be injected (tests use a MockLLM client).
+
+    ``enable_live_vlm`` is the explicit server-side opt-in for the drawing
+    pipeline's live VLM mode (default False: replay/mock only, zero external
+    calls; mode=live fails closed without it).
+    """
     settings = settings or load_settings()
     if data_dir is not None:
         settings.data_dir = Path(data_dir)
@@ -137,6 +150,12 @@ def create_app(
     app.state.store = store
     app.state.client = client
     app.state.sandbox_config = sb_cfg
+    app.state.drawing_enable_live_vlm = bool(enable_live_vlm)
+    app.state.drawing_adapter = drawing_adapter or DrawingIntakeAdapter(
+        enable_live_vlm=bool(enable_live_vlm)
+    )
+    app.state.drawing_store = DrawingSessionStore()
+    app.include_router(build_drawing_router())
 
     def make_orchestrator() -> SingleAgentOrchestrator:
         return SingleAgentOrchestrator(

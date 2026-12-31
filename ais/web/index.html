@@ -61,6 +61,22 @@
 
     <!-- 右栏：设计输入 / 追问 / 动态参数面板 / 自检 / repair_log -->
     <aside class="panel right">
+      <section class="block" id="drawing-intake">
+        <h2>工程图 → 3D <span class="muted small">PNG · replay/mock 零外呼</span></h2>
+        <p class="muted small">上传工程图 → 适配器（默认 replay 回放夹具，零 LLM/VLM 外呼）→ PartSpec v2 合同校验 → safe_gate 拒猜拦截 → drawing_to_spec → 互动澄清 → validate_spec → build123d 0.15 沙箱真 3D。</p>
+        <form id="drawing-form" class="row gap6 wrap">
+          <input id="drawing-file" type="file" accept="image/png,image/jpeg,image/webp" />
+          <select id="drawing-mode" title="提取模式">
+            <option value="replay">replay（回放夹具 · 零外呼）</option>
+            <option value="mock">mock（契约测试）</option>
+          </select>
+          <button id="btn-drawing-extract" class="primary" type="submit">上传并提取</button>
+        </form>
+        <textarea id="drawing-mock-prediction" rows="3" class="hidden" placeholder="mock 模式：粘贴 mock_prediction JSON（夹具 prediction record 或 PartSpec v2）"></textarea>
+        <div id="drawing-status" class="status-line"></div>
+        <div id="drawing-result"></div>
+      </section>
+
       <section class="block">
         <h2>文字设计输入</h2>
         <textarea id="design-text" rows="4" placeholder="描述零件，例如：100×60×8 安装板，四角 4×Ø6 通孔（孔心距边 10），四角 R5 圆角"></textarea>
