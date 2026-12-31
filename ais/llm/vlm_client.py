@@ -59,6 +59,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -100,8 +101,12 @@ __all__ = [
     "VLM_PROMPT_VERSION",
     "VLM_PROMPT_VERSION_V2_V2",
     "VLM_PROMPT_VERSION_V2_V3",
+    "VLM_PROMPT_VERSION_V2_V4",
     "VLM_SYSTEM_INSTRUCTION_V2_V2",
     "VLM_SYSTEM_INSTRUCTION_V2_V3",
+    "VLM_SYSTEM_INSTRUCTION_V2_V4",
+    "VLMSemanticFinding",
+    "VLMSemanticReport",
     "VLMConfig",
     "VLMConfigError",
     "VLMContentBlockedError",
@@ -120,6 +125,7 @@ __all__ = [
     "build_vlm_client",
     "build_vlm_repair_messages",
     "check_vlm_output",
+    "check_vlm_semantics",
     "classify_http_status",
     "run_vlm_with_one_repair",
     "sniff_image_magic",
@@ -414,6 +420,24 @@ VLM_SYSTEM_INSTRUCTION_V2_V3 = """你是工程图/产品照片转 CAD 规格的�
 - S15 对齐规则：因为视觉模型无权确认（confirmed 恒 false），每一个 criticality="critical" 的 parameters[] 项都必须在 open_questions 中配一条 {"target_kind":"parameter","target_id":"<name>","blocking":true,"status":"open"}。
 
 只返回一个合法 JSON 对象，不要任何多余文字。"""
+
+#: Prompt 版本 v2-v4（Pachat #402 批准，2027-01-01）：v2-v3 正文原样保留，仅在末尾
+#: 「只返回一个合法 JSON」之前插入 R-V5（结构尺寸不得静默省略）逐字段落。
+#: v2-v3 / v2-v2 / 原始常量全部保持不变（旧 prompt 哈希锁不动）。
+VLM_PROMPT_VERSION_V2_V4 = "vlm-part-spec-v2-v4"
+_VLM_R_V5_PARAGRAPH = 'R-V5 (No silent omission of structural dimensions): Any structural dimension read in evidence[].note or listed in parameters[] (e.g. wall_thickness, fin_spacing, fin_thickness, base_thickness, rib_thickness, pocket_depth) MUST either be modeled in features[] using only the allowed feature types above, or be declared in a blocking open_question (blocking=true, status="open") whose question text starts with "unmodeled_structural_dimension:" and names the dimension. Do NOT invent a new feature type to satisfy this rule. NEVER downgrade such a dimension to a cosmetic detail or skip it in assumptions[]. A routine reading-confirmation question does not count as this declaration.'
+VLM_SYSTEM_INSTRUCTION_V2_V4 = VLM_SYSTEM_INSTRUCTION_V2_V3.replace(
+    "（Prompt 版本 vlm-part-spec-v2-v3）",
+    "（Prompt 版本 vlm-part-spec-v2-v4）",
+    1,
+).replace(
+    "\n只返回一个合法 JSON 对象，不要任何多余文字。",
+    "\n" + _VLM_R_V5_PARAGRAPH + "\n\n只返回一个合法 JSON 对象，不要任何多余文字。",
+    1,
+)
+assert VLM_SYSTEM_INSTRUCTION_V2_V4 != VLM_SYSTEM_INSTRUCTION_V2_V3
+assert _VLM_R_V5_PARAGRAPH in VLM_SYSTEM_INSTRUCTION_V2_V4
+assert VLM_SYSTEM_INSTRUCTION_V2_V4.count("R-V5 (No silent omission") == 1
 
 #: ⚠️ EXPERIMENTAL / 默认不使用（Pachat #394 修正 1，2027-01-01）：
 #: 常量保留不删，但**主线不走 responseSchema**。
@@ -1500,6 +1524,363 @@ def check_vlm_output(
 
 
 # ---------------------------------------------------------------------------
+# VLM semantic gate（R-V5：结构尺寸不得静默省略；Pachat #402 修正 1/3）
+# ---------------------------------------------------------------------------
+#: 只有以该前缀开头的 blocking + status="open" open_question 才算「已声明未建模」。
+#: 常规 S15 读数确认问题（"请确认...是否准确"）绝不算覆盖（Pachat #402 修正 1）。
+_UNMODELED_STRUCTURAL_PREFIX = "unmodeled_structural_dimension:"
+#: Check A 的结构尺寸关键词：参数名（小写）含任一即判 blocking，否则 warning。
+_STRUCTURAL_PARAM_KEYWORDS: tuple[str, ...] = (
+    "wall",
+    "thick",
+    "fin",
+    "rib",
+    "base",
+    "pocket",
+    "slot",
+    "groove",
+    "depth",
+    "chamfer",
+    "fillet",
+    "shell",
+    "boss",
+    "pitch",
+    "spacing",
+)
+#: Check B 的保守中文结构关键词（只认这些明确词，不把普通「厚度」「间距」误判）。
+_CHECK_B_KEYWORDS: tuple[str, ...] = (
+    "片间距",
+    "片厚",
+    "壁厚",
+    "底板厚",
+    "肋厚",
+    "槽深",
+    "凹槽",
+    "倒角",
+)
+_CHECK_B_CN_RE = re.compile(
+    r"(?P<kw>"
+    + "|".join(
+        ("底板厚[度]?" if kw == "底板厚" else re.escape(kw)) for kw in _CHECK_B_KEYWORDS
+    )
+    + r")[^\d\n]{0,12}?(?P<val>\d+(?:\.\d+)?)"
+)
+_CHECK_B_SYMBOL_RE = re.compile(r"(?:Ø|Φ|R|M)\s*(?P<val>\d+(?:\.\d+)?)")
+_CHECK_B_MM_RE = re.compile(r"(?P<val>\d+(?:\.\d+)?)\s*mm", re.IGNORECASE)
+_NUMBER_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?")
+_SEMANTIC_VALUE_TOL = 1e-3
+
+
+@dataclass(frozen=True)
+class VLMSemanticFinding:
+    """一条语义门禁发现（R-V5 semantic gate）。"""
+
+    code: str
+    severity: str  # "blocking" | "warning"
+    location: str
+    detail: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "severity": self.severity,
+            "location": self.location,
+            "detail": self.detail,
+        }
+
+    def to_repair_line(self) -> str:
+        """修复回喂中逐字携带的一行（code/location/detail 原样）。"""
+        return f"[{self.severity}] {self.code} @ {self.location}: {self.detail}"
+
+
+@dataclass(frozen=True)
+class VLMSemanticReport:
+    """语义门禁结果（frozen）。``ok`` 由 ``blocking_count == 0`` 决定。"""
+
+    ok: bool
+    findings: tuple[VLMSemanticFinding, ...] = ()
+    referenced_params: tuple[str, ...] = ()
+    blocking_count: int = 0
+    warning_count: int = 0
+
+    @property
+    def blocking_findings(self) -> tuple[VLMSemanticFinding, ...]:
+        return tuple(f for f in self.findings if f.severity == "blocking")
+
+    @property
+    def warning_findings(self) -> tuple[VLMSemanticFinding, ...]:
+        return tuple(f for f in self.findings if f.severity == "warning")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "findings": [f.to_dict() for f in self.findings],
+            "referenced_params": list(self.referenced_params),
+            "blocking_count": self.blocking_count,
+            "warning_count": self.warning_count,
+        }
+
+
+def _is_unmodeled_structural_declaration(q: Any) -> bool:
+    """True 仅当 blocking is True、status == "open" 且 question 以声明前缀开头。
+
+    常规 S15 确认问题（blocking=true, status="open", question="请确认...是否准确"）
+    绝不满足 —— 这是 Pachat #402 修正 1 的硬口径。
+    """
+    if not isinstance(q, Mapping):
+        return False
+    if q.get("blocking") is not True or q.get("status") != "open":
+        return False
+    question = q.get("question")
+    return isinstance(question, str) and question.lstrip().startswith(
+        _UNMODELED_STRUCTURAL_PREFIX
+    )
+
+
+def _unmodeled_declarations(spec: Mapping[str, Any]) -> list[dict[str, Any]]:
+    oqs = spec.get("open_questions")
+    if not isinstance(oqs, list):
+        return []
+    return [dict(q) for q in oqs if _is_unmodeled_structural_declaration(q)]
+
+
+def _declaration_mentions_param_name(decls: Sequence[Mapping[str, Any]], name: str) -> bool:
+    pattern = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])")
+    for q in decls:
+        if q.get("target_id") == name:
+            return True
+        if pattern.search(str(q.get("question", ""))):
+            return True
+    return False
+
+
+def _declaration_mentions_keyword(decls: Sequence[Mapping[str, Any]], keyword: str | None) -> bool:
+    if not keyword:
+        return False
+    for q in decls:
+        text = str(q.get("question", ""))
+        if keyword in text:
+            return True
+        if keyword.startswith("底板厚") and "底板厚" in text:
+            return True
+    return False
+
+
+def _declaration_mentions_value(decls: Sequence[Mapping[str, Any]], value: float) -> bool:
+    for q in decls:
+        text = f"{q.get('question', '')} {q.get('target_id', '')}"
+        for tok in _NUMBER_TOKEN_RE.findall(text):
+            try:
+                n = float(tok)
+            except ValueError:  # pragma: no cover - regex only yields numeric tokens
+                continue
+            if abs(n - value) <= _SEMANTIC_VALUE_TOL:
+                return True
+    return False
+
+
+def _collect_referenced_params(spec: Mapping[str, Any]) -> set[str]:
+    """递归收集 features[].params / features[].positions / constraints[] 的参数引用。
+
+    覆盖 ``{"param": "<name>"}`` 字典与所有 ``*_param`` 字符串字段（含
+    ``inset_param`` / ``pcd_param`` / ``start_angle_param`` / ``pitch_param`` /
+    ``left_param`` / ``right_param`` / ``target_param`` 等），以及字符串值的
+    ``param`` / ``params`` 键；因此 ``hole_inset`` / ``pcd`` / ``start_angle`` 等
+    经 positions 引用的参数不会被误报。
+    """
+    refs: set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, Mapping):
+            for key, val in node.items():
+                if isinstance(val, str):
+                    if key in ("param", "params") or str(key).endswith("_param"):
+                        refs.add(val)
+                elif isinstance(val, (Mapping, list, tuple)):
+                    _walk(val)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                _walk(item)
+
+    features = spec.get("features")
+    if isinstance(features, list):
+        for ft in features:
+            if isinstance(ft, Mapping):
+                _walk(ft.get("params"))
+                _walk(ft.get("positions"))
+    constraints = spec.get("constraints")
+    if isinstance(constraints, list):
+        _walk(constraints)
+    return refs
+
+
+def check_vlm_semantics(spec: dict) -> VLMSemanticReport:
+    """VLM 输出语义门禁（R-V5，纯函数、不联网；Pachat #402 修正 1/3）。
+
+    **Check A — ``unreferenced_structural_param``**
+      对 ``parameters[]`` 中每个参数：若其 name 未被 features[].params /
+      features[].positions / constraints[] 引用，且未被一条
+      ``unmodeled_structural_dimension:`` 开头的 blocking+open open_question
+      覆盖（target_id == name 或 question 文本点名该参数），则报发现：
+      name 含结构关键词（wall/thick/fin/rib/base/pocket/slot/groove/depth/
+      chamfer/fillet/shell/boss/pitch/spacing）→ ``severity="blocking"``；
+      否则（如 ``total_length``）→ ``severity="warning"``。
+
+    **Check B — ``evidence_dimension_missing_param``**
+      用保守正则扫描 ``evidence[].note`` 的结构尺寸读数：
+        * 中文结构关键词（片间距/片厚/壁厚/底板厚[度]/肋厚/槽深/凹槽/倒角）+ 数字；
+        * 直径/半径/螺纹符号 ``Ø|Φ|R|M`` + 数字；
+        * ``<数字> mm``。
+      若该数值未被任何 ``parameters[].value`` 命中（tol 1e-3），且未被一条
+      ``unmodeled_structural_dimension:`` blocking open_question 声明（question
+      文本含对应关键词或含该数值），则报发现：中文结构关键词命中的 →
+      ``severity="blocking"``；仅符号/单位命中的普通数值读数 → ``severity="warning"``。
+
+    ⚠️ **Check B 的已知限制（Pachat #402 修正 3 明确记录）**：
+      Check B 只按数值比对 ``parameters[].value``。如果另一个不相关的参数恰好
+      取了同一个数值（例如 note 写「片间距 12」而某个无关参数 value 也正好是 12），
+      该读数会被巧合放行（假阴性）。这是保守设计换取低误报的已知取舍 —— 真正
+      的结构语义覆盖仍依赖 Check A + R-V5 提示词 + 人工确认；不得把 Check B
+      当作万无一失的完备证明。
+    """
+    if not isinstance(spec, Mapping):
+        finding = VLMSemanticFinding(
+            code="invalid_spec",
+            severity="blocking",
+            location="$",
+            detail="VLM spec is not a JSON object; semantic gate fails closed.",
+        )
+        return VLMSemanticReport(
+            ok=False,
+            findings=(finding,),
+            referenced_params=(),
+            blocking_count=1,
+            warning_count=0,
+        )
+
+    referenced = _collect_referenced_params(spec)
+    decls = _unmodeled_declarations(spec)
+    findings: list[VLMSemanticFinding] = []
+
+    raw_params = spec.get("parameters")
+    params_list: list[Mapping[str, Any]] = (
+        [p for p in raw_params if isinstance(p, Mapping)]
+        if isinstance(raw_params, list)
+        else []
+    )
+    param_values: list[float] = [
+        float(p["value"]) for p in params_list if _is_number(p.get("value"))
+    ]
+
+    def _value_matches_any_param(val: float) -> bool:
+        return any(abs(val - pv) <= _SEMANTIC_VALUE_TOL for pv in param_values)
+
+    # ---- Check A: parameters[] 未引用（且未声明）的结构尺寸 ----
+    for p in params_list:
+        name = p.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        if name in referenced:
+            continue
+        if _declaration_mentions_param_name(decls, name):
+            continue
+        lower = name.lower()
+        is_structural = any(k in lower for k in _STRUCTURAL_PARAM_KEYWORDS)
+        severity = "blocking" if is_structural else "warning"
+        findings.append(
+            VLMSemanticFinding(
+                code="unreferenced_structural_param",
+                severity=severity,
+                location=f"parameters[{name}]",
+                detail=(
+                    f"parameter '{name}' (value={p.get('value')!r}) is neither referenced by "
+                    "any features[].params / features[].positions / constraints[] reference "
+                    "nor declared in an unmodeled_structural_dimension: blocking open_question"
+                    + (" (structural keyword in parameter name)" if is_structural else "")
+                ),
+            )
+        )
+
+    # ---- Check B: evidence[].note 读到的结构尺寸未进 parameters[] / 未声明 ----
+    evidence = spec.get("evidence")
+    evidence_list = evidence if isinstance(evidence, list) else []
+    seen_readings: set[tuple[str, str, float]] = set()
+    for idx, ev in enumerate(evidence_list):
+        if not isinstance(ev, Mapping):
+            continue
+        note = ev.get("note")
+        if not isinstance(note, str) or not note.strip():
+            continue
+        eid = str(ev.get("id") or idx)
+        location = f"evidence[{eid}].note"
+
+        for m in _CHECK_B_CN_RE.finditer(note):
+            kw = m.group("kw")
+            val_tok = m.group("val")
+            val = float(val_tok)
+            if _value_matches_any_param(val):
+                continue
+            if _declaration_mentions_keyword(decls, kw) or _declaration_mentions_value(
+                decls, val
+            ):
+                continue
+            dedupe_key = ("cn", kw, val)
+            if dedupe_key in seen_readings:
+                continue
+            seen_readings.add(dedupe_key)
+            findings.append(
+                VLMSemanticFinding(
+                    code="evidence_dimension_missing_param",
+                    severity="blocking",
+                    location=location,
+                    detail=(
+                        f"evidence note reads structural dimension keyword '{kw}' with value "
+                        f"{val_tok} but no parameters[].value matches it (tol "
+                        f"{_SEMANTIC_VALUE_TOL:g}) and no unmodeled_structural_dimension: "
+                        "blocking open_question declares it"
+                    ),
+                )
+            )
+
+        for regex, kind in ((_CHECK_B_SYMBOL_RE, "symbol"), (_CHECK_B_MM_RE, "mm")):
+            for m in regex.finditer(note):
+                val_tok = m.group("val")
+                val = float(val_tok)
+                if _value_matches_any_param(val):
+                    continue
+                if _declaration_mentions_value(decls, val):
+                    continue
+                reading = m.group(0).strip()
+                dedupe_key = (kind, reading, val)
+                if dedupe_key in seen_readings:
+                    continue
+                seen_readings.add(dedupe_key)
+                findings.append(
+                    VLMSemanticFinding(
+                        code="evidence_dimension_missing_param",
+                        severity="warning",
+                        location=location,
+                        detail=(
+                            f"evidence note reads numeric dimension '{reading}' (value {val}) "
+                            f"but no parameters[].value matches it (tol {_SEMANTIC_VALUE_TOL:g}) "
+                            "and no unmodeled_structural_dimension: blocking open_question "
+                            "declares it"
+                        ),
+                    )
+                )
+
+    blocking_count = sum(1 for f in findings if f.severity == "blocking")
+    warning_count = sum(1 for f in findings if f.severity == "warning")
+    return VLMSemanticReport(
+        ok=(blocking_count == 0),
+        findings=tuple(findings),
+        referenced_params=tuple(sorted(referenced)),
+        blocking_count=blocking_count,
+        warning_count=warning_count,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Result
 # ---------------------------------------------------------------------------
 @dataclass
@@ -1627,12 +2008,16 @@ def build_vlm_repair_messages(
     image_payload: Any = None,
     image_bytes: bytes | None = None,
     image_url: str | None = None,
+    semantic_findings: Sequence[str] | None = None,
+    system_instruction: str | None = None,
 ) -> dict[str, Any]:
-    """构建唯一一轮修复回喂的 messages payload（Correction 1）。
+    """构建唯一一轮修复回喂的 messages payload（Correction 1 + #402 单预算合并）。
 
-    - ``system`` / ``messages[0].content`` 逐字使用 ``VLM_SYSTEM_INSTRUCTION_V2_V3``；
-    - user turn 逐字包含上一轮原始输出 ``prev_output``、``contract_violations``、``errors``
-      与三条修复约束；
+    - ``system`` / ``messages[0].content`` 默认逐字使用 ``VLM_SYSTEM_INSTRUCTION_V2_V3``
+      （向后兼容既有测试）；调用方可传 ``system_instruction=VLM_SYSTEM_INSTRUCTION_V2_V4``
+      走带 R-V5 的新提示词；
+    - user turn 逐字包含上一轮原始输出 ``prev_output``、``contract_violations``、``errors``、
+      ``semantic_findings``（语义 blocking 发现逐字携带；仅在非空时出现该节）与三条修复约束；
     - 同样的图片引用（``image_id`` + ``image_payload``/``image_bytes``/``image_url``）
       放进返回 payload，live caller 必须把同一张图重新发给模型（缺参数/缺图无法诚实修复）。
     """
@@ -1641,19 +2026,31 @@ def build_vlm_repair_messages(
     prev_text = prev_output if isinstance(prev_output, str) else str(prev_output)
     violations = [str(v) for v in (contract_violations or ())]
     errs = [str(e) for e in (errors or ())]
+    sem_lines = [str(s) for s in (semantic_findings or ())]
+    sys_instr = system_instruction or VLM_SYSTEM_INSTRUCTION_V2_V3
 
     def _bullets(items: Sequence[str]) -> str:
         if not items:
             return "(none)"
         return "\n".join(f"- {it}" for it in items)
 
-    user_text = (
+    user_parts: list[str] = [
         f"【上一轮原始输出 prev_output（原样回喂，image_id={image_id}）】\n"
-        f"{prev_text}\n\n"
+        f"{prev_text}\n\n",
         "【上一轮合同违规 contract_violations】\n"
-        f"{_bullets(violations)}\n\n"
+        f"{_bullets(violations)}\n\n",
         "【上一轮校验错误 errors】\n"
-        f"{_bullets(errs)}\n\n"
+        f"{_bullets(errs)}\n\n",
+    ]
+    if sem_lines:
+        user_parts.append(
+            "【上一轮语义门禁阻塞项 semantic_blocking_findings（逐条照做：要么在 features[] "
+            "用允许的既有特征类型建模，要么新增一条 blocking=true、status=\"open\" 且 question "
+            "以 \"unmodeled_structural_dimension:\" 开头并点名该尺寸的 open_question；"
+            "严禁发明新特征类型或降级为外观细节）】\n"
+            f"{_bullets(sem_lines)}\n\n"
+        )
+    user_parts.append(
         "【三条修复约束（必须全部照做）】\n"
         + "\n".join(_REPAIR_CONSTRAINTS)
         + "\n\n"
@@ -1661,9 +2058,10 @@ def build_vlm_repair_messages(
         "只修正上面列出的违规/错误后输出一个完整、合法的 PartSpec v2 JSON 对象；"
         "只返回 JSON，不要 Markdown 代码围栏或任何解释文字。"
     )
+    user_text = "".join(user_parts)
     image_ref = _image_reference_payload(image_id, image_payload, image_bytes, image_url)
     return {
-        "system": VLM_SYSTEM_INSTRUCTION_V2_V3,
+        "system": sys_instr,
         "image_id": image_id,
         "image": image_ref,
         "image_payload": image_payload,
@@ -1672,9 +2070,10 @@ def build_vlm_repair_messages(
         "prev_output": prev_text,
         "contract_violations": violations,
         "errors": errs,
+        "semantic_findings": sem_lines,
         "constraints": list(_REPAIR_CONSTRAINTS),
         "messages": [
-            {"role": "system", "content": VLM_SYSTEM_INSTRUCTION_V2_V3},
+            {"role": "system", "content": sys_instr},
             {"role": "user", "content": user_text},
         ],
     }
@@ -1692,16 +2091,28 @@ class VLMAttemptRecord:
     parse_error: str | None = None
     json_repair_attempts: int = 0
     repairs_applied: list[str] = field(default_factory=list)
+    #: #402 语义门禁报告（JSON 无效或 ambiguity_refusal=True 时为 None）。
+    semantic_report: VLMSemanticReport | None = None
 
     @property
     def raw_text(self) -> str:
         return self.raw_output
 
     @property
+    def semantic_blocking_count(self) -> int:
+        sem = self.semantic_report
+        return int(sem.blocking_count) if sem is not None else 0
+
+    @property
     def valid_clean(self) -> bool:
         c = self.check
+        sem = self.semantic_report
         return bool(
-            c.ok and not c.ambiguity_refusal and not c.errors and not c.contract_violations
+            c.ok
+            and not c.ambiguity_refusal
+            and not c.errors
+            and not c.contract_violations
+            and (sem is None or sem.ok)
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1716,6 +2127,9 @@ class VLMAttemptRecord:
             "json_repair_attempts": self.json_repair_attempts,
             "repairs_applied": list(self.repairs_applied),
             "check": self.check.to_dict(),
+            "semantic_report": (
+                self.semantic_report.to_dict() if self.semantic_report is not None else None
+            ),
         }
 
 
@@ -1735,12 +2149,24 @@ class VLMRepairResult:
     final_raw_output: str
     attempts: tuple[VLMAttemptRecord, ...]
     call_count: int = 0
+    #: #402：最终轮语义门禁报告；JSON 无效或 ambiguity_refusal=True 时为 None。
+    final_semantic_report: VLMSemanticReport | None = None
+
+    @property
+    def semantic_report(self) -> VLMSemanticReport | None:
+        """Alias of ``final_semantic_report`` (final-round semantic gate report)."""
+        return self.final_semantic_report
 
     @property
     def valid_clean(self) -> bool:
         c = self.final_check
+        sem = self.final_semantic_report
         return bool(
-            c.ok and not c.ambiguity_refusal and not c.errors and not c.contract_violations
+            c.ok
+            and not c.ambiguity_refusal
+            and not c.errors
+            and not c.contract_violations
+            and (sem is None or sem.ok)
         )
 
     @property
@@ -1772,6 +2198,11 @@ class VLMRepairResult:
             "final_raw_output": self.final_raw_output,
             "final_attempt_sha256": self.final_attempt.sha256 if self.attempts else "",
             "final_check": self.final_check.to_dict(),
+            "final_semantic_report": (
+                self.final_semantic_report.to_dict()
+                if self.final_semantic_report is not None
+                else None
+            ),
             "attempts": [a.to_dict() for a in self.attempts],
         }
 
@@ -1847,6 +2278,11 @@ def _make_vlm_attempt(
         confidence_threshold=confidence_threshold,
         expected_image_ids=list(expected_image_ids),
     )
+    # #402 Correction 3：JSON 无效（spec is None）或诚实拒猜（ambiguity_refusal=True）时
+    # 跳过语义门禁；其余情况每轮都与 check_vlm_output 一起跑 check_vlm_semantics。
+    semantic_report: VLMSemanticReport | None = None
+    if check.spec is not None and not check.ambiguity_refusal:
+        semantic_report = check_vlm_semantics(check.spec)
     return VLMAttemptRecord(
         round_index=round_index,
         raw_output=raw_output,
@@ -1856,6 +2292,7 @@ def _make_vlm_attempt(
         parse_error=None,
         json_repair_attempts=int(repair_attempts),
         repairs_applied=list(repairs),
+        semantic_report=semantic_report,
     )
 
 
@@ -1870,18 +2307,32 @@ def run_vlm_with_one_repair(
     confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
     expected_image_ids: Sequence[str] | None = None,
     extra_user_text: str = "",
+    system_instruction: str | None = None,
+    prompt_version: str | None = None,
 ) -> VLMRepairResult:
-    """跑 1 轮 VLM 识别 + 最多 1 轮错误回喂修复（Pachat #394 全部 4 条修正）。
+    """跑 1 轮 VLM 识别 + 最多 1 轮错误回喂修复（Pachat #394 全部 4 条修正 + #402 修正 3）。
 
     ``call_vlm`` 由调用方注入（测试用 fake，零外部调用）；以关键字收到 ``system``
-    （恒为 ``VLM_SYSTEM_INSTRUCTION_V2_V3``）、``messages``、``image_id``、
-    ``image_payload``/``image_bytes``/``image_url`` 与 ``round_index``（1 或 2）。
-    两轮调用始终携带**同一张图片与同一 image_id**。返回 raw 文本（或含 ``raw_text`` 的对象）。
+    （默认 ``VLM_SYSTEM_INSTRUCTION_V2_V3``，保持既有调用/测试向后兼容；传入
+    ``system_instruction=VLM_SYSTEM_INSTRUCTION_V2_V4`` 则走带 R-V5 的新提示词）、
+    ``messages``、``image_id``、``image_payload``/``image_bytes``/``image_url`` 与
+    ``round_index``（1 或 2）。两轮调用始终携带**同一张图片与同一 image_id**。
+    返回 raw 文本（或含 ``raw_text`` 的对象）。
 
+    #402 Correction 3（单预算合并修复）：
+    - 每轮解析成功后同时跑 ``check_vlm_output`` 与 ``check_vlm_semantics``
+      （JSON 无效或 ``ambiguity_refusal=True`` 时跳过语义检查）；
+    - 第 1 轮有结构错误/违规 OR 语义 ``blocking`` 发现，且 ``max_repairs == 1`` →
+      两类发现**合并进同一次修复回喂**（``build_vlm_repair_messages`` 逐字携带），
+      修复预算**严格总共 1 轮**；
+    - 第 2 轮（唯一修复轮）后再次同时跑两项检查：只要 ``ambiguity_refusal=True``
+      或仍有/新出现任何结构错误/违规或语义 ``blocking`` 发现 →
+      ``repaired_ok=False``，绝不跑第 3 轮。
+
+    其它既有约束：
     - ``max_repairs`` 只允许 0 或 1，其余（含 bool/non-int）立即 ``ValueError``；
     - 第 1 轮 ``ambiguity_refusal=True`` → 短路，绝不修（``repair_rounds=0``）；
-    - 第 1 轮干净通过（``ok`` 且无 errors/contract_violations）→ 0 轮修复直通；
-    - 第 1 轮失败且 ``max_repairs==1`` → 恰好 1 轮修复回喂；
+    - 第 1 轮结构+语义都干净 → 0 轮修复直通；
     - ``repaired_ok`` 必须排除 ``ambiguity_refusal``；第 2 轮仍失败绝不跑第 3 轮。
     """
     max_repairs = _validate_max_repairs(max_repairs)
@@ -1889,6 +2340,13 @@ def run_vlm_with_one_repair(
         raise TypeError("call_vlm must be callable")
     if not isinstance(image_id, str) or not image_id.strip():
         raise ValueError("run_vlm_with_one_repair requires a non-empty image_id")
+
+    sys_instr = system_instruction or VLM_SYSTEM_INSTRUCTION_V2_V3
+    ver_label = prompt_version or (
+        VLM_PROMPT_VERSION_V2_V4
+        if sys_instr == VLM_SYSTEM_INSTRUCTION_V2_V4
+        else VLM_PROMPT_VERSION_V2_V3
+    )
 
     exp_ids = (
         [str(x) for x in expected_image_ids]
@@ -1900,7 +2358,7 @@ def run_vlm_with_one_repair(
 
     round1_user = (
         f"请识别随本消息提供的工程图/产品照片（image_id={image_id}），"
-        "严格按照系统提示词 vlm-part-spec-v2-v3 输出一个完整的 PartSpec v2 JSON 对象。"
+        f"严格按照系统提示词 {ver_label} 输出一个完整的 PartSpec v2 JSON 对象。"
         "只返回 JSON，不要 Markdown 代码围栏或解释文字。"
     )
     extra = str(extra_user_text or "").strip()
@@ -1908,14 +2366,14 @@ def run_vlm_with_one_repair(
         round1_user = f"{round1_user}\n用户补充文字（仅作参考）：{extra}"
 
     round1_payload: dict[str, Any] = {
-        "system": VLM_SYSTEM_INSTRUCTION_V2_V3,
+        "system": sys_instr,
         "image_id": image_id,
         "image": _image_reference_payload(image_id, image_payload, image_bytes, image_url),
         "image_payload": image_payload,
         "image_bytes": image_bytes,
         "image_url": image_url,
         "messages": [
-            {"role": "system", "content": VLM_SYSTEM_INSTRUCTION_V2_V3},
+            {"role": "system", "content": sys_instr},
             {"role": "user", "content": round1_user},
         ],
         "round_index": 1,
@@ -1941,21 +2399,34 @@ def run_vlm_with_one_repair(
             final_raw_output=final_attempt.raw_output,
             attempts=tuple(attempts),
             call_count=calls,
+            final_semantic_report=final_attempt.semantic_report,
         )
 
     # 短路 1：第 1 轮诚实拒猜（ambiguity_refusal=True）→ 绝不触发修复。
     if check1.ambiguity_refusal:
         return _finish(0, False, attempt1)
 
-    # 短路 2：第 1 轮干净通过（ok 且无 errors / contract_violations）→ 0 轮修复直通。
-    if check1.ok and not check1.errors and not check1.contract_violations:
+    sem1 = attempt1.semantic_report
+    structural1_ok = bool(
+        check1.ok and not check1.errors and not check1.contract_violations
+    )
+    semantic1_ok = sem1 is None or sem1.ok
+
+    # 短路 2：第 1 轮结构 + 语义都干净 → 0 轮修复直通。
+    if structural1_ok and semantic1_ok:
         return _finish(0, False, attempt1)
 
     # 第 1 轮失败但 max_repairs=0 → 不修，原样返回失败事实。
     if max_repairs == 0:
         return _finish(0, False, attempt1)
 
-    # 唯一允许的 1 轮修复回喂：携带同一张图片与同一 image_id。
+    # 唯一允许的 1 轮修复回喂：携带同一张图片与同一 image_id；
+    # #402 修正 3：结构错误 + 语义 blocking 发现合并进同一次修复（预算仍严格 1 轮）。
+    semantic_lines: list[str] = []
+    if sem1 is not None:
+        semantic_lines = [
+            f.to_repair_line() for f in sem1.findings if f.severity == "blocking"
+        ]
     repair_payload = build_vlm_repair_messages(
         raw1,
         list(check1.contract_violations),
@@ -1964,6 +2435,8 @@ def run_vlm_with_one_repair(
         image_payload=image_payload,
         image_bytes=image_bytes,
         image_url=image_url,
+        semantic_findings=semantic_lines,
+        system_instruction=sys_instr,
     )
     repair_payload["round_index"] = 2
     raw2 = _coerce_vlm_raw_output(call_vlm(**repair_payload))
@@ -1976,12 +2449,15 @@ def run_vlm_with_one_repair(
     attempts.append(attempt2)
     calls = 2
     check2 = attempt2.check
-    # Correction 2：repaired_ok 必须排除 ambiguity_refusal。
+    sem2 = attempt2.semantic_report
+    # Correction 2 + #402：repaired_ok 必须排除 ambiguity_refusal；
+    # 第 2 轮仍有/新出现结构错误、合同违规或语义 blocking → repaired_ok=False（绝不跑第 3 轮）。
     repaired_ok = bool(
         check2.ok
         and not check2.ambiguity_refusal
         and not check2.errors
         and not check2.contract_violations
+        and (sem2 is None or sem2.ok)
     )
     return _finish(1, repaired_ok, attempt2)
 

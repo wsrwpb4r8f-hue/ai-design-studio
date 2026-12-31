@@ -52,6 +52,8 @@ from typing import Any, Mapping, Sequence
 from ais.llm.vlm_client import (
     DEFAULT_CONFIDENCE_THRESHOLD,
     MAX_IMAGE_BYTES,
+    VLM_PROMPT_VERSION_V2_V4,
+    VLM_SYSTEM_INSTRUCTION_V2_V4,
     VLMError,
     VLMImage,
     build_vlm_client,
@@ -1077,12 +1079,15 @@ class DrawingIntakeAdapter:
             "sha256": str(meta.get("sha256") or _sha256(data)),
             "size_bytes": int(meta.get("size_bytes") or len(data)),
         }
+        # #402：v2-v4 提示词（含 R-V5）+ 语义门禁 + 单预算合并修复。
         repair_result = run_vlm_with_one_repair(
             _mock_call_vlm,
             image_id=image_id,
             image_payload=image_payload,
             image_bytes=data,
             max_repairs=1,
+            system_instruction=VLM_SYSTEM_INSTRUCTION_V2_V4,
+            prompt_version=VLM_PROMPT_VERSION_V2_V4,
         )
         final_check = repair_result.final_check
         final_spec = final_check.spec
@@ -1113,7 +1118,9 @@ class DrawingIntakeAdapter:
             "notes": (
                 f"mock repair loop: repair_rounds={repair_result.repair_rounds} "
                 f"repaired_ok={repair_result.repaired_ok} "
-                f"ambiguity_refusal={repair_result.ambiguity_refusal}"
+                f"ambiguity_refusal={repair_result.ambiguity_refusal} "
+                f"semantic_blocking="
+                f"{(repair_result.final_semantic_report.blocking_count if repair_result.final_semantic_report is not None else 0)}"
             ),
             "model_used": "mock",
         }
