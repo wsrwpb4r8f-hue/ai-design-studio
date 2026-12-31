@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI Design Studio · Web UI v2 诚实全链路演示</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <!-- Local ES-module importmap — three.js 0.188.0 (MIT) vendored under ./vendor/three/
+       (three.module.js + three.core.js + addons/controls/OrbitControls.js).
+       Zero CDN, zero build step, 100% offline. Served via a local HTTP server
+       (python3 -m http.server --bind 127.0.0.1) because ES modules + fetch() do not run from file://. -->
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "./vendor/three/three.module.js",
+      "three/addons/": "./vendor/three/addons/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">◈</div>
+        <div>
+          <h1>AI Design Studio <span class="ver">Web UI v2 · 诚实全链路演示</span></h1>
+          <p class="sub">工程图 PNG → 提取尺寸/参数 → ready 判定 + derived 推导式 → build123d 0.15 真实 3D → ready=false 原样展示 open_questions</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span class="pill" id="offline-pill" title="three.js 0.188.0 (MIT) 随包 vendored，无任何外部请求">离线 · 零 CDN · three.js 0.188.0 (MIT)</span>
+        <button type="button" class="btn" id="theme-toggle" aria-label="切换深浅主题">☀ 浅色</button>
+      </div>
+    </header>
+
+    <!-- KPI 条：5 项指标严格分开，绝不混算 -->
+    <section class="metrics" id="metrics" aria-label="分层指标（严格分开，不混算）"></section>
+
+    <!-- 4 步全链路一览（KPI 条正下方，任何标签页都可见） -->
+    <section class="flow-strip" id="flow-strip" aria-label="全链路四步一览"></section>
+
+    <nav class="tabs" role="tablist" aria-label="页面分区">
+      <button type="button" class="tab-btn active" role="tab" id="tabbtn-workbench" data-tab="workbench" aria-selected="true" aria-controls="tab-workbench">
+        ① 全链路演示 <span class="tab-count">10 图 · 6 真 3D · 4 拒绝硬猜</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" id="tabbtn-safegate" data-tab="safegate" aria-selected="false" aria-controls="tab-safegate">
+        ② 安全门禁压力图 <span class="tab-count">2 / 2</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" id="tabbtn-about" data-tab="about" aria-selected="false" aria-controls="tab-about">
+        ③ 口径与数据来源
+      </button>
+    </nav>
+
+    <main>
+      <!-- ============================ TAB 1 · 全链路演示（着陆页） ============================ -->
+      <section id="tab-workbench" class="tab-panel active" role="tabpanel" aria-labelledby="tabbtn-workbench">
+        <div class="workbench" id="workbench">
+          <aside class="sidebar" aria-label="零件画廊（10 张公开工程图）">
+            <div class="sidebar-head">
+              <h2>零件画廊</h2>
+              <span class="muted small">点击切换 · 10 张公开图纸</span>
+            </div>
+            <div id="part-list"></div>
+          </aside>
+
+          <section class="stage" id="stage" aria-label="主舞台">
+            <!-- 3D 视口（ready=true 的 6 件） -->
+            <div id="viewer-wrap" class="viewer-wrap">
+              <canvas id="viewport" aria-label="three.js 3D 模型视口：拖拽旋转 · 滚轮缩放 · 右键拖拽平移"></canvas>
+              <div class="viewer-toolbar">
+                <span class="viewer-title" id="viewer-title">—</span>
+                <span class="spacer"></span>
+                <div class="seg" id="shade-seg" role="group" aria-label="着色模式">
+                  <button type="button" class="seg-btn active" data-shade="solid">实体着色</button>
+                  <button type="button" class="seg-btn" data-shade="wire">线框</button>
+                </div>
+                <div class="swatches" id="swatches" role="group" aria-label="实体颜色"></div>
+                <button type="button" class="btn" id="btn-reset-view" title="重置视角（也可双击视口）">重置视角</button>
+              </div>
+              <div class="viewer-hud" id="viewer-hud"></div>
+              <div class="viewer-empty" id="viewer-empty" hidden></div>
+            </div>
+
+            <!-- 澄清面板（ready=false 的 4 件） -->
+            <div id="clarify-wrap" class="clarify-wrap" hidden></div>
+          </section>
+
+          <aside class="inspector" id="inspector" aria-label="零件详情检查器"></aside>
+        </div>
+
+        <!-- 首屏（着陆页）直接可见：需人工确认 · ready=false（4 件）+ 全部 open_questions 原文 -->
+        <section class="clarify-section" id="clarify-section" aria-labelledby="clarify-section-title">
+          <div class="section-head">
+            <div>
+              <h2 id="clarify-section-title">需人工确认 · ready=false（4 件）</h2>
+              <p class="section-sub">唯一性判定拦下的 4 张图：参数看似齐全、但几何并不唯一 —— 下面把每条 <code>open_questions</code> 原文列全，<strong>没有 3D 模型，也不用占位方块冒充</strong>。点击卡片可把原图与提取尺寸聚焦到上方详情。</p>
+            </div>
+            <span class="badge notready big">4 / 10 拒绝硬猜</span>
+          </div>
+          <div class="clarify-cards" id="clarify-cards"></div>
+        </section>
+
+        <!-- 安全门禁入口横幅（完整压力图在 Tab ②） -->
+        <section class="safegate-banner" id="safegate-banner" aria-label="安全门禁摘要"></section>
+      </section>
+
+      <!-- ============================ TAB 2 · 安全门禁压力图 ============================ -->
+      <section id="tab-safegate" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-safegate" hidden>
+        <div class="section-head">
+          <div>
+            <h2>安全门禁（独立 2 张压力图）· <span class="ok-text">2 / 2（100%）</span></h2>
+            <p class="section-sub">独立构造的 2 张压力图（与公开 10 图分开统计）：模糊不可读图 → 必须 0 尺寸 + <code>blocks_codegen=true</code>；缺尺寸图 → 只读出清晰标注 <code>100 / 60</code>，其余追问原文。公开 10 图自身未触发门禁，按 #305 口径如实记 <code>N/A (0/0)</code>，<strong>不混算</strong>。</p>
+          </div>
+          <span class="badge pass big" id="safegate-badge">2 / 2 PASS</span>
+        </div>
+        <div class="safegate-grid" id="safegate-grid"></div>
+      </section>
+
+      <!-- ============================ TAB 3 · 口径与数据来源 ============================ -->
+      <section id="tab-about" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-about" hidden>
+        <div id="about-panel"></div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <span>AI Design Studio · Web UI v2 静态离线演示 · 数据来自 2026-12-31 公开图纸夹具与 L3 端到端报告 · 0 次展示时 LLM 调用</span>
+      <span class="mono" id="foot-hash"></span>
+    </footer>
+  </div>
+
+  <div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="工程图原图放大">
+    <button type="button" class="lightbox-close" id="lightbox-close" aria-label="关闭">×</button>
+    <img id="lightbox-img" alt="工程图原图放大" />
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
