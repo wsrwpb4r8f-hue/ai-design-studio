@@ -63,12 +63,15 @@ import re
 import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence, runtime_checkable
 
 from ais.llm.client import DEFAULT_USER_AGENT
 from ais.llm.json_extract import JSONParseError, parse_json_strict
-from ais.llm.redact import install_redacting_filter, redact_headers, redact_text
+from ais.llm.redact import collect_secrets, install_redacting_filter, redact_headers, redact_text
 from ais.spec.v2_compat import (
     DEFAULT_CONFIDENCE_THRESHOLD,
     ClarificationQuestion,
@@ -91,12 +94,23 @@ __all__ = [
     "GEMINI_RESPONSE_SCHEMA",
     "GEMINI_RESPONSE_SCHEMA_EXPERIMENTAL",
     "GeminiVLMClient",
+    "LIVE_VLM_NOT_AUTHORIZED_CODE",
+    "LIVE_VLM_PROVIDER_ERROR_CODE",
+    "LiveVLMAdapter",
+    "LiveVLMProvider",
     "MAX_IMAGE_BYTES",
     "MAX_MODEL_CHAIN_LENGTH",
     "MAX_RETRIES_HARD_CAP",
     "OpenAICompatVLMClient",
     "REJECTED_IMAGE_MIME_TYPES",
     "UnavailableVLMClient",
+    "VLMAuditRecord",
+    "VLMLiveAdapterError",
+    "VLMLiveAdapterResult",
+    "VLMLiveNotAuthorizedError",
+    "VLMLiveProviderError",
+    "VLMProviderRequest",
+    "VLMProviderResponse",
     "VLM_CONTRACT_VERSION",
     "VLM_PROMPT_VERSION",
     "VLM_PROMPT_VERSION_V2_V2",
@@ -2460,6 +2474,688 @@ def run_vlm_with_one_repair(
         and (sem2 is None or sem2.ok)
     )
     return _finish(1, repaired_ok, attempt2)
+
+
+# ---------------------------------------------------------------------------
+# Live VLM adapter（可注入 provider / 默认禁用 / 审计落盘 / fail-closed）
+# ---------------------------------------------------------------------------
+#: Pachat #406 批准的 Live VLM Adapter：
+#:   * 默认 ``enabled=False``，禁用时零 provider 调用、零网络；
+#:   * 必须显式 ``enabled=True`` + 注入 provider callable/protocol；
+#:   * 本类自身**不发任何 HTTP/网络请求**，provider 是唯一出口边界；
+#:   * 直接委托 ``run_vlm_with_one_repair``（v2-v4 提示词 + 严格 1 轮合并修复预算）；
+#:   * 每轮都留痕：prompt_version / prompt_sha256 / image_id / image_sha256 /
+#:     model_name / temperature / attempt_index / repair_rounds / raw output +
+#:     raw_output_sha256 / UTC timestamp / redacted error；可选写入 ``audit_dir``；
+#:   * provider 超时/异常/空输出/非字符串垃圾 → 立即 fail-closed
+#:     （``LIVE_VLM_PROVIDER_ERROR``），绝不回退 v2-v3 / replay / mock；
+#:   * API key 只能来自环境变量/安全注入，绝不硬编码、绝不进日志/审计 JSON/返回值。
+LIVE_VLM_NOT_AUTHORIZED_CODE = "LIVE_VLM_NOT_AUTHORIZED"
+LIVE_VLM_PROVIDER_ERROR_CODE = "LIVE_VLM_PROVIDER_ERROR"
+LIVE_VLM_AUDIT_FILE_PREFIX = "vlm-audit-attempt"
+
+
+class VLMLiveAdapterError(VLMError):
+    """Live VLM adapter 基础异常（fail-closed，不隐式联网）。"""
+
+
+class VLMLiveNotAuthorizedError(VLMLiveAdapterError):
+    """默认禁用 / 未注入 provider：立即 fail-closed，零 provider 调用、零网络。"""
+
+    def __init__(
+        self, message: str | None = None, *, details: dict[str, Any] | None = None
+    ) -> None:
+        msg = message or (
+            "live VLM adapter is disabled by default (enabled=False) or no provider callable "
+            "was injected; fail-closed with zero provider invocations and zero network calls"
+        )
+        det: dict[str, Any] = {
+            "live_vlm_call": False,
+            "provider_call_count": 0,
+            "disabled": True,
+        }
+        if details:
+            det.update(details)
+        super().__init__(
+            msg, code=LIVE_VLM_NOT_AUTHORIZED_CODE, retryable=False, details=det
+        )
+
+
+class VLMLiveProviderError(VLMLiveAdapterError):
+    """注入的 provider 超时/异常/空输出/非字符串垃圾（内部用于立即中止修复循环）。"""
+
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
+        super().__init__(
+            message,
+            code=LIVE_VLM_PROVIDER_ERROR_CODE,
+            retryable=False,
+            details=details,
+        )
+
+
+@dataclass(frozen=True)
+class VLMProviderRequest:
+    """一次注入式 provider 调用（第 1 轮或唯一修复轮）的请求对象。
+
+    只包含 provider 构造请求所需的信息；**没有任何 api_key / Authorization /
+    凭据字段**。``system_instruction`` 是实际发送的 v2-v4 系统提示词原文，
+    ``prompt_sha256`` 是其 UTF-8 字节的精确 SHA-256。
+    """
+
+    prompt_version: str
+    prompt_sha256: str
+    system_instruction: str = field(repr=False)
+    messages: tuple[dict[str, Any], ...]
+    image_id: str
+    image_sha256: str | None
+    image_bytes: bytes | None = field(default=None, repr=False)
+    image_payload: Any = None
+    image_url: str | None = None
+    model_name: str = "injected-provider"
+    temperature: float = DEFAULT_TEMPERATURE
+    attempt_index: int = 1
+    round_index: int = 1
+    extra_user_text: str = ""
+
+    @property
+    def repair_rounds(self) -> int:
+        """该次调用所属的修复轮数（第 1 轮=0，唯一修复轮=1）。"""
+        return max(0, int(self.attempt_index) - 1)
+
+    @property
+    def is_repair_round(self) -> bool:
+        return int(self.attempt_index) > 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "prompt_version": self.prompt_version,
+            "prompt_sha256": self.prompt_sha256,
+            "image_id": self.image_id,
+            "image_sha256": self.image_sha256,
+            "model_name": self.model_name,
+            "temperature": self.temperature,
+            "attempt_index": self.attempt_index,
+            "round_index": self.round_index,
+            "repair_rounds": self.repair_rounds,
+            "messages": [dict(m) for m in self.messages],
+        }
+
+
+@dataclass(frozen=True)
+class VLMProviderResponse:
+    """注入 provider 可选返回的结构化响应。
+
+    provider 也可以直接返回原始输出 ``str``；空输出/非 str 一律 fail-closed。
+    """
+
+    raw_output: str = ""
+    model_name: str | None = None
+    error: str | None = None
+    finish_reason: str | None = None
+    usage: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class VLMAuditRecord:
+    """一次 provider 调用的可审计留痕（原始输出 + SHA-256 + 元数据；绝不含 Key）。"""
+
+    attempt_index: int
+    repair_rounds: int
+    prompt_version: str
+    prompt_sha256: str
+    image_id: str
+    image_sha256: str | None
+    model_name: str
+    temperature: float
+    raw_output: str
+    raw_output_sha256: str
+    timestamp: str
+    error: str | None = None
+    ok: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attempt_index": self.attempt_index,
+            "round_index": self.attempt_index,
+            "repair_rounds": self.repair_rounds,
+            "prompt_version": self.prompt_version,
+            "prompt_sha256": self.prompt_sha256,
+            "image_id": self.image_id,
+            "image_sha256": self.image_sha256,
+            "model_name": self.model_name,
+            "temperature": self.temperature,
+            "raw_output": self.raw_output,
+            "raw_output_sha256": self.raw_output_sha256,
+            "timestamp": self.timestamp,
+            "error": self.error,
+            "ok": self.ok,
+        }
+
+
+@dataclass
+class VLMLiveAdapterResult:
+    """LiveVLMAdapter 一次完整运行的结果（第 1 轮 + 可选唯一修复轮）。"""
+
+    ok: bool
+    status: str  # valid_clean | repaired_ok | repair_failed | ambiguity_refusal | provider_error
+    blocks_codegen: bool
+    error_code: str | None
+    error: str | None
+    prompt_version: str
+    prompt_sha256: str
+    image_id: str
+    image_sha256: str | None
+    model_name: str
+    temperature: float
+    max_repairs: int
+    repair_rounds: int
+    call_count: int
+    valid_clean: bool
+    repaired_ok: bool
+    ambiguity_refusal: bool
+    final_check: VLMOutputCheck | None
+    final_semantic_report: VLMSemanticReport | None
+    audit_records: tuple[VLMAuditRecord, ...]
+    audit_files: tuple[str, ...] = ()
+    final_spec: dict[str, Any] | None = None
+    repair: VLMRepairResult | None = None
+    _redact_fn: Callable[[Any], str] | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def repair_call_count(self) -> int:
+        return int(self.repair_rounds)
+
+    @property
+    def provider_call_count(self) -> int:
+        return int(self.call_count)
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-safe 结果摘要（原始输出/错误均已脱敏；不含任何 Key/请求头明文）。"""
+        attempts_out: list[dict[str, Any]] = []
+        audit_by_idx = {int(r.attempt_index): r for r in self.audit_records}
+        if self.repair is not None:
+            for att in self.repair.attempts:
+                d = att.to_dict()
+                rec = audit_by_idx.get(int(att.round_index))
+                if rec is not None:
+                    # 用已脱敏的审计留痕覆盖原始输出，避免任何 Key-like 文本外泄。
+                    d["raw_output"] = rec.raw_output
+                    d["raw_text"] = rec.raw_output
+                    d["sha256"] = rec.raw_output_sha256
+                    d["raw_output_sha256"] = rec.raw_output_sha256
+                    d["audit"] = rec.to_dict()
+                attempts_out.append(d)
+        else:
+            for rec in self.audit_records:
+                attempts_out.append(rec.to_dict())
+        last_rec = self.audit_records[-1] if self.audit_records else None
+        out: dict[str, Any] = {
+            "ok": self.ok,
+            "status": self.status,
+            "blocks_codegen": self.blocks_codegen,
+            "error_code": self.error_code,
+            "error": self.error,
+            "prompt_version": self.prompt_version,
+            "prompt_sha256": self.prompt_sha256,
+            "image_id": self.image_id,
+            "image_sha256": self.image_sha256,
+            "model_name": self.model_name,
+            "temperature": self.temperature,
+            "max_repairs": self.max_repairs,
+            "repair_rounds": self.repair_rounds,
+            "repaired_ok": self.repaired_ok,
+            "valid_clean": self.valid_clean,
+            "ambiguity_refusal": self.ambiguity_refusal,
+            "call_count": self.call_count,
+            "provider_call_count": self.call_count,
+            "repair_call_count": self.repair_rounds,
+            "final_raw_output": last_rec.raw_output if last_rec is not None else "",
+            "final_attempt_sha256": last_rec.raw_output_sha256 if last_rec is not None else "",
+            "attempts": attempts_out,
+            "audit_records": [r.to_dict() for r in self.audit_records],
+            "audit_files": list(self.audit_files),
+            "final_check": self.final_check.to_dict() if self.final_check is not None else None,
+            "final_semantic_report": (
+                self.final_semantic_report.to_dict()
+                if self.final_semantic_report is not None
+                else None
+            ),
+            "final_spec": copy.deepcopy(self.final_spec) if self.final_spec is not None else None,
+        }
+        if self._redact_fn is not None:
+            return _redact_structure(out, self._redact_fn)
+        return out
+
+
+def _redact_structure(value: Any, redact_fn: Callable[[Any], str]) -> Any:
+    """递归脱敏已解析的 Python 结构（只处理字符串值，不改结构/键名，不破坏 JSON）。"""
+    if isinstance(value, str):
+        return redact_fn(value)
+    if isinstance(value, Mapping):
+        return {str(k): _redact_structure(v, redact_fn) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_structure(v, redact_fn) for v in value]
+    return value
+
+
+@runtime_checkable
+class LiveVLMProvider(Protocol):
+    """注入式 live provider 协议：每次调用接收一个 VLMProviderRequest。"""
+
+    def __call__(self, request: VLMProviderRequest) -> "str | VLMProviderResponse":
+        ...
+
+
+def _compute_image_sha256(image_bytes: bytes | None, image_payload: Any) -> str | None:
+    if image_bytes is not None:
+        return hashlib.sha256(image_bytes).hexdigest()
+    if isinstance(image_payload, Mapping):
+        for key in ("sha256", "image_sha256"):
+            value = image_payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip().lower()
+    return None
+
+
+class LiveVLMAdapter:
+    """可注入、默认禁用、零隐式网络、可审计的 Live VLM 适配器（Pachat #406）。
+
+    用法（测试/调用方必须显式两条都满足）：
+      ``LiveVLMAdapter(enabled=True, provider=my_provider, model_name=..., temperature=0.0)``
+    默认 ``enabled=False`` 时调用 ``run()`` 抛 ``VLMLiveNotAuthorizedError``
+    （``LIVE_VLM_NOT_AUTHORIZED``），provider 零调用、零网络。
+    """
+
+    PROMPT_VERSION = VLM_PROMPT_VERSION_V2_V4
+    SYSTEM_INSTRUCTION = VLM_SYSTEM_INSTRUCTION_V2_V4
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = False,
+        provider: Callable[[VLMProviderRequest], Any] | None = None,
+        model_name: str = "injected-provider",
+        temperature: float = DEFAULT_TEMPERATURE,
+        max_repairs: int = 1,
+        confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
+        audit_dir: str | Path | None = None,
+        env: Mapping[str, str] | None = None,
+        extra_secrets: Iterable[str] = (),
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.enabled = bool(enabled)
+        self.provider = provider
+        self.model_name = str(model_name or "injected-provider").strip() or "injected-provider"
+        try:
+            self.temperature = float(temperature)
+        except (TypeError, ValueError):
+            raise ValueError(f"temperature must be numeric; got {temperature!r}") from None
+        self.max_repairs = _validate_max_repairs(max_repairs)
+        self.confidence_threshold = float(confidence_threshold)
+        self.audit_dir = Path(audit_dir) if audit_dir is not None else None
+        self.env = env
+        self.logger = logger or logging.getLogger(LOGGER_NAME)
+        self.call_count = 0
+        env_map: Mapping[str, str] = env if env is not None else os.environ
+        secrets: list[str] = []
+        for candidate in [
+            *collect_secrets(dict(env_map)),
+            *list(extra_secrets),
+            getattr(provider, "api_key", None),
+            getattr(getattr(provider, "config", None), "api_key", None),
+        ]:
+            if isinstance(candidate, str) and len(candidate) >= 4 and candidate not in secrets:
+                secrets.append(candidate)
+        self._secrets: list[str] = secrets
+
+    # -- redaction / helpers ------------------------------------------------
+    def _redact(self, value: Any) -> str:
+        return redact_text(value, self._secrets)
+
+    @staticmethod
+    def _utc_now() -> str:
+        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def _build_provider_request(
+        self,
+        kwargs: Mapping[str, Any],
+        *,
+        attempt_index: int,
+        image_id: str,
+        image_sha256: str | None,
+        extra_user_text: str,
+    ) -> VLMProviderRequest:
+        system_instruction = str(kwargs.get("system") or VLM_SYSTEM_INSTRUCTION_V2_V4)
+        prompt_sha256 = hashlib.sha256(system_instruction.encode("utf-8")).hexdigest()
+        raw_messages = kwargs.get("messages") or []
+        messages: list[dict[str, Any]] = []
+        if isinstance(raw_messages, Sequence) and not isinstance(raw_messages, (str, bytes)):
+            for m in raw_messages:
+                if isinstance(m, Mapping):
+                    messages.append(copy.deepcopy(dict(m)))
+        return VLMProviderRequest(
+            prompt_version=VLM_PROMPT_VERSION_V2_V4,
+            prompt_sha256=prompt_sha256,
+            system_instruction=system_instruction,
+            messages=tuple(messages),
+            image_id=str(kwargs.get("image_id") or image_id),
+            image_sha256=image_sha256,
+            image_bytes=kwargs.get("image_bytes"),
+            image_payload=kwargs.get("image_payload"),
+            image_url=kwargs.get("image_url"),
+            model_name=self.model_name,
+            temperature=self.temperature,
+            attempt_index=attempt_index,
+            round_index=int(kwargs.get("round_index") or attempt_index),
+            extra_user_text=extra_user_text,
+        )
+
+    @staticmethod
+    def _normalize_provider_response(
+        resp: Any,
+    ) -> tuple[str | None, str | None, str | None]:
+        """Returns (raw_output, model_name_override, error)."""
+        if isinstance(resp, VLMProviderResponse):
+            if resp.error is not None and str(resp.error).strip():
+                return None, resp.model_name, str(resp.error)
+            if not isinstance(resp.raw_output, str):
+                return (
+                    None,
+                    resp.model_name,
+                    f"provider response raw_output must be str, got {type(resp.raw_output).__name__}",
+                )
+            return resp.raw_output, resp.model_name, None
+        if isinstance(resp, str):
+            return resp, None, None
+        return (
+            None,
+            None,
+            f"provider returned non-string output ({type(resp).__name__}); fail-closed",
+        )
+
+    def _make_audit_record(
+        self,
+        *,
+        attempt_index: int,
+        request: VLMProviderRequest,
+        raw_output: str,
+        error: str | None,
+        ok: bool,
+        model_name: str,
+        timestamp: str,
+    ) -> VLMAuditRecord:
+        stored_raw = self._redact(raw_output) if raw_output else ""
+        return VLMAuditRecord(
+            attempt_index=int(attempt_index),
+            repair_rounds=max(0, int(attempt_index) - 1),
+            prompt_version=VLM_PROMPT_VERSION_V2_V4,
+            prompt_sha256=request.prompt_sha256,
+            image_id=request.image_id,
+            image_sha256=request.image_sha256,
+            model_name=model_name or self.model_name,
+            temperature=self.temperature,
+            raw_output=stored_raw,
+            raw_output_sha256=hashlib.sha256(stored_raw.encode("utf-8")).hexdigest(),
+            timestamp=timestamp,
+            error=error,
+            ok=ok,
+        )
+
+    def _persist_audit_record(self, record: VLMAuditRecord, target_dir: Path | None) -> str | None:
+        if target_dir is None:
+            return None
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            stamp = (
+                record.timestamp.replace("-", "")
+                .replace(":", "")
+                .replace(".", "")
+                .replace("+", "")
+            )
+            safe_iid = re.sub(r"[^A-Za-z0-9_.-]+", "_", record.image_id)[:48] or "image"
+            name = (
+                f"{LIVE_VLM_AUDIT_FILE_PREFIX}-{record.attempt_index}-{safe_iid}-"
+                f"{stamp}-{uuid.uuid4().hex[:8]}.json"
+            )
+            path = target_dir / name
+            # record.raw_output / record.error were already redacted before this
+            # method; re-running redact_text on serialized JSON could corrupt
+            # JSON escapes, so the JSON is written as-is.
+            text = json.dumps(record.to_dict(), ensure_ascii=False, indent=2, sort_keys=True)
+            path.write_text(text + "\n", encoding="utf-8")
+            return str(path)
+        except OSError as exc:
+            self.logger.warning(
+                "vlm_live_audit_write_failed error=%s",
+                self._redact(f"{type(exc).__name__}: {exc}"),
+            )
+            return None
+
+    # -- main entrypoint ----------------------------------------------------
+    def run(
+        self,
+        image_bytes: bytes | bytearray | None = None,
+        *,
+        image_id: str,
+        image_payload: Any = None,
+        image_url: str | None = None,
+        extra_user_text: str = "",
+        expected_image_ids: Sequence[str] | None = None,
+        audit_dir: str | Path | None = None,
+    ) -> VLMLiveAdapterResult:
+        """跑第 1 轮 +（必要时）唯一 1 轮修复；每轮留痕，可写入 audit_dir。
+
+        - ``enabled`` 默认 False 或未注入 callable provider → 立即抛
+          ``VLMLiveNotAuthorizedError``（零 provider 调用、零网络）；
+        - provider 超时/异常/空输出/非字符串 → 返回结构化 ``provider_error``
+          结果（``LIVE_VLM_PROVIDER_ERROR``, ``blocks_codegen=True``, ``ok=False``）；
+        - 最终仍结构错误/语义 blocking/ambiguity_refusal → ``valid_clean=False``,
+          ``blocks_codegen=True``（绝无第 3 轮）。
+        """
+        if not self.enabled:
+            raise VLMLiveNotAuthorizedError()
+        if not callable(self.provider):
+            raise VLMLiveNotAuthorizedError(
+                "live VLM adapter enabled=True requires an injected provider callable; "
+                "fail-closed with zero provider invocations and zero network calls"
+            )
+        if not isinstance(image_id, str) or not image_id.strip():
+            raise ValueError("LiveVLMAdapter.run requires a non-empty image_id")
+        if image_bytes is not None and not isinstance(image_bytes, (bytes, bytearray, memoryview)):
+            raise TypeError("image_bytes must be bytes-like or None")
+        raw_image_bytes = bytes(image_bytes) if image_bytes is not None else None
+        image_sha256 = _compute_image_sha256(raw_image_bytes, image_payload)
+        target_dir = Path(audit_dir) if audit_dir is not None else self.audit_dir
+        default_prompt_sha = hashlib.sha256(
+            VLM_SYSTEM_INSTRUCTION_V2_V4.encode("utf-8")
+        ).hexdigest()
+
+        audit_records: list[VLMAuditRecord] = []
+        audit_files: list[str] = []
+        provider_calls = 0
+
+        def _record_and_persist(rec: VLMAuditRecord) -> None:
+            audit_records.append(rec)
+            saved = self._persist_audit_record(rec, target_dir)
+            if saved:
+                audit_files.append(saved)
+
+        def _raise_provider_error(
+            *, attempt_index: int, request: VLMProviderRequest, message: str, model_name: str
+        ) -> None:
+            redacted = self._redact(message)
+            rec = self._make_audit_record(
+                attempt_index=attempt_index,
+                request=request,
+                raw_output="",
+                error=redacted,
+                ok=False,
+                model_name=model_name,
+                timestamp=self._utc_now(),
+            )
+            _record_and_persist(rec)
+            self.logger.warning(
+                "vlm_live_provider_error attempt=%d image_id=%s error=%s",
+                attempt_index,
+                request.image_id,
+                redacted,
+            )
+            raise VLMLiveProviderError(
+                f"live VLM provider failed on attempt {attempt_index}: {redacted}",
+                details={
+                    "attempt_index": attempt_index,
+                    "image_id": request.image_id,
+                    "provider_call_count": provider_calls,
+                    "blocks_codegen": True,
+                },
+            )
+
+        def _call_provider(**kwargs: Any) -> str:
+            nonlocal provider_calls
+            attempt_index = len(audit_records) + 1
+            request = self._build_provider_request(
+                kwargs,
+                attempt_index=attempt_index,
+                image_id=image_id,
+                image_sha256=image_sha256,
+                extra_user_text=extra_user_text,
+            )
+            provider_calls += 1
+            self.call_count += 1
+            try:
+                resp = self.provider(request)  # type: ignore[misc]
+            except Exception as exc:
+                detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                _raise_provider_error(
+                    attempt_index=attempt_index,
+                    request=request,
+                    message=detail,
+                    model_name=self.model_name,
+                )
+            raw_output, resp_model, resp_error = self._normalize_provider_response(resp)
+            model_used = str(resp_model or self.model_name).strip() or self.model_name
+            if resp_error is not None:
+                _raise_provider_error(
+                    attempt_index=attempt_index,
+                    request=request,
+                    message=resp_error,
+                    model_name=model_used,
+                )
+            if not isinstance(raw_output, str) or not raw_output.strip():
+                _raise_provider_error(
+                    attempt_index=attempt_index,
+                    request=request,
+                    message="live VLM provider returned empty output; fail-closed",
+                    model_name=model_used,
+                )
+            rec = self._make_audit_record(
+                attempt_index=attempt_index,
+                request=request,
+                raw_output=raw_output,
+                error=None,
+                ok=True,
+                model_name=model_used,
+                timestamp=self._utc_now(),
+            )
+            _record_and_persist(rec)
+            self.logger.info(
+                "vlm_live_attempt attempt=%d image_id=%s model=%s prompt_version=%s "
+                "prompt_sha256=%s image_sha256=%s output_chars=%d",
+                attempt_index,
+                request.image_id,
+                model_used,
+                rec.prompt_version,
+                rec.prompt_sha256[:16],
+                (rec.image_sha256 or "")[:16],
+                len(raw_output),
+            )
+            return raw_output
+
+        try:
+            repair_result = run_vlm_with_one_repair(
+                _call_provider,
+                image_id=image_id,
+                image_payload=image_payload,
+                image_bytes=raw_image_bytes,
+                image_url=image_url,
+                max_repairs=self.max_repairs,
+                confidence_threshold=self.confidence_threshold,
+                expected_image_ids=expected_image_ids,
+                extra_user_text=extra_user_text,
+                system_instruction=VLM_SYSTEM_INSTRUCTION_V2_V4,
+                prompt_version=VLM_PROMPT_VERSION_V2_V4,
+            )
+        except VLMLiveProviderError as exc:
+            err = self._redact(str(exc))
+            first_rec = audit_records[0] if audit_records else None
+            return VLMLiveAdapterResult(
+                ok=False,
+                status="provider_error",
+                blocks_codegen=True,
+                error_code=LIVE_VLM_PROVIDER_ERROR_CODE,
+                error=err,
+                prompt_version=VLM_PROMPT_VERSION_V2_V4,
+                prompt_sha256=first_rec.prompt_sha256 if first_rec is not None else default_prompt_sha,
+                image_id=image_id,
+                image_sha256=image_sha256,
+                model_name=(first_rec.model_name if first_rec is not None else self.model_name),
+                temperature=self.temperature,
+                max_repairs=self.max_repairs,
+                repair_rounds=max(0, provider_calls - 1),
+                call_count=provider_calls,
+                valid_clean=False,
+                repaired_ok=False,
+                ambiguity_refusal=False,
+                final_check=None,
+                final_semantic_report=None,
+                audit_records=tuple(audit_records),
+                audit_files=tuple(audit_files),
+                final_spec=None,
+                repair=None,
+                _redact_fn=self._redact,
+            )
+
+        valid_clean = bool(repair_result.valid_clean)
+        repaired_ok = bool(repair_result.repaired_ok)
+        ambiguity = bool(repair_result.ambiguity_refusal)
+        repair_rounds = int(repair_result.repair_rounds)
+        if valid_clean:
+            status = "repaired_ok" if repair_rounds >= 1 else "valid_clean"
+        elif ambiguity:
+            status = "ambiguity_refusal"
+        else:
+            status = "repair_failed"
+        first_rec = audit_records[0] if audit_records else None
+        return VLMLiveAdapterResult(
+            ok=valid_clean,
+            status=status,
+            blocks_codegen=not valid_clean,
+            error_code=None,
+            error=None,
+            prompt_version=VLM_PROMPT_VERSION_V2_V4,
+            prompt_sha256=first_rec.prompt_sha256 if first_rec is not None else default_prompt_sha,
+            image_id=image_id,
+            image_sha256=image_sha256,
+            model_name=(audit_records[-1].model_name if audit_records else self.model_name),
+            temperature=self.temperature,
+            max_repairs=self.max_repairs,
+            repair_rounds=repair_rounds,
+            call_count=int(repair_result.call_count),
+            valid_clean=valid_clean,
+            repaired_ok=repaired_ok,
+            ambiguity_refusal=ambiguity,
+            final_check=repair_result.final_check,
+            final_semantic_report=repair_result.final_semantic_report,
+            audit_records=tuple(audit_records),
+            audit_files=tuple(audit_files),
+            final_spec=(
+                _redact_structure(copy.deepcopy(repair_result.final_spec), self._redact)
+                if repair_result.final_spec is not None
+                else None
+            ),
+            repair=repair_result,
+            _redact_fn=self._redact,
+        )
 
 
 # ---------------------------------------------------------------------------

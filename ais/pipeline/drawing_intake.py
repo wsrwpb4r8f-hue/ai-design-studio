@@ -54,6 +54,8 @@ from ais.llm.vlm_client import (
     MAX_IMAGE_BYTES,
     VLM_PROMPT_VERSION_V2_V4,
     VLM_SYSTEM_INSTRUCTION_V2_V4,
+    LiveVLMAdapter,
+    VLMLiveNotAuthorizedError,
     VLMError,
     VLMImage,
     build_vlm_client,
@@ -205,7 +207,8 @@ class IntakeResult:
     model_used: str = ""
     fixture: dict[str, Any] | None = None
     notes: list[str] = field(default_factory=list)
-    #: 1 轮修复回喂的留痕（仅 mock+repair_raw_prediction 路径填充；其余模式为 None）。
+    #: 留痕：mock+repair_raw_prediction 的修复记录，或 live adapter 的审计结果（含
+    #: prompt_sha256 / image_sha256 / attempts / audit_records / error_code 等）；其余模式为 None。
     repair: dict[str, Any] | None = None
 
     def summary(self) -> dict[str, Any]:
@@ -839,6 +842,11 @@ class DrawingIntakeAdapter:
         enable_live_vlm: bool = False,
         env: Mapping[str, str] | None = None,
         vlm_client: Any | None = None,
+        live_adapter: Any | None = None,
+        vlm_provider: Any | None = None,
+        live_model_name: str = "injected-provider",
+        live_temperature: float = 0.0,
+        live_audit_dir: str | Path | None = None,
     ) -> None:
         if default_mode not in DRAWING_MODES:
             raise InvalidDrawingModeError(default_mode)
@@ -847,6 +855,12 @@ class DrawingIntakeAdapter:
         self.enable_live_vlm = bool(enable_live_vlm)
         self.env = env
         self._vlm_client = vlm_client
+        # #406：可选的活体 VLM 适配器接线（默认 None，完全不影响 replay/mock/默认 live）。
+        self._live_adapter = live_adapter
+        self._vlm_provider = vlm_provider
+        self._live_model_name = live_model_name
+        self._live_temperature = live_temperature
+        self._live_audit_dir = Path(live_audit_dir) if live_audit_dir is not None else None
         self._replay_index: dict[str, dict[str, Any]] | None = None
 
     # -- env helpers -------------------------------------------------------
@@ -854,10 +868,15 @@ class DrawingIntakeAdapter:
         return os.environ if self.env is None else self.env
 
     def live_opt_in(self) -> bool:
-        """True only with the explicit constructor flag or explicit env switch."""
+        """True only with explicit opt-in: constructor flag, env switch, or an
+        explicitly provided live adapter that itself has ``enabled=True``."""
         if self.enable_live_vlm:
             return True
-        return _env_truthy(self._env().get(ENV_ENABLE_LIVE_VLM, ""))
+        if _env_truthy(self._env().get(ENV_ENABLE_LIVE_VLM, "")):
+            return True
+        return bool(
+            self._live_adapter is not None and getattr(self._live_adapter, "enabled", False)
+        )
 
     def _fixture_path(self) -> Path:
         if self.fixture_dir is not None:
@@ -1149,6 +1168,120 @@ class DrawingIntakeAdapter:
             repair=repair_result.to_dict(),
         )
 
+    def _extract_live_with_adapter(
+        self,
+        data: bytes,
+        meta: dict[str, Any],
+        filename: str,
+        content_type: str,
+    ) -> IntakeResult:
+        """#406 injectable LiveVLMAdapter wiring (no implicit network/fallback)."""
+        image_id = f"upload-{str(meta.get('sha256') or _sha256(data))[:12]}"
+        adapter = self._live_adapter
+        if adapter is None:
+            adapter = LiveVLMAdapter(
+                enabled=True,
+                provider=self._vlm_provider,
+                model_name=self._live_model_name,
+                temperature=self._live_temperature,
+                audit_dir=self._live_audit_dir,
+                env=self.env,
+            )
+        if not bool(getattr(adapter, "enabled", False)):
+            raise LiveVlmNotAuthorizedError(
+                "live VLM adapter is disabled (enabled=False); fail-closed with zero provider calls"
+            )
+        image_payload = {
+            "filename": meta.get("filename") or filename,
+            "mime_type": meta.get("mime_type") or meta.get("content_type") or content_type,
+            "sha256": str(meta.get("sha256") or _sha256(data)),
+            "size_bytes": int(meta.get("size_bytes") or len(data)),
+        }
+        try:
+            live_result = adapter.run(
+                data,
+                image_id=image_id,
+                image_payload=image_payload,
+                audit_dir=self._live_audit_dir,
+            )
+        except VLMLiveNotAuthorizedError as exc:
+            raise LiveVlmNotAuthorizedError(str(exc)) from None
+        except VLMError as exc:
+            raise DrawingIntakeError(
+                f"live VLM adapter failed ({getattr(exc, 'code', 'live_vlm_error')}): "
+                f"{type(exc).__name__}",
+                code="LIVE_VLM_PROVIDER_ERROR",
+                status_code=502,
+                details={
+                    "live_vlm_call": True,
+                    "error_code": getattr(exc, "code", "live_vlm_error"),
+                    "blocks_codegen": True,
+                },
+            ) from None
+        final_check = getattr(live_result, "final_check", None)
+        final_spec = getattr(live_result, "final_spec", None)
+        if final_spec is None and final_check is not None:
+            final_spec = final_check.spec
+        failed = not bool(live_result.valid_clean)
+        if isinstance(final_spec, Mapping):
+            spec_obj: dict[str, Any] = copy.deepcopy(dict(final_spec))
+        else:
+            spec_obj = {
+                "schema_version": "2.0",
+                "input_mode": "image",
+                "evidence": [],
+                "parameters": [],
+                "constraints": [],
+                "features": [],
+                "assumptions": [],
+                "open_questions": [],
+            }
+        note = (
+            f"live adapter: status={live_result.status} "
+            f"repair_rounds={live_result.repair_rounds} "
+            f"repaired_ok={live_result.repaired_ok} "
+            f"valid_clean={live_result.valid_clean} "
+            f"ambiguity_refusal={live_result.ambiguity_refusal} "
+            f"call_count={live_result.call_count}"
+        )
+        if getattr(live_result, "error_code", None):
+            note += f" error_code={live_result.error_code}"
+        # Fail-closed flags only; final status is owned solely by safe_gate mapping.
+        pred_obj: dict[str, Any] = {
+            "image_id": image_id,
+            "spec": spec_obj,
+            "claimed_dims": [],
+            "dimensions": [],
+            "needs_clarification": bool(failed),
+            "blocks_codegen": bool(failed),
+            "open_questions": [],
+            "notes": note,
+            "model_used": live_result.model_name,
+        }
+        prediction = normalize_prediction(pred_obj)
+        notes = [
+            "live mode was explicitly authorized and an injected VLM provider was used "
+            "(LiveVLMAdapter: v2-v4 prompt, single repair budget, fail-closed, audit)"
+        ]
+        if failed:
+            notes.append(
+                "live adapter did not produce a clean valid PartSpec v2 output → fail-closed "
+                "flags set; final status is owned solely by drawing_intake's safe_gate mapping"
+            )
+        return IntakeResult(
+            mode="live",
+            source="live_vlm",
+            image_id=image_id,
+            image_meta=meta,
+            prediction=prediction,
+            live_vlm_call=True,
+            real_vlm_connected=True,
+            model_used=live_result.model_name,
+            fixture=None,
+            notes=notes,
+            repair=live_result.to_dict(),
+        )
+
     def _extract_live(
         self,
         data: bytes,
@@ -1158,6 +1291,8 @@ class DrawingIntakeAdapter:
     ) -> IntakeResult:
         if not self.live_opt_in():
             raise LiveVlmNotAuthorizedError()
+        if self._live_adapter is not None or self._vlm_provider is not None:
+            return self._extract_live_with_adapter(data, meta, filename, content_type)
         client = (
             self._vlm_client
             if self._vlm_client is not None
