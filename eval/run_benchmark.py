@@ -303,6 +303,34 @@ def _gate_failures(checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _compact_contract_records(records: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Whitelist-reduce LLM contract records for the benchmark report (F1.3).
+
+    Only ``step`` / ``parse_ok`` / ``attempt`` / ``transport_attempts`` are always
+    kept; ``finish_reason`` / ``has_tool_calls`` are carried when the source record
+    has them (``.get()`` so both older and newer orchestrator dicts work). Raw model
+    output, prompts, scripts, headers and any secret-like values are never copied.
+    """
+    out: list[dict[str, Any]] = []
+    for r in records or []:
+        if not isinstance(r, dict):
+            continue
+        item: dict[str, Any] = {
+            "step": r.get("step"),
+            "parse_ok": r.get("parse_ok"),
+            "attempt": r.get("attempt"),
+            "transport_attempts": r.get("transport_attempts"),
+        }
+        finish_reason = r.get("finish_reason")
+        if finish_reason is not None:
+            item["finish_reason"] = str(finish_reason)[:64]
+        has_tool_calls = r.get("has_tool_calls")
+        if has_tool_calls is not None:
+            item["has_tool_calls"] = bool(has_tool_calls)
+        out.append(item)
+    return out
+
+
 def run_llm_suite(
     parts: dict[str, dict[str, Any]],
     *,
@@ -352,6 +380,7 @@ def run_llm_suite(
         total_llm = 0
         total_repairs = 0
         total_contract_repairs = 0
+        all_contract_records: list[dict[str, Any]] = []
         # True only while orch.generate()/orch.confirm() is running: on an exception the
         # orchestrator's per-request counters (reset at each request start) hold the calls
         # already spent by the in-flight request and must be backfilled into the record.
@@ -361,6 +390,7 @@ def run_llm_suite(
             request_in_flight = True
             res = orch.generate(part_id, prompt)
             request_in_flight = False
+            all_contract_records.extend(list(getattr(res, "contract_records", None) or []))
             total_llm += int(res.llm_calls or 0)
             total_repairs += int(res.json_repair_attempts or 0)
             total_contract_repairs += int(getattr(res, "contract_repair_attempts", 0) or 0)
@@ -379,6 +409,7 @@ def run_llm_suite(
                 request_in_flight = True
                 res = orch.confirm(part_id, answers)
                 request_in_flight = False
+                all_contract_records.extend(list(getattr(res, "contract_records", None) or []))
                 total_llm += int(res.llm_calls or 0)
                 total_repairs += int(res.json_repair_attempts or 0)
                 total_contract_repairs += int(getattr(res, "contract_repair_attempts", 0) or 0)
@@ -415,6 +446,7 @@ def run_llm_suite(
         except Exception as exc:  # noqa: BLE001 - a failing part must not abort the suite
             if request_in_flight:
                 in_flight_records = list(getattr(orch, "contract_records", []) or [])
+                all_contract_records.extend(in_flight_records)
                 total_llm += int(getattr(orch, "llm_calls", 0) or 0)
                 total_repairs += int(sum(int(r.get("json_repair_attempts", 0) or 0) for r in in_flight_records))
                 total_contract_repairs += int(
@@ -425,6 +457,7 @@ def run_llm_suite(
             rec["contract_repair_attempts"] = total_contract_repairs
             rec["error_code"] = getattr(exc, "code", type(exc).__name__)
             rec["error_message"] = str(exc)[:500]
+        rec["contract_records"] = _compact_contract_records(all_contract_records)
         rec["duration_s"] = round(time.perf_counter() - t0, 2)
         records.append(rec)
 

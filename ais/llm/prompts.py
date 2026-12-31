@@ -244,6 +244,81 @@ def sanitize_failed(failed: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# F3.1: deterministic C4 per-feature hole aggregation hint
+#
+# Message-builder helper only (NOT a pinned prompt constant): it scans the C4
+# (hole) gate failures, aggregates missing/mismatched holes by feature ID and
+# appends one short generic engineering hint when a feature misses >= 2 holes.
+# Feature IDs are taken from the failure data itself; no part number and no
+# dimension is ever hard-coded here.
+# ---------------------------------------------------------------------------
+_FEATURE_ID_RE = re.compile(r"^F[0-9]{1,3}$")
+_C4_HOLE_LABEL_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*):")
+_C4_MISSING_HOLE_RE = re.compile(r"missing/mismatched hole\s+([A-Za-z][A-Za-z0-9_]*):([^\s:;]+)")
+
+
+def _hole_feature_id(label: Any) -> str | None:
+    m = _C4_HOLE_LABEL_RE.match(str(label or ""))
+    if not m:
+        return None
+    fid = m.group(1)
+    return fid if _FEATURE_ID_RE.match(fid) else None
+
+
+def c4_feature_hole_hint(failed: list[dict[str, Any]] | None) -> str:
+    """Per-feature C4 hole-miss aggregation hint (pure, deterministic, generic).
+
+    Counts ``missing/mismatched hole <feature>:<n>`` entries in each C4 gate
+    failure's ``message`` grouped by feature ID (``F1``..``F999``); the total
+    hole count per feature comes from the failure's ``expected.holes[].label``
+    when present. Only features with >= 2 missing holes produce text, so a
+    single-hole miss or a non-hole failure adds no noise. Returns an empty
+    string when nothing qualifies.
+    """
+    missing: dict[str, set[str]] = {}
+    totals: dict[str, set[str]] = {}
+    for item in failed or []:
+        if not isinstance(item, dict) or str(item.get("id") or "").upper() != "C4":
+            continue
+        if item.get("severity", "gate") != "gate":
+            continue
+        status = item.get("status")
+        if isinstance(status, str) and status.lower() == "pass":
+            continue
+        expected = item.get("expected")
+        if isinstance(expected, dict):
+            for h in expected.get("holes") or []:
+                if not isinstance(h, dict):
+                    continue
+                label = str(h.get("label") or "")
+                fid = _hole_feature_id(label)
+                if fid:
+                    totals.setdefault(fid, set()).add(label)
+        for m in _C4_MISSING_HOLE_RE.finditer(str(item.get("message") or "")):
+            fid = m.group(1)
+            if not _FEATURE_ID_RE.match(fid):
+                continue
+            missing.setdefault(fid, set()).add(f"{fid}:{m.group(2)}")
+    parts: list[str] = []
+    for fid in sorted(missing, key=lambda x: (int(x[1:]), x)):
+        n = len(missing[fid])
+        if n < 2:
+            continue
+        total = len(totals.get(fid, ()))
+        if total >= n:
+            parts.append(f"特征 {fid} 有 {n}/{total} 个孔缺失")
+        else:
+            parts.append(f"特征 {fid} 有 {n} 个孔缺失")
+    if not parts:
+        return ""
+    return (
+        "C4 特征聚合提示："
+        + "；".join(parts)
+        + "；请确认减法布尔特征在最终实体上真实切通，避免草图拉伸未生效。"
+    )
+
+
 def build_clarify_messages(
     user_text: str,
     *,
@@ -307,6 +382,9 @@ def build_repair_messages(
         + "\n```\n\n【失败项与 traceback 摘要（只含这些）】\n"
         + json.dumps(payload, ensure_ascii=False, indent=2)
     )
+    hint = c4_feature_hole_hint(clean_failed)
+    if hint:
+        user += "\n\n" + hint
     return [
         {"role": "system", "content": REPAIR_PROMPT},
         {"role": "user", "content": user},
@@ -353,6 +431,7 @@ __all__ = [
     "build_clarify_messages",
     "build_codegen_messages",
     "build_repair_messages",
+    "c4_feature_hole_hint",
     "prompt_hashes",
     "sanitize_failed",
     "traceback_excerpt",
