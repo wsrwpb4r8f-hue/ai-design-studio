@@ -58,6 +58,8 @@ JSON_CALL_MAX_ATTEMPTS = 2  # 调用点最多 2 次尝试（JSON 解析失败 �
 SPEC_REPAIR_MAX_ATTEMPTS = 1
 SPEC_REPAIR_MAX_ERRORS = 10  # feedback carries at most 10 sanitized validation errors
 SPEC_REPAIR_MAX_ECHO_CHARS = 6000  # echoed rejected spec JSON is truncated to this many chars
+JSON_RETRY_MAX_ECHO_CHARS = 2000  # F1.2: echoed unparseable output is truncated to this many chars
+_NO_VALUE = object()  # sentinel: no validated contract value was captured
 
 
 class AgentState(str, Enum):
@@ -229,6 +231,77 @@ def _sanitize_spec_issue(issue: dict[str, Any], *, secrets: list[str] | None = N
     }
 
 
+def _describe_json_contract_issue(exc: LLMJsonContractError) -> tuple[str, str]:
+    """F1.2: short secret-free reason for a failed strict-JSON reply.
+
+    Derived only from compact metadata (``finish_reason`` / ``has_tool_calls`` /
+    ``empty_content`` / whether any raw text was returned) — never from raw tool
+    arguments. Returns ``(reason, meta)``.
+    """
+    rec = getattr(exc, "record", None)
+    finish_reason = getattr(exc, "finish_reason", None)
+    if finish_reason is None and rec is not None:
+        finish_reason = getattr(rec, "finish_reason", None)
+    has_tool_calls = bool(
+        getattr(exc, "has_tool_calls", False)
+        or (rec is not None and getattr(rec, "has_tool_calls", False))
+    )
+    raw_text = getattr(exc, "raw_text", None)
+    raw_nonblank = isinstance(raw_text, str) and bool(raw_text.strip())
+    empty_content = bool(getattr(exc, "empty_content", False)) or not raw_nonblank
+    fr = str(finish_reason)[:64] if finish_reason is not None else "none"
+
+    parts: list[str] = []
+    if has_tool_calls:
+        parts.append(
+            "上轮返回了 tool_calls 且无 JSON 正文" if empty_content else "上轮返回了 tool_calls"
+        )
+    if fr.lower() == "length":
+        parts.append("上轮输出被截断（finish_reason=length）")
+    if empty_content and not has_tool_calls:
+        parts.append("上轮回复内容为空（content 为 null / 缺失 / 空串 / 全空白或非字符串）")
+    if raw_nonblank and not empty_content:
+        parts.append("上轮回复不是合法 JSON（JSON 语法错）")
+    if not parts:
+        parts.append("上轮回复无法解析为严格 JSON")
+    reason = "；".join(parts)
+    meta = f"finish_reason={fr}，has_tool_calls={'true' if has_tool_calls else 'false'}"
+    return reason, meta
+
+
+def _build_json_retry_messages(
+    messages: list[dict[str, str]],
+    exc: LLMJsonContractError,
+    *,
+    secrets: list[str] | None = None,
+    max_echo_chars: int = JSON_RETRY_MAX_ECHO_CHARS,
+) -> list[dict[str, str]]:
+    """F1.2 private retry-feedback builder (kept OUT of ais/llm/prompts.py so the
+    m3-v2 prompt/schema hash lock stays untouched).
+
+    Original clarify/codegen/repair messages are kept unchanged; for a JSON syntax
+    error the rejected text is echoed back (redacted + truncated); a short user turn
+    states the sanitized reason (tool_calls without JSON text / truncated
+    finish_reason=length / empty content / JSON syntax error) and asks for one strict
+    JSON object. Raw tool arguments are never echoed.
+    """
+    sec = secrets or []
+    reason, meta = _describe_json_contract_issue(exc)
+    instruction = redact_text(
+        "【JSON 契约修复】"
+        + reason
+        + f"（{meta}）。\n"
+        + "请重新回复，且只输出一个严格 JSON 对象（不要 Markdown 代码围栏，不要解释文字，不要调用工具）。",
+        sec,
+    )
+    out = list(messages)
+    raw_text = getattr(exc, "raw_text", None)
+    if isinstance(raw_text, str) and raw_text.strip() and not getattr(exc, "empty_content", False):
+        out.append({"role": "assistant", "content": redact_text(raw_text, sec)[:max_echo_chars]})
+    out.append({"role": "user", "content": instruction})
+    return out
+
+
 def _build_spec_repair_messages(
     messages: list[dict[str, str]],
     rejected_spec: Any,
@@ -347,14 +420,32 @@ class SingleAgentOrchestrator:
         if self.client is None:
             raise AgentConfigError("no LLM client configured for this orchestrator")
         last_error: Exception | None = None
+        last_contract_value: Any = _NO_VALUE
         attempt_messages = list(messages)
         for attempt in range(1, JSON_CALL_MAX_ATTEMPTS + 1):
             try:
                 res = self.client.generate_json(attempt_messages, attempt_guard=self._count_llm_call)
             except LLMJsonContractError as exc:
                 self._add_transport_retries(int(getattr(exc.record, "transport_attempts", 1) or 1) - 1)
-                self.contract_records.append({"step": step, "attempt": attempt, **exc.record.to_dict()})
+                will_retry = attempt < JSON_CALL_MAX_ATTEMPTS
+                rec_dict = {
+                    "step": step,
+                    "attempt": attempt,
+                    **exc.record.to_dict(),
+                    "parse_ok": False,
+                    "contract_ok": False,
+                    "error_code": "LLM_CONTRACT_ERROR",
+                    "error_message": redact_text(str(exc), self._feedback_secrets())[:500],
+                    # counted only when an actual feedback retry is issued
+                    "contract_repair_attempts": 1 if will_retry else 0,
+                }
+                self.contract_records.append(rec_dict)
                 last_error = exc
+                last_contract_value = _NO_VALUE
+                if will_retry:
+                    attempt_messages = _build_json_retry_messages(
+                        messages, exc, secrets=self._feedback_secrets()
+                    )
                 continue
             except LLMConfigError as exc:
                 self.contract_records.append({"step": step, "attempt": attempt, "parse_ok": False, "error_code": exc.code})
@@ -404,6 +495,7 @@ class SingleAgentOrchestrator:
                         }
                     )
                     last_error = exc
+                    last_contract_value = res.value
                     if will_retry:
                         attempt_messages = build_contract_repair_messages(
                             messages, res.response.text, str(exc)
@@ -420,9 +512,14 @@ class SingleAgentOrchestrator:
                 }
             )
             return res
-        raise AgentLLMContractError(
+        contract_err = AgentLLMContractError(
             f"LLM JSON contract failed for {step} after {JSON_CALL_MAX_ATTEMPTS} attempts: {last_error}"
         )
+        if last_contract_value is not _NO_VALUE:
+            # keep the last parsed payload so clarify callers can fall through to the
+            # SPEC_MISSING branch (consistent SPEC_INVALID transition) if needed
+            contract_err.last_value = last_contract_value  # type: ignore[attr-defined]
+        raise contract_err
 
     def _add_transport_retries(self, retries: int) -> None:
         n = int(retries or 0)
@@ -455,7 +552,7 @@ class SingleAgentOrchestrator:
         hist: list[dict[str, str]],
         rejected_spec: dict[str, Any],
         issues: list[dict[str, Any]],
-    ) -> LLMJsonResult | None:
+    ) -> Any | None:
         """Re-run clarify/spec ONCE with sanitized validation feedback (if budget allows)."""
         if not self._spec_repair_available():
             return None
@@ -465,11 +562,7 @@ class SingleAgentOrchestrator:
         repair_messages = _build_spec_repair_messages(
             base_messages, rejected_spec, issues, secrets=self._feedback_secrets()
         )
-        return self._call_json(
-            repair_messages,
-            step="clarify_spec_repair",
-            validate=self._validate_clarify_payload,
-        )
+        return self._call_clarify_json(repair_messages, step="clarify_spec_repair")
 
     # ------------------------------------------------------------------
     # state transitions
@@ -504,12 +597,11 @@ class SingleAgentOrchestrator:
     def _generate_impl(self, project_id: str, text: str) -> AgentRunResult:
         self._transition(AgentState.CLARIFYING.value, "user_text_received")
         hist: list[dict[str, str]] = []
-        res = self._call_json(
+        value = self._call_clarify_json(
             build_clarify_messages(text, max_questions=self.max_clarify_questions, history=hist),
             step="clarify_spec",
-            validate=self._validate_clarify_payload,
         )
-        return self._handle_clarify_payload(project_id, text, res.value, hist)
+        return self._handle_clarify_payload(project_id, text, value, hist)
 
     def _handle_clarify_payload(
         self,
@@ -535,10 +627,10 @@ class SingleAgentOrchestrator:
                 # ROI #2: bounded (at most ONE) validation-feedback repair of clarify/spec.
                 # The original validate_spec() is re-run unchanged on the repaired output.
                 if not spec_repair_done:
-                    repaired = self._attempt_spec_repair(text, hist, spec, issues)
-                    if repaired is not None:
+                    repaired_value = self._attempt_spec_repair(text, hist, spec, issues)
+                    if repaired_value is not None:
                         return self._handle_clarify_payload(
-                            project_id, text, repaired.value, hist, spec_repair_done=True
+                            project_id, text, repaired_value, hist, spec_repair_done=True
                         )
                 try:
                     self.store.write_spec(project_id, spec)
@@ -615,12 +707,23 @@ class SingleAgentOrchestrator:
             return self._result(
                 project_id, state=AgentState.CLARIFYING.value, outcome="clarifying", questions=questions
             )
+        # F2.1: neither a PartSpec nor questions — transition + persist SPEC_INVALID so
+        # self.state and the project state agree with the returned result (never left
+        # dangling in CLARIFYING).
+        reason = "LLM returned neither a PartSpec nor clarification questions"
+        self._transition(AgentState.SPEC_INVALID.value, reason)
+        self._store_agent(
+            project_id,
+            state=AgentState.SPEC_INVALID.value,
+            pending_questions=[],
+            pending_text=text,
+        )
         return self._result(
             project_id,
             state=AgentState.SPEC_INVALID.value,
             outcome="spec_invalid",
             error_code="SPEC_MISSING",
-            error_message="LLM returned neither a PartSpec nor clarification questions",
+            error_message=reason,
         )
 
     # ------------------------------------------------------------------
@@ -720,12 +823,11 @@ class SingleAgentOrchestrator:
                 }
             )
         self._transition(AgentState.CLARIFYING.value, "user answered clarification; re-running clarify/spec")
-        res = self._call_json(
+        value = self._call_clarify_json(
             build_clarify_messages(text, max_questions=self.max_clarify_questions, history=hist),
             step="clarify_spec",
-            validate=self._validate_clarify_payload,
         )
-        return self._handle_clarify_payload(project_id, text, res.value, hist)
+        return self._handle_clarify_payload(project_id, text, value, hist)
 
     # ------------------------------------------------------------------
     # codegen -> sandbox -> C1-C5 -> repair loop (<=3) -> PREVIEW_READY / NEEDS_HUMAN
@@ -1187,9 +1289,52 @@ class SingleAgentOrchestrator:
             )
         return out
 
+    def _clarify_payload_is_usable(self, value: Any) -> bool:
+        """F2.2: usable clarify/spec payload = JSON object carrying either a PartSpec
+        dict in ``spec`` or at least one clarification question after normalization.
+
+        A questions-only clarification (spec=null/missing) stays valid and must never
+        be rejected by the strengthened contract.
+        """
+        if not isinstance(value, dict):
+            return False
+        if isinstance(value.get("spec"), dict):
+            return True
+        return bool(self._normalize_questions(value.get("questions")))
+
     def _validate_clarify_payload(self, value: Any) -> None:
         if not isinstance(value, dict):
             raise AgentLLMContractError("clarify/spec response must be a JSON object")
+        if self._clarify_payload_is_usable(value):
+            return
+        raise AgentLLMContractError(
+            "clarify/spec response must contain a PartSpec object in 'spec' or at least one "
+            "clarification question in 'questions'"
+        )
+
+    def _call_clarify_json(self, messages: list[dict[str, str]], *, step: str = "clarify_spec") -> Any:
+        """F2.2: clarify/spec strict-JSON call with bounded contract retry.
+
+        A payload with neither a spec object nor questions fails
+        ``_validate_clarify_payload`` and gets the existing ONE contract-repair retry
+        inside ``_call_json`` (budget-gated via ``attempt_guard``, counted in
+        ``contract_records``). If the final allowed attempt still lacks both, its parsed
+        value is returned so ``_handle_clarify_payload`` reaches the SPEC_MISSING ->
+        SPEC_INVALID branch (F2.1: transition + persisted state) instead of leaving the
+        project dangling in CLARIFYING. Non-dict payloads still raise.
+        """
+        try:
+            res = self._call_json(messages, step=step, validate=self._validate_clarify_payload)
+        except AgentLLMContractError as exc:
+            last_value = getattr(exc, "last_value", _NO_VALUE)
+            if (
+                last_value is not _NO_VALUE
+                and isinstance(last_value, dict)
+                and not self._clarify_payload_is_usable(last_value)
+            ):
+                return last_value
+            raise
+        return res.value
 
     def _extract_script(self, value: Any) -> str:
         if not isinstance(value, dict) or not isinstance(value.get("script"), str) or not value["script"].strip():

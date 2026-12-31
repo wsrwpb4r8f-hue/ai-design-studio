@@ -120,11 +120,34 @@ class LLMConfigError(LLMError):
 
 
 class LLMJsonContractError(LLMError):
-    """Raised when a response cannot be parsed as JSON even after counted repairs."""
+    """Raised when a response cannot be used as strict JSON.
 
-    def __init__(self, message: str, record: "LlmContractRecord"):
+    Two cases share this retryable-by-contract error:
+      * the assistant message has no usable text at all (``content`` is null,
+        missing, blank or not a string) — F1.1; or
+      * the text cannot be parsed as JSON even after counted deterministic repairs.
+
+    The record (and the exception) carries compact, secret-free metadata so the
+    caller can build a targeted retry hint without storing raw tool arguments or
+    the full body: ``finish_reason``, ``has_tool_calls`` and ``empty_content``.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        record: "LlmContractRecord",
+        *,
+        finish_reason: str | None = None,
+        has_tool_calls: bool = False,
+        raw_text: str | None = None,
+        empty_content: bool = False,
+    ):
         super().__init__(message)
         self.record = record
+        self.finish_reason = finish_reason if finish_reason is not None else getattr(record, "finish_reason", None)
+        self.has_tool_calls = bool(has_tool_calls or getattr(record, "has_tool_calls", False))
+        self.raw_text = raw_text
+        self.empty_content = bool(empty_content)
 
 
 @dataclass
@@ -211,6 +234,9 @@ class LLMResponse:
     model: str
     usage: dict[str, Any] = field(default_factory=dict)
     finish_reason: str | None = None
+    # compact trace only: whether the assistant message carried tool_calls
+    # (raw tool arguments are never stored)
+    has_tool_calls: bool = False
     redacted_headers: dict[str, str] = field(default_factory=dict)
     mode: str = "cloud"
     provider: str = "openai-compatible"
@@ -229,6 +255,9 @@ class LlmContractRecord:
     provider: str = "openai-compatible"
     model: str = ""
     transport_attempts: int = 1
+    # compact trace fields (F1.1): finish reason + whether the message had tool_calls
+    finish_reason: str | None = None
+    has_tool_calls: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -257,6 +286,30 @@ def _parse_float_env(raw: Any, default: float) -> float:
         return float(str(raw).strip())
     except (TypeError, ValueError):
         return default
+
+
+def _normalize_finish_reason(value: Any) -> str | None:
+    if value is None:
+        return None
+    return str(value)[:64]
+
+
+def _message_has_tool_calls(message: dict[str, Any]) -> bool:
+    tool_calls = message.get("tool_calls")
+    if isinstance(tool_calls, (list, tuple, dict)):
+        return len(tool_calls) > 0
+    return bool(tool_calls)
+
+
+def _content_issue(content_present: bool, content: Any) -> str:
+    """Classify an unusable message.content without echoing its value."""
+    if not content_present:
+        return "missing_content"
+    if content is None:
+        return "content_null"
+    if not isinstance(content, str):
+        return f"content_non_string:{type(content).__name__}"
+    return "content_blank"
 
 
 def _default_transport(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float) -> tuple[int, str]:
@@ -439,10 +492,8 @@ class LLMClient:
                         ) from None
                     try:
                         choice = envelope["choices"][0]
-                        text = choice["message"]["content"]
-                        finish_reason = choice.get("finish_reason")
                     except Exception:
-                        msg = "LLM response missing choices[0].message.content"
+                        msg = "LLM response missing choices[0]"
                         attempt_log.append(
                             {
                                 "attempt": attempt,
@@ -461,11 +512,74 @@ class LLMClient:
                             attempts=attempt,
                             attempt_log=tuple(attempt_log),
                         ) from None
+                    message = choice.get("message") if isinstance(choice, dict) else None
+                    if not isinstance(message, dict):
+                        msg = "LLM response missing choices[0].message"
+                        attempt_log.append(
+                            {
+                                "attempt": attempt,
+                                "status": int(status),
+                                "code": "client_error",
+                                "retryable": False,
+                                "wait_s": None,
+                                "message": msg,
+                            }
+                        )
+                        raise LLMError(
+                            msg,
+                            code="client_error",
+                            status=int(status),
+                            retryable=False,
+                            attempts=attempt,
+                            attempt_log=tuple(attempt_log),
+                        ) from None
+                    finish_reason = _normalize_finish_reason(choice.get("finish_reason"))
+                    has_tool_calls = _message_has_tool_calls(message)
+                    content_present = "content" in message
+                    content = message.get("content")
+                    # F1.1: null / missing / blank / non-string content is NEVER
+                    # json.dumps()'d into "null" and is NEVER a non-retryable
+                    # client_error — it is a retryable strict-JSON contract failure.
+                    if not isinstance(content, str) or not content.strip():
+                        issue = _content_issue(content_present, content)
+                        model_name = str(envelope.get("model", self.config.model) or "")
+                        record = LlmContractRecord(
+                            json_repair_attempts=0,
+                            parse_ok=False,
+                            repairs_applied=[],
+                            redacted_headers=redacted,
+                            mode=self.config.mode,
+                            provider=self.config.provider,
+                            model=model_name,
+                            transport_attempts=attempt,
+                            finish_reason=finish_reason,
+                            has_tool_calls=has_tool_calls,
+                        )
+                        msg = (
+                            f"LLM response has no usable JSON text ({issue}; "
+                            f"finish_reason={finish_reason or 'none'}; "
+                            f"has_tool_calls={'true' if has_tool_calls else 'false'})"
+                        )
+                        self.logger.warning(
+                            "llm_json parse_ok=false model=%s reason=%s finish_reason=%s has_tool_calls=%s",
+                            model_name,
+                            issue,
+                            finish_reason or "none",
+                            has_tool_calls,
+                        )
+                        raise LLMJsonContractError(
+                            redact_text(msg, self._secrets),
+                            record,
+                            finish_reason=finish_reason,
+                            has_tool_calls=has_tool_calls,
+                            empty_content=True,
+                        ) from None
                     return LLMResponse(
-                        text=text if isinstance(text, str) else json.dumps(text),
+                        text=content,
                         model=envelope.get("model", self.config.model),
                         usage=envelope.get("usage", {}) or {},
                         finish_reason=finish_reason,
+                        has_tool_calls=has_tool_calls,
                         redacted_headers=redacted,
                         mode=self.config.mode,
                         provider=self.config.provider,
@@ -541,12 +655,16 @@ class LLMClient:
                 provider=resp.provider,
                 model=resp.model,
                 transport_attempts=resp.attempts,
+                finish_reason=resp.finish_reason,
+                has_tool_calls=resp.has_tool_calls,
             )
             self.logger.info(
-                "llm_json parse_ok=true model=%s json_repair_attempts=%d repairs=%s",
+                "llm_json parse_ok=true model=%s json_repair_attempts=%d repairs=%s finish_reason=%s has_tool_calls=%s",
                 resp.model,
                 attempts,
                 repairs,
+                resp.finish_reason or "none",
+                resp.has_tool_calls,
             )
             return LLMJsonResult(value=value, record=record, response=resp)
         except JSONParseError as exc:
@@ -559,14 +677,25 @@ class LLMClient:
                 provider=resp.provider,
                 model=resp.model,
                 transport_attempts=resp.attempts,
+                finish_reason=resp.finish_reason,
+                has_tool_calls=resp.has_tool_calls,
             )
             self.logger.warning(
-                "llm_json parse_ok=false model=%s json_repair_attempts=%d error=%s",
+                "llm_json parse_ok=false model=%s json_repair_attempts=%d finish_reason=%s has_tool_calls=%s error=%s",
                 resp.model,
                 exc.json_repair_attempts,
+                resp.finish_reason or "none",
+                resp.has_tool_calls,
                 redact_text(str(exc), self._secrets),
             )
-            raise LLMJsonContractError(redact_text(str(exc), self._secrets), record) from None
+            raise LLMJsonContractError(
+                redact_text(str(exc), self._secrets),
+                record,
+                finish_reason=resp.finish_reason,
+                has_tool_calls=resp.has_tool_calls,
+                raw_text=redact_text(resp.text, self._secrets),
+                empty_content=False,
+            ) from None
 
 
 __all__ = [
