@@ -31,7 +31,7 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Callable
 
 from ais.engines.base import LLM_BUDGET_EXCEEDED
 from ais.llm.client import LLMClient, LLMConfigError, LLMError, LLMJsonContractError, LLMJsonResult
@@ -39,6 +39,7 @@ from ais.llm.prompts import (
     PROMPT_VERSION,
     build_clarify_messages,
     build_codegen_messages,
+    build_contract_repair_messages,
     build_repair_messages,
     prompt_hashes,
     sanitize_failed,
@@ -51,7 +52,7 @@ from ais.storage.project_store import ProjectStore
 MAX_REPAIR = 3
 MAX_LLM_CALLS = 8
 MAX_CLARIFY_QUESTIONS = 3
-JSON_CALL_MAX_ATTEMPTS = 2  # 连续 2 次解析/传输失败 → 该调用点失败（§6.1）
+JSON_CALL_MAX_ATTEMPTS = 2  # 调用点最多 2 次尝试（解析/传输失败 或 缺必填字段契约失败）→ 失败（§6.1）
 
 
 class AgentState(str, Enum):
@@ -108,6 +109,7 @@ class AgentRunResult:
     repair_rounds: int = 0
     llm_calls: int = 0
     json_repair_attempts: int = 0
+    contract_repair_attempts: int = 0
     questions: list[dict[str, Any]] = field(default_factory=list)
     spec: dict[str, Any] | None = None
     script: str | None = None
@@ -228,14 +230,31 @@ class SingleAgentOrchestrator:
             )
         self.llm_calls += 1
 
-    def _call_json(self, messages: list[dict[str, str]], *, step: str) -> LLMJsonResult:
+    def _call_json(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        step: str,
+        validate: Callable[[Any], Any] | None = None,
+    ) -> LLMJsonResult:
+        """Strict-JSON call with a bounded retry loop (<= JSON_CALL_MAX_ATTEMPTS attempts).
+
+        Retries cover: unparseable JSON (LLMJsonContractError), transport LLMError, and —
+        when ``validate`` is provided — valid JSON that violates the required-field contract
+        (AgentLLMContractError, e.g. a CodeGen reply missing a non-empty 'script').
+        Every attempt is recorded in ``contract_records`` (with parse_ok / contract_ok /
+        error details), and a contract-failed response that triggers a retry increments
+        ``contract_repair_attempts``. Every attempt goes through ``_count_llm_call``, so
+        MAX_LLM_CALLS can never be exceeded by a retry.
+        """
         if self.client is None:
             raise AgentConfigError("no LLM client configured for this orchestrator")
         last_error: Exception | None = None
+        attempt_messages = list(messages)
         for attempt in range(1, JSON_CALL_MAX_ATTEMPTS + 1):
             self._count_llm_call()
             try:
-                res = self.client.generate_json(messages)
+                res = self.client.generate_json(attempt_messages)
             except LLMJsonContractError as exc:
                 self.contract_records.append({"step": step, "attempt": attempt, **exc.record.to_dict()})
                 last_error = exc
@@ -249,7 +268,40 @@ class SingleAgentOrchestrator:
                 )
                 last_error = exc
                 continue
-            self.contract_records.append({"step": step, "attempt": attempt, **res.record.to_dict()})
+            if validate is not None:
+                try:
+                    validate(res.value)
+                except AgentLLMContractError as exc:
+                    will_retry = attempt < JSON_CALL_MAX_ATTEMPTS
+                    self.contract_records.append(
+                        {
+                            "step": step,
+                            "attempt": attempt,
+                            **res.record.to_dict(),
+                            "parse_ok": True,
+                            "contract_ok": False,
+                            "error_code": exc.code,
+                            "error_message": str(exc)[:500],
+                            # counted only when an actual repair retry is issued
+                            "contract_repair_attempts": 1 if will_retry else 0,
+                        }
+                    )
+                    last_error = exc
+                    if will_retry:
+                        attempt_messages = build_contract_repair_messages(
+                            messages, res.response.text, str(exc)
+                        )
+                    continue
+            self.contract_records.append(
+                {
+                    "step": step,
+                    "attempt": attempt,
+                    **res.record.to_dict(),
+                    "parse_ok": True,
+                    "contract_ok": True,
+                    "contract_repair_attempts": 0,
+                }
+            )
             return res
         raise AgentLLMContractError(
             f"LLM JSON contract failed for {step} after {JSON_CALL_MAX_ATTEMPTS} attempts: {last_error}"
@@ -257,6 +309,9 @@ class SingleAgentOrchestrator:
 
     def _total_json_repair_attempts(self) -> int:
         return int(sum(int(r.get("json_repair_attempts", 0) or 0) for r in self.contract_records))
+
+    def _total_contract_repair_attempts(self) -> int:
+        return int(sum(int(r.get("contract_repair_attempts", 0) or 0) for r in self.contract_records))
 
     # ------------------------------------------------------------------
     # state transitions
@@ -294,6 +349,7 @@ class SingleAgentOrchestrator:
         res = self._call_json(
             build_clarify_messages(text, max_questions=self.max_clarify_questions, history=hist),
             step="clarify_spec",
+            validate=self._validate_clarify_payload,
         )
         return self._handle_clarify_payload(project_id, text, res.value, hist)
 
@@ -496,6 +552,7 @@ class SingleAgentOrchestrator:
         res = self._call_json(
             build_clarify_messages(text, max_questions=self.max_clarify_questions, history=hist),
             step="clarify_spec",
+            validate=self._validate_clarify_payload,
         )
         return self._handle_clarify_payload(project_id, text, res.value, hist)
 
@@ -504,7 +561,9 @@ class SingleAgentOrchestrator:
     # ------------------------------------------------------------------
     def _generate_and_check(self, project_id: str, spec: dict[str, Any]) -> AgentRunResult:
         # ---- CodeGen LLM call ------------------------------------------------
-        gen_res = self._call_json(build_codegen_messages(spec), step="codegen")
+        gen_res = self._call_json(
+            build_codegen_messages(spec), step="codegen", validate=self._extract_script
+        )
         script = self._extract_script(gen_res.value)
         self._transition(AgentState.GENERATED.value, "codegen script received (Spec-First gate passed)")
 
@@ -573,6 +632,7 @@ class SingleAgentOrchestrator:
                     "repair_round": repair_round,
                     "llm_calls": self.llm_calls,
                     "json_repair_attempts": self._total_json_repair_attempts(),
+                    "contract_repair_attempts": self._total_contract_repair_attempts(),
                     "source": "llm",
                     "script_sha256": script_sha,
                     "spec_sha256": _sha256(json.dumps(spec, sort_keys=True, ensure_ascii=False)),
@@ -614,6 +674,7 @@ class SingleAgentOrchestrator:
                         "repair_rounds": repair_round,
                         "llm_calls": self.llm_calls,
                         "json_repair_attempts": self._total_json_repair_attempts(),
+                        "contract_repair_attempts": self._total_contract_repair_attempts(),
                     },
                 )
                 self._transition(AgentState.PREVIEW_READY.value, f"all hard gates passed ({outcome})")
@@ -658,6 +719,7 @@ class SingleAgentOrchestrator:
                 "repair_round": repair_round,
                 "llm_calls": self.llm_calls,
                 "json_repair_attempts": self._total_json_repair_attempts(),
+                "contract_repair_attempts": self._total_contract_repair_attempts(),
                 "source": "llm",
                 "script_sha256": script_sha,
                 "gate_fail_ids": [c.get("id") for c in gate_fail],
@@ -699,6 +761,7 @@ class SingleAgentOrchestrator:
                         "repair_rounds": repair_round,
                         "llm_calls": self.llm_calls,
                         "json_repair_attempts": self._total_json_repair_attempts(),
+                        "contract_repair_attempts": self._total_contract_repair_attempts(),
                         "failed": sanitize_failed(failed_list),
                     },
                 )
@@ -736,6 +799,7 @@ class SingleAgentOrchestrator:
                     max_rounds=self.max_repair,
                 ),
                 step=f"repair_{repair_round}",
+                validate=self._extract_script,
             )
             new_script = self._extract_script(rep_res.value)
             fix_summary = rep_res.value.get("fix_summary") if isinstance(rep_res.value, dict) else None
@@ -827,6 +891,7 @@ class SingleAgentOrchestrator:
             "repair_round": 0,
             "llm_calls": 0,
             "json_repair_attempts": 0,
+            "contract_repair_attempts": 0,
             "source": "param_edit",
             "parent_version": cur,
             "edits_applied": dict(edits),
@@ -864,6 +929,7 @@ class SingleAgentOrchestrator:
                 "repair_rounds": 0,
                 "llm_calls": 0,
                 "json_repair_attempts": 0,
+                "contract_repair_attempts": 0,
                 "edits_applied": dict(edits),
             },
         )
@@ -938,6 +1004,10 @@ class SingleAgentOrchestrator:
             )
         return out
 
+    def _validate_clarify_payload(self, value: Any) -> None:
+        if not isinstance(value, dict):
+            raise AgentLLMContractError("clarify/spec response must be a JSON object")
+
     def _extract_script(self, value: Any) -> str:
         if not isinstance(value, dict) or not isinstance(value.get("script"), str) or not value["script"].strip():
             raise AgentLLMContractError("LLM response JSON must contain a non-empty string field 'script'")
@@ -1006,6 +1076,7 @@ class SingleAgentOrchestrator:
             outcome=None,
             llm_calls=self.llm_calls,
             json_repair_attempts=self._total_json_repair_attempts(),
+            contract_repair_attempts=self._total_contract_repair_attempts(),
             state_history=list(self.state_history),
             contract_records=list(self.contract_records),
             prompt_version=PROMPT_VERSION,

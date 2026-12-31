@@ -343,16 +343,27 @@ def run_llm_suite(
             "repair_rounds": 0,
             "llm_calls": 0,
             "json_repair_attempts": 0,
+            "contract_repair_attempts": 0,
             "clarify_rounds": 0,
             "clarify_questions": 0,
             "first_pass": False,
             "post_repair": False,
         }
+        total_llm = 0
+        total_repairs = 0
+        total_contract_repairs = 0
+        # True only while orch.generate()/orch.confirm() is running: on an exception the
+        # orchestrator's per-request counters (reset at each request start) hold the calls
+        # already spent by the in-flight request and must be backfilled into the record.
+        request_in_flight = False
         try:
             store.create_project(title=f"benchmark {part_id}", project_id=part_id)
+            request_in_flight = True
             res = orch.generate(part_id, prompt)
-            total_llm = int(res.llm_calls or 0)
-            total_repairs = int(res.json_repair_attempts or 0)
+            request_in_flight = False
+            total_llm += int(res.llm_calls or 0)
+            total_repairs += int(res.json_repair_attempts or 0)
+            total_contract_repairs += int(getattr(res, "contract_repair_attempts", 0) or 0)
             clarify_rounds = 0
             questions_asked = 0
             while res.state == "CLARIFYING" and clarify_rounds < MAX_CLARIFY_ROUNDS:
@@ -363,9 +374,14 @@ def run_llm_suite(
                     rec["clarify_unanswered"] = [{"id": q.get("id"), "parameter": q.get("parameter")} for q in qs]
                     break
                 clarify_rounds += 1
+                rec["clarify_rounds"] = clarify_rounds
+                rec["clarify_questions"] = questions_asked
+                request_in_flight = True
                 res = orch.confirm(part_id, answers)
+                request_in_flight = False
                 total_llm += int(res.llm_calls or 0)
                 total_repairs += int(res.json_repair_attempts or 0)
+                total_contract_repairs += int(getattr(res, "contract_repair_attempts", 0) or 0)
 
             passed = bool(res.passed) and res.outcome in ("first_pass", "post_repair")
             repair_rounds = int(res.repair_rounds or 0)
@@ -381,8 +397,9 @@ def run_llm_suite(
                     "outcome": res.outcome,
                     "state": res.state,
                     "repair_rounds": repair_rounds,
-                    "llm_calls": total_llm if total_llm else int(res.llm_calls or 0),
-                    "json_repair_attempts": total_repairs if total_repairs else int(res.json_repair_attempts or 0),
+                    "llm_calls": total_llm,
+                    "json_repair_attempts": total_repairs,
+                    "contract_repair_attempts": total_contract_repairs,
                     "clarify_rounds": clarify_rounds,
                     "clarify_questions": questions_asked,
                     "first_pass": is_first,
@@ -396,6 +413,16 @@ def run_llm_suite(
                 }
             )
         except Exception as exc:  # noqa: BLE001 - a failing part must not abort the suite
+            if request_in_flight:
+                in_flight_records = list(getattr(orch, "contract_records", []) or [])
+                total_llm += int(getattr(orch, "llm_calls", 0) or 0)
+                total_repairs += int(sum(int(r.get("json_repair_attempts", 0) or 0) for r in in_flight_records))
+                total_contract_repairs += int(
+                    sum(int(r.get("contract_repair_attempts", 0) or 0) for r in in_flight_records)
+                )
+            rec["llm_calls"] = total_llm
+            rec["json_repair_attempts"] = total_repairs
+            rec["contract_repair_attempts"] = total_contract_repairs
             rec["error_code"] = getattr(exc, "code", type(exc).__name__)
             rec["error_message"] = str(exc)[:500]
         rec["duration_s"] = round(time.perf_counter() - t0, 2)

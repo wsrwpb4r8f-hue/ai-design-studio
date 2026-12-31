@@ -313,7 +313,36 @@ def build_repair_messages(
     ]
 
 
+def build_contract_repair_messages(
+    messages: list[dict[str, str]],
+    bad_output: str,
+    contract_error: str,
+    *,
+    max_echo_chars: int = 4000,
+) -> list[dict[str, str]]:
+    """Bounded retry messages for valid-JSON responses that fail the field contract.
+
+    Message builder only (not a pinned prompt constant): the original messages are kept
+    unchanged, the rejected assistant output is echoed back (truncated, secret-like
+    tokens scrubbed) and a short user turn states the contract violation and asks for a
+    single strict JSON object that satisfies it. Used only after a non-compliant
+    response; compliant responses never see this turn.
+    """
+    echo = _scrub_secret_like(str(bad_output))[:max_echo_chars]
+    instruction = (
+        "【输出契约修复】你上一次的回复是合法 JSON，但未通过必填字段契约校验："
+        + str(contract_error)[:300]
+        + "。\n请重新输出，且只输出一个严格 JSON 对象（不要 Markdown 代码围栏，不要解释文字），"
+        "并确保包含该必填字段且类型、取值符合要求。"
+    )
+    return list(messages) + [
+        {"role": "assistant", "content": echo},
+        {"role": "user", "content": instruction},
+    ]
+
+
 __all__ = [
+    "build_contract_repair_messages",
     "BUILD123D_CHEATSHEET",
     "CLARIFY_AND_SPEC_PROMPT",
     "GENERATE_SCRIPT_PROMPT",

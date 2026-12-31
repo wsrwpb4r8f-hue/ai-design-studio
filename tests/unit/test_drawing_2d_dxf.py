@@ -82,20 +82,30 @@ def exported_doc(exported):
 
 
 def test_output_files_nonempty(exported):
+    import importlib.util
+
     res = exported
-    # this environment has matplotlib, so every requested format is produced
-    assert res.skipped == {}
-    for fmt in ("dxf", "svg", "pdf", "png"):
+    has_mpl = importlib.util.find_spec("matplotlib") is not None
+    expected_fmts = ("dxf", "svg", "pdf", "png") if has_mpl else ("dxf", "svg")
+    if has_mpl:
+        assert res.skipped == {}
+    else:
+        assert set(res.skipped) == {"pdf", "png"}, res.skipped
+        for fmt in ("pdf", "png"):
+            assert "matplotlib is not installed" in res.skipped[fmt], res.skipped[fmt]
+
+    for fmt in expected_fmts:
         assert fmt in res.files, f"missing {fmt} in {res.files}"
         p = Path(res.files[fmt])
         assert p.is_file() and p.stat().st_size > 0, f"{fmt} output missing/empty"
-    sizes = {fmt: Path(res.files[fmt]).stat().st_size for fmt in ("dxf", "svg", "pdf", "png")}
+    sizes = {fmt: Path(res.files[fmt]).stat().st_size for fmt in expected_fmts}
     assert sizes["dxf"] > 100_000, sizes
     assert sizes["svg"] > 50_000, sizes
-    assert sizes["pdf"] > 20_000, sizes
-    assert sizes["png"] > 20_000, sizes
     assert Path(res.files["svg"]).read_text(encoding="utf-8").lstrip().startswith("<?xml")
-    assert Path(res.files["pdf"]).read_bytes()[:5] == b"%PDF-"
+    if has_mpl:
+        assert sizes["pdf"] > 20_000, sizes
+        assert sizes["png"] > 20_000, sizes
+        assert Path(res.files["pdf"]).read_bytes()[:5] == b"%PDF-"
 
 
 # --------------------------------------------------------------------------- #

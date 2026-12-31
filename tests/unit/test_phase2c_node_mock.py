@@ -104,9 +104,9 @@ def test_phase2c_app_mock_three_scene_graph():
     )
 
     out = proc.stdout + proc.stderr
-    fail = re.search(r"^#\s+fail\s+(\d+)\s*$", out, re.MULTILINE)
-    pass_count = re.search(r"^#\s+pass\s+(\d+)\s*$", out, re.MULTILINE)
-    tests_count = re.search(r"^#\s+tests\s+(\d+)\s*$", out, re.MULTILINE)
+    fail = re.search(r"^[#ℹ]\s+fail\s+(\d+)\s*$", out, re.MULTILINE)
+    pass_count = re.search(r"^[#ℹ]\s+pass\s+(\d+)\s*$", out, re.MULTILINE)
+    tests_count = re.search(r"^[#ℹ]\s+tests\s+(\d+)\s*$", out, re.MULTILINE)
     assert fail is not None and int(fail.group(1)) == 0, f"TAP summary shows failures:\n{out}"
     assert pass_count is not None and tests_count is not None, f"TAP summary missing:\n{out}"
     assert int(pass_count.group(1)) == int(tests_count.group(1))
