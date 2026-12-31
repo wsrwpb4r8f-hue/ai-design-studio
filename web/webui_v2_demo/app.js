@@ -15,6 +15,8 @@ const diag = {
   meshLoads: {},
   selected: null,
   tabsSwitched: 0,
+  clarify: {},
+  clarifyEvents: [],
 };
 window.__demoDiag = diag;
 window.addEventListener('error', (e) => diag.errors.push(String((e && e.message) || e)));
@@ -66,7 +68,16 @@ const state = {
   tab: 'workbench',
   shade: 'solid',
   colorIndex: 0,
+  clarifyState: new Map(), // partId -> { answers, result, mode, busy }
+  liveMode: { available: false, mode: 'offline', build123d: null },
 };
+
+// Answers live ONLY here, starting empty for every part.  Nothing is ever
+// pre-filled: a part stays ready=false until the user answers every control.
+function getClar(partId) {
+  if (!state.clarifyState.has(partId)) state.clarifyState.set(partId, { answers: {}, result: null, mode: null, busy: false });
+  return state.clarifyState.get(partId);
+}
 
 const PALETTE = ['#2dd4bf', '#60a5fa', '#f59e0b', '#a78bfa'];
 const PALETTE_NAMES = ['青色 Teal', '钢蓝 Steel Blue', '琥珀 Amber', '紫罗兰 Violet'];
@@ -142,6 +153,208 @@ function claimedDimsTableHtml(dims) {
 }
 
 // ---------------------------------------------------------------------------
+// Interactive clarification (verbatim open_questions -> user answers -> build)
+// ---------------------------------------------------------------------------
+function canonVal(v) {
+  if (Array.isArray(v)) return v.map(canonVal);
+  if (v && typeof v === 'object') {
+    const o = {};
+    for (const k of Object.keys(v).sort()) o[k] = canonVal(v[k]);
+    return o;
+  }
+  if (typeof v === 'number') return Math.round(v * 1e6) / 1e6;
+  return v;
+}
+
+function sameAnswers(a, b) {
+  return JSON.stringify(canonVal(a)) === JSON.stringify(canonVal(b));
+}
+
+function controlAnswered(control, answer) {
+  if (answer === undefined || answer === null) return false;
+  if (control.kind === 'confirm') return answer === true;
+  if (control.kind === 'numbers') {
+    const fields = control.fields || [];
+    if (!fields.length) return false;
+    return fields.every((f) => answer && typeof answer[f.name] === 'number' && Number.isFinite(answer[f.name]));
+  }
+  if (control.kind === 'choice') {
+    const choice = typeof answer === 'string' ? answer : answer && answer.choice;
+    const opt = (control.options || []).find((o) => o.value === choice);
+    if (!opt) return false;
+    if (opt.requires_fields) {
+      const fields = control.fields || [];
+      if (!fields.length) return true;
+      return fields.every((f) => answer.fields && typeof answer.fields[f.name] === 'number' && Number.isFinite(answer.fields[f.name]));
+    }
+    return true;
+  }
+  return false;
+}
+
+function missingControls(part) {
+  const cl = part.clarification;
+  if (!cl) return [];
+  const st = getClar(part.id);
+  return cl.schema.controls.filter((c) => !controlAnswered(c, st.answers[c.id]));
+}
+
+function numFieldHtml(partId, controlId, f, val) {
+  const v = val !== undefined && val !== null && Number.isFinite(Number(val)) ? String(val) : '';
+  return (
+    `<label class="cl-field"><span class="cl-field-label">${esc(f.label)}${f.unit ? ` <small>(${esc(f.unit)})</small>` : ''}</span>` +
+    `<input type="number" step="any" class="cl-num" data-cl-field="${esc(f.name)}" value="${esc(v)}" placeholder="${esc(f.placeholder || '')}" />` +
+    `</label>`
+  );
+}
+
+function controlWidgetHtml(part, control) {
+  const st = getClar(part.id);
+  const ans = st.answers[control.id];
+  const attrs = `data-cl-widget="1" data-cl-part="${esc(part.id)}" data-cl-control="${esc(control.id)}" data-cl-kind="${esc(control.kind)}"`;
+  if (control.kind === 'choice') {
+    const opts = (control.options || [])
+      .map((o) => {
+        const checked = typeof ans === 'string' ? ans === o.value : !!(ans && ans.choice === o.value);
+        let extra = '';
+        if (o.requires_fields) {
+          const show = !!(ans && ans.choice === o.value);
+          extra =
+            `<span class="cl-fields" ${show ? '' : 'hidden'}>` +
+            (control.fields || [])
+              .map((f) => numFieldHtml(part.id, control.id, f, ans && ans.fields ? ans.fields[f.name] : undefined))
+              .join('') +
+            `</span>`;
+        }
+        return (
+          `<label class="cl-opt"><input type="radio" class="cl-radio" name="cl-${esc(part.id)}-${esc(control.id)}" value="${esc(o.value)}" ${checked ? 'checked' : ''} />` +
+          `<span class="cl-opt-label">${esc(o.label)}</span>${extra}</label>`
+        );
+      })
+      .join('');
+    return `<div class="cl-widget" ${attrs}>${opts}${control.hint ? `<div class="cl-hint">${esc(control.hint)}</div>` : ''}</div>`;
+  }
+  if (control.kind === 'numbers') {
+    const fields = (control.fields || []).map((f) => numFieldHtml(part.id, control.id, f, ans ? ans[f.name] : undefined)).join('');
+    return `<div class="cl-widget cl-widget-nums" ${attrs}>${fields}${control.hint ? `<div class="cl-hint">${esc(control.hint)}</div>` : ''}</div>`;
+  }
+  if (control.kind === 'confirm') {
+    const checked = ans === true;
+    return (
+      `<div class="cl-widget" ${attrs}><label class="cl-opt cl-confirm">` +
+      `<input type="checkbox" class="cl-check" ${checked ? 'checked' : ''} />` +
+      `<span class="cl-opt-label">${esc(control.confirm_label || '确认')}</span></label></div>`
+    );
+  }
+  return '';
+}
+
+// Each .open-question li carries its EXACT verbatim question + its own control
+function clarifyOqHtml(part) {
+  const cl = part.clarification;
+  if (!cl) return oqListHtml(part.open_questions, part.id);
+  const st = getClar(part.id);
+  const items = cl.schema.controls
+    .map((c, i) => {
+      const answered = controlAnswered(c, st.answers[c.id]);
+      return (
+        `<li class="oq-item open-question clarify-item ${answered ? 'answered' : ''}" data-oq-part="${esc(part.id)}" data-oq-index="${i}" data-cl-control-id="${esc(c.id)}">` +
+        `<span class="oq-num">Q${i + 1}</span>` +
+        `<span class="oq-text">${esc(c.verbatim_question)}</span>` +
+        `<span class="cl-mark">${answered ? '<span class="badge usercl">已回答 · 人工确认 (user_clarification)</span>' : '<span class="badge na">未回答 · 保持 ready=false</span>'}</span>` +
+        `<div class="cl-answer-zone">${controlWidgetHtml(part, c)}</div>` +
+        `</li>`
+      );
+    })
+    .join('');
+  return `<ol class="oq-list oq-list-clarify">${items}</ol>`;
+}
+
+function provenanceTableHtml(prov, parameters) {
+  const rows = (parameters || [])
+    .map((p) => {
+      const cls = p.provenance === 'user_clarification' ? 'usercl' : p.provenance === 'drawing' ? 'drawing' : 'derived';
+      return (
+        `<tr data-prov="${esc(p.provenance)}"><td class="mono">${esc(p.name)}</td>` +
+        `<td class="num">${esc(fmtVal(p.value))}${p.unit ? ' ' + esc(p.unit) : ''}</td>` +
+        `<td><span class="badge ${cls}">${esc(p.provenance_label)}</span></td></tr>`
+      );
+    })
+    .join('');
+  return (
+    `<div class="cl-prov-wrap"><div class="cl-prov-title">参数来源 provenance（人工确认 vs 图纸提取，绝不混淆）</div>` +
+    `<table class="kv cl-prov"><tr><th>参数</th><th class="num">值</th><th>来源</th></tr>${rows}</table></div>`
+  );
+}
+
+function clarifyResultHtml(part) {
+  const st = getClar(part.id);
+  const r = st.result;
+  const cl = part.clarification;
+  if (!r) {
+    return (
+      `<div class="cl-status pending" data-cl-status="unanswered">` +
+      `<b>未回答任何澄清项 · 严格保持 ready=false</b>：没有 spec_v1，没有 build123d 构建，没有 3D 模型。` +
+      `逐条回答上方 ${cl.schema.controls.length} 条 open_questions 才会放行（绝不预填默认答案）。</div>`
+    );
+  }
+  if (r.ready) {
+    const b = r.build || {};
+    const bb = (b.bbox_mm || []).map((x) => fmtNum(x)).join(' × ');
+    const mode = st.mode === 'live' ? 'live' : 'offline-precomputed';
+    const modeLabel = mode === 'live' ? '本地实时沙箱' : '离线预计算真 build123d 网格';
+    const gates = b.gates || {};
+    const gateBadgesHtml = ['C1', 'C2', 'C3', 'C4']
+      .map((id) => `<span class="badge pass" data-cl-gate="${id}">${id} ✓ PASS</span>`)
+      .join('');
+    const meshInfo = r.mesh || r.mesh_summary || {};
+    return (
+      `<div class="cl-status ready" data-cl-status="ready" data-cl-mode="${esc(mode)}">` +
+      `<div class="cl-ready-head"><span class="badge ready big">✓ READY · 人工澄清后真实构建</span>` +
+      `<span class="badge mode ${mode === 'live' ? 'live' : 'pre'}" data-cl-mesh-mode="${esc(mode)}">${esc(modeLabel)}</span>` +
+      `<button type="button" class="cl-goto3d" data-cl-view3d="${esc(part.id)}">查看 3D 模型 ↑</button></div>` +
+      `<div class="stats-grid cl-stats">` +
+      `<div class="stat"><div class="s-label">bbox X×Y×Z (mm)</div><div class="s-value">${esc(bb)}</div></div>` +
+      `<div class="stat"><div class="s-label">volume (mm³)</div><div class="s-value">${esc(fmtNum(b.volume_mm3, 2))}</div></div>` +
+      `<div class="stat"><div class="s-label">solid_count</div><div class="s-value">${esc(String(b.solid_count))}</div></div>` +
+      `</div>` +
+      `<div class="gate-badges">${gateBadgesHtml}<span class="badge ${gates.C5 === 'pass' ? 'pass' : 'na'}">C5 ${esc(gates.C5 === 'pass' ? '✓ PASS' : 'N/A')}</span>` +
+      `<span class="badge pass">validate_spec ✓</span><span class="badge pass">build123d 沙盒 ✓</span><span class="badge pass">STEP 回读 ✓</span></div>` +
+      provenanceTableHtml(r.provenance, r.parameters) +
+      `<div class="hash-line">真实网格：${esc(String(meshInfo.triangles ?? ''))} 三角面 / ${esc(String(meshInfo.vertices ?? ''))} 顶点 · STL 网格体积 ${esc(fmtNum(meshInfo.mesh_volume_mm3, 2))} mm³ · stl sha256 ${esc(String(meshInfo.stl_sha256 || '').slice(0, 16))}…</div>` +
+      `<div class="hash-line">script sha256: ${esc(b.script_sha256 || '')}</div>` +
+      `</div>`
+    );
+  }
+  if (r.status === 'incomplete') {
+    const rem = r.remaining_control_ids || [];
+    const remQs = r.open_questions || [];
+    return (
+      `<div class="cl-status refused" data-cl-status="incomplete">` +
+      `<b>部分回答被拒绝：仍 ready=false（还差 ${remQs.length} 条未回答）</b> — 没有任何几何生成（无 spec_v1 / 无 build123d / 无 3D）。` +
+      `<div class="cl-remain"><span class="muted small">仍未回答的 open_questions 原文（${remQs.length} 条）：</span>` +
+      `<ol class="cl-remain-list">${remQs.map((q, i) => `<li data-cl-remaining="${esc(rem[i] || '')}">${esc(q)}</li>`).join('')}</ol></div></div>`
+    );
+  }
+  if (r.status === 'not_precomputed') {
+    return (
+      `<div class="cl-status refused" data-cl-status="not_precomputed">` +
+      `<b>该答案组合未在离线包内预计算 → 不显示 3D（绝不编造）</b> · 离线包只预计算了标准答案组：` +
+      `${(cl.precomputed || []).map((p) => `<span class="dim-chip">${esc(p.name)}</span>`).join(' ')}。` +
+      `<div class="cl-hint">${esc(r.message || cl.offline_note || '')}</div></div>`
+    );
+  }
+  // rejected_by_mapper / build_failed / invalid_spec
+  const oq = r.open_questions || [];
+  return (
+    `<div class="cl-status refused" data-cl-status="${esc(r.status || 'rejected')}">` +
+    `<b>已全部回答，但该答案组合仍不能唯一确定几何（${esc(r.status || 'rejected')}）→ ready=false，无 3D。</b>` +
+    (oq.length ? `<ol class="cl-remain-list">${oq.map((q) => `<li>${esc(q)}</li>`).join('')}</ol>` : '') +
+    `</div>`
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Top strips
 // ---------------------------------------------------------------------------
 function renderMetrics() {
@@ -201,19 +414,34 @@ function renderFlowStrip() {
 // ---------------------------------------------------------------------------
 // Sidebar / gallery
 // ---------------------------------------------------------------------------
+function clarifiedReadyResult(part) {
+  const st = state.clarifyState.get(part.id);
+  return st && st.result && st.result.ready ? st.result : null;
+}
+
 function renderSidebar() {
   const parts = state.data.parts;
-  const ready = parts.filter((p) => p.ready);
-  const notReady = parts.filter((p) => !p.ready);
-  const item = (p) =>
-    `<button type="button" class="part-item ${p.ready ? 'ready' : 'notready'} ${state.selected === p.id ? 'active' : ''}" ` +
-    `data-part-id="${esc(p.id)}" aria-pressed="${state.selected === p.id}">` +
-    `<img src="${esc(p.png)}" alt="${esc(p.id)} 工程图缩略图" width="72" height="50" />` +
-    `<span class="part-item-body">` +
-    `<span class="part-id">${esc(p.id)} · ${esc(p.family)}</span>` +
-    `<span class="part-name">${esc(p.title)}</span>` +
-    `<span class="part-state"><span class="badge ${p.ready ? 'ready' : 'notready'}">${p.ready ? 'READY · 可构建' : 'Needs Clarification · ready=false'}</span></span>` +
-    `</span></button>`;
+  const ready = parts.filter((p) => p.ready || clarifiedReadyResult(p));
+  const notReady = parts.filter((p) => !(p.ready || clarifiedReadyResult(p)));
+  const item = (p) => {
+    const cl = clarifiedReadyResult(p);
+    const isReady = !!p.ready || !!cl;
+    const badge = p.ready
+      ? 'READY · 可构建'
+      : cl
+        ? 'READY · 人工澄清后构建'
+        : 'Needs Clarification · ready=false';
+    return (
+      `<button type="button" class="part-item ${isReady ? 'ready' : 'notready'} ${cl ? 'clarified' : ''} ${state.selected === p.id ? 'active' : ''}" ` +
+      `data-part-id="${esc(p.id)}" aria-pressed="${state.selected === p.id}">` +
+      `<img src="${esc(p.png)}" alt="${esc(p.id)} 工程图缩略图" width="72" height="50" />` +
+      `<span class="part-item-body">` +
+      `<span class="part-id">${esc(p.id)} · ${esc(p.family)}</span>` +
+      `<span class="part-name">${esc(p.title)}</span>` +
+      `<span class="part-state"><span class="badge ${isReady ? 'ready' : 'notready'}">${badge}</span></span>` +
+      `</span></button>`
+    );
+  };
   $('#part-list').innerHTML =
     `<div class="side-group-title ok"><span>READY · 可构建（${ready.length}）</span><span>真 3D</span></div>` +
     ready.map(item).join('') +
@@ -236,7 +464,7 @@ function updateSidebarActive() {
 function renderInspector(part) {
   const b = part.build;
   const readyBadge = part.ready
-    ? '<span class="badge ready big">READY · 可构建</span>'
+    ? `<span class="badge ready big">${part.clarified ? 'READY · 人工澄清后构建' : 'READY · 可构建'}</span>`
     : '<span class="badge notready big">Needs Clarification · ready=false</span>';
 
   let html = '';
@@ -255,8 +483,13 @@ function renderInspector(part) {
   // 提取尺寸
   html += `<div class="insp-block"><h3>提取尺寸 claimed_dims <span class="cnt">${part.claimed_dims.length} 条</span></h3>${claimedDimsTableHtml(part.claimed_dims)}</div>`;
 
+  // provenance (clarified parts only): user_clarification vs drawing
+  if (part.provenance) {
+    html += `<div class="insp-block"><h3>参数来源 provenance <span class="cnt">人工确认 vs 图纸提取</span></h3>${provenanceTableHtml(part.provenance, part.parameters)}</div>`;
+  }
+
   // 提取参数
-  html += `<div class="insp-block"><h3>提取参数 PartSpec v2 parameters <span class="cnt">${part.parameters.length} 个</span></h3>${paramsTableHtml(part.parameters)}</div>`;
+  html += `<div class="insp-block"><h3>${part.clarified ? '澄清后参数' : '提取参数'} PartSpec v2 parameters <span class="cnt">${part.parameters.length} 个</span></h3>${paramsTableHtml(part.parameters)}</div>`;
 
   // derived
   if (part.derived_items.length) {
@@ -336,15 +569,20 @@ function renderInspector(part) {
 // ---------------------------------------------------------------------------
 function renderClarifyStage(part) {
   const el = $('#clarify-wrap');
+  const st = getClar(part.id);
+  const rem = missingControls(part).length;
+  const stateBadge = st.result && st.result.ready
+    ? '<span class="badge ready big">READY · 人工澄清后构建</span>'
+    : `<span class="badge notready big">Needs Clarification · ready=false${st.result && st.result.status === 'incomplete' ? ` · 还差 ${rem} 条` : ''}</span>`;
   el.innerHTML = `
     <div class="clarify-head">
       <div class="badge-row">
-        <span class="badge notready big">Needs Clarification · ready=false</span>
+        ${stateBadge}
         <span class="mono muted">${esc(part.id)} · ${esc(part.family)} · part_type=${esc(part.part_type)}</span>
       </div>
       <h2>${esc(part.title)}</h2>
       <p class="muted" style="font-size:12.5px">${esc(part.summary)}</p>
-      <div class="clarify-refuse"><b>为什么拒绝硬猜：</b>参数看似齐全 ≠ 几何唯一。下列 ${part.open_questions.length} 条 open_questions 是唯一性判定给出的原文阻塞项 —— 未澄清前不生成几何；本页不会用占位方块或静态图冒充 3D 模型。</div>
+      <div class="clarify-refuse"><b>为什么拒绝硬猜：</b>参数看似齐全 ≠ 几何唯一。下列 ${part.open_questions.length} 条 open_questions 是唯一性判定给出的原文阻塞项 —— 未澄清前不生成几何；本页不会用占位方块或静态图冒充 3D 模型。<br/><b>交互澄清：</b>逐条回答每个问题（人工确认 user_clarification），全部回答后才会重跑 <code>drawing_to_spec</code> + <code>build123d 0.15</code> 沙箱；任何一条未答都保持 <code>ready=false</code>。</div>
     </div>
     <div class="clarify-grid">
       <div class="card">
@@ -353,8 +591,10 @@ function renderClarifyStage(part) {
         <div class="drawing-meta"><span>${esc(String(part.png_width || ''))}×${esc(String(part.png_height || ''))} PNG</span><span>点击放大</span></div>
       </div>
       <div class="card">
-        <h3>open_questions · 全部 ${part.open_questions.length} 条 <span class="tag">原文照录，未改写</span></h3>
-        ${oqListHtml(part.open_questions, part.id)}
+        <h3>open_questions · 全部 ${part.open_questions.length} 条 + 逐条回答 <span class="tag">原文照录，1:1 对应</span></h3>
+        ${clarifyOqHtml(part)}
+        ${clarifyResultHtml(part)}
+        <div class="cl-foot"><button type="button" class="cl-reset" data-cl-reset="${esc(part.id)}">重置为未确认（恢复 ready=false）</button></div>
       </div>
     </div>
     <div class="card">
@@ -371,25 +611,50 @@ function renderClarifyStage(part) {
 // ---------------------------------------------------------------------------
 function renderClarifyCards() {
   const notReady = state.data.parts.filter((p) => !p.ready);
+  const clarifiedCount = notReady.filter((p) => !!clarifiedReadyResult(p)).length;
+  const sumEl = $('#clarify-live-summary');
+  if (sumEl) {
+    sumEl.textContent = `已澄清 ${clarifiedCount} / ${notReady.length} · 初始全部 ready=false`;
+    sumEl.className = `badge big ${clarifiedCount ? 'ready' : 'notready'}`;
+  }
+  const modeEl = $('#clarify-mode-note');
+  if (modeEl) {
+    modeEl.innerHTML = state.liveMode.available
+      ? `<span class="badge mode live">本地实时沙箱</span> 已连接 <code>127.0.0.1</code> 本机服务：每次回答变动都会实时调用 <code>drawing_to_spec</code> + <code>build123d 0.15</code> 沙箱（<code>scripts/serve_webui_v2_demo.py</code>）。`
+      : `<span class="badge mode pre">离线预计算真 build123d 网格</span> 静态离线包：部分回答的拒绝在本地门禁即时判定；全部回答命中预计算标准答案组时立即显示当时由 build123d 0.15 沙盒真实建出的 STL 网格；其他组合需启动 <code>scripts/serve_webui_v2_demo.py</code> 本地实时沙箱。`;
+  }
   $('#clarify-cards').innerHTML = notReady
     .map((p) => {
+      const st = getClar(p.id);
+      const cl = clarifiedReadyResult(p);
       const chips = p.parameters
         .map((x) => `<span class="dim-chip">${esc(x.name)}=${esc(fmtVal(x.value))}${x.unit ? ' ' + esc(x.unit) : ''}</span>`)
         .join('');
+      const answeredCount = p.clarification.schema.controls.filter((c) => controlAnswered(c, st.answers[c.id])).length;
+      const totalControls = p.clarification.schema.controls.length;
+      const missN = missingControls(p).length;
+      const badgeRow = cl
+        ? `<div class="badge-row"><span class="badge ready" data-cl-card-state="ready">✓ READY · 人工澄清后构建</span><span class="badge na" data-cl-card-mode="${esc(st.mode === 'live' ? 'live' : 'offline-precomputed')}">${esc(st.mode === 'live' ? '本地实时沙箱' : '离线预计算真 build123d 网格')}</span></div>`
+        : `<div class="badge-row"><span class="badge notready" data-cl-card-state="${esc(st.result && st.result.status ? st.result.status : 'unanswered')}">Needs Clarification · ready=false</span><span class="badge na" data-cl-progress="${esc(String(answeredCount))}/${esc(String(totalControls))}">已答 ${esc(String(answeredCount))}/${esc(String(totalControls))}${missN ? ` · 还差 ${missN} 条` : ' · 待门禁判定'}</span><span class="badge na">无 3D 模型 · 拒绝硬猜</span></div>`;
       return (
-        `<article class="clarify-card" data-clarify-part="${esc(p.id)}" id="clarify-${esc(p.id)}">` +
+        `<article class="clarify-card ${cl ? 'clarified-ready' : ''}" data-clarify-part="${esc(p.id)}" id="clarify-${esc(p.id)}">` +
         `<div class="cc-head">` +
         `<img src="${esc(p.png)}" alt="${esc(p.id)} 工程图" data-zoom="${esc(p.png)}" width="132" height="92" />` +
         `<div class="cc-title">` +
         `<div class="mono muted small">${esc(p.id)} · ${esc(p.family)} · part_type=${esc(p.part_type)}</div>` +
         `<h3>${esc(p.title)}</h3>` +
-        `<div class="badge-row"><span class="badge notready">Needs Clarification · ready=false</span><span class="badge na">无 3D 模型 · 拒绝硬猜</span></div>` +
+        badgeRow +
         `</div></div>` +
         `<p class="cc-summary">${esc(p.summary)}</p>` +
         `<div class="cc-params">${chips}</div>` +
-        `<div class="cc-oq-label">open_questions · 全部 ${p.open_questions.length} 条（原文）</div>` +
-        oqListHtml(p.open_questions, p.id) +
-        `<div class="cc-foot"><span class="muted small">未生成几何 · 无占位方块</span><button type="button" class="btn" data-focus-part="${esc(p.id)}">查看原图与提取尺寸 ↑</button></div>` +
+        `<div class="cc-oq-label">open_questions · 全部 ${p.open_questions.length} 条（原文照录 · 1:1 对应下方每个控件）</div>` +
+        clarifyOqHtml(p) +
+        clarifyResultHtml(p) +
+        `<div class="cc-foot"><span class="muted small">${cl ? '已由真实 build123d 沙箱构建' : '未生成几何 · 无占位方块'}</span>` +
+        `<span class="cc-foot-btns">` +
+        `<button type="button" class="btn" data-focus-part="${esc(p.id)}">查看原图与提取尺寸 ↑</button>` +
+        `<button type="button" class="cl-reset" data-cl-reset="${esc(p.id)}" ${Object.keys(st.answers).length === 0 && !st.result ? 'disabled' : ''}>重置为未确认（恢复 ready=false）</button>` +
+        `</span></div>` +
         `</article>`
       );
     })
@@ -772,6 +1037,42 @@ async function loadMesh(part) {
   return doc;
 }
 
+async function loadClarifyMesh(partId, clarResult) {
+  const r = clarResult;
+  if (r && r.mesh && Array.isArray(r.mesh.positions)) {
+    // live sandbox inline mesh (POST /api/clarify response)
+    diag.meshLoads['clarify:' + partId] = { file: 'inline:/api/clarify', triangles: r.mesh.triangles, vertices: r.mesh.vertices, status: 'ok' };
+    return r.mesh;
+  }
+  const file = (r.mesh && r.mesh.file) || (r.mesh_summary && r.mesh_summary.file);
+  if (!file) throw new Error(`clarified result for ${partId} has no mesh file`);
+  const key = `clarify:${file}`;
+  if (meshCache.has(key)) return meshCache.get(key);
+  const resp = await fetch(file);
+  if (!resp.ok) throw new Error(`${file}: HTTP ${resp.status}`);
+  const doc = await resp.json();
+  meshCache.set(key, doc);
+  diag.meshLoads['clarify:' + partId] = { file, triangles: doc.triangles, vertices: doc.vertices, status: 'ok' };
+  return doc;
+}
+
+function clarifiedViewPart(part, st) {
+  const r = st.result;
+  const summary = (r.spec_v2 && r.spec_v2.summary) || part.summary;
+  return {
+    ...part,
+    ready: true,
+    clarified: true,
+    summary,
+    open_questions: [],
+    parameters: r.parameters || [],
+    derived_items: r.derived_items || [],
+    provenance: r.provenance || null,
+    build: r.build,
+    mesh: r.mesh && r.mesh.file ? r.mesh : r.mesh_summary || r.mesh,
+  };
+}
+
 async function selectPart(id, opts = {}) {
   const part = state.byId.get(id);
   if (!part) return;
@@ -779,32 +1080,230 @@ async function selectPart(id, opts = {}) {
   diag.selected = id;
   updateSidebarActive();
 
-  if (part.ready) {
+  const st = getClar(id);
+  const clarifiedReady = !!(st.result && st.result.ready);
+
+  if (part.ready || clarifiedReady) {
     $('#viewer-wrap').hidden = false;
     $('#clarify-wrap').hidden = true;
     $('#viewer-title').textContent = `${part.id} · ${part.title} · 加载真实网格…`;
     const token = ++selectToken;
     try {
-      const mesh = await loadMesh(part);
+      let viewPart = part;
+      let mesh;
+      if (clarifiedReady) {
+        viewPart = clarifiedViewPart(part, st);
+        mesh = await loadClarifyMesh(part.id, st.result);
+      } else {
+        mesh = await loadMesh(part);
+      }
       if (token !== selectToken) return;
-      viewer.setPart(part, mesh);
+      viewer.setPart(viewPart, mesh);
+      renderInspector(viewPart);
     } catch (err) {
       if (token !== selectToken) return;
       diag.errors.push(`mesh load failed for ${part.id}: ${String(err)}`);
       viewer.showError(part, String(err && err.message ? err.message : err));
+      renderInspector(clarifiedReady ? clarifiedViewPart(part, st) : part);
     }
   } else {
     $('#viewer-wrap').hidden = true;
     $('#clarify-wrap').hidden = false;
     renderClarifyStage(part);
+    renderInspector(part);
   }
-  renderInspector(part);
   if (!opts.silentHash) {
     try {
       history.replaceState(null, '', `#part=${encodeURIComponent(id)}`);
     } catch (_) {
       /* ignore */
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Clarification state machine (client gate + offline precomputed / live API)
+// ---------------------------------------------------------------------------
+function readWidgetAnswer(widget, control) {
+  if (control.kind === 'confirm') {
+    const cb = widget.querySelector('.cl-check');
+    return cb && cb.checked ? true : undefined;
+  }
+  if (control.kind === 'numbers') {
+    const out = {};
+    let any = false;
+    let all = true;
+    for (const f of control.fields || []) {
+      const el = widget.querySelector(`.cl-num[data-cl-field="${f.name}"]`);
+      const v = el && el.value !== '' ? Number(el.value) : NaN;
+      if (Number.isFinite(v)) {
+        out[f.name] = v;
+        any = true;
+      } else {
+        all = false;
+      }
+    }
+    if (!any) return undefined;
+    return all ? out : { __partial: true, ...out };
+  }
+  if (control.kind === 'choice') {
+    const r = widget.querySelector('.cl-radio:checked');
+    if (!r) return undefined;
+    const opt = (control.options || []).find((o) => o.value === r.value);
+    if (opt && opt.requires_fields) {
+      const fields = {};
+      for (const f of control.fields || []) {
+        const el = widget.querySelector(`.cl-num[data-cl-field="${f.name}"]`);
+        const v = el && el.value !== '' ? Number(el.value) : NaN;
+        if (Number.isFinite(v)) fields[f.name] = v;
+      }
+      return { choice: r.value, fields };
+    }
+    return r.value;
+  }
+  return undefined;
+}
+
+function setClarifyDiag(partId) {
+  const part = state.byId.get(partId);
+  const st = getClar(partId);
+  const total = part.clarification.schema.controls.length;
+  const answered = part.clarification.schema.controls.filter((c) => controlAnswered(c, st.answers[c.id])).length;
+  diag.clarify[partId] = {
+    answered,
+    total,
+    remaining: total - answered,
+    ready: !!(st.result && st.result.ready),
+    status: st.result ? st.result.status : 'unanswered',
+    mode: st.mode,
+    meshFile: st.result && st.result.mesh ? st.result.mesh.file || null : null,
+  };
+}
+
+let clarifyRenderTimer = null;
+function scheduleClarifyRender(partId, immediate) {
+  if (clarifyRenderTimer) clearTimeout(clarifyRenderTimer);
+  clarifyRenderTimer = setTimeout(() => {
+    clarifyRenderTimer = null;
+    evaluateClarification(partId);
+  }, immediate ? 0 : 380);
+}
+
+async function evaluateClarification(partId) {
+  const part = state.byId.get(partId);
+  if (!part || !part.clarification) return;
+  const st = getClar(partId);
+  const cl = part.clarification;
+  const missing = missingControls(part);
+  let result;
+  let mode;
+  if (missing.length) {
+    result = {
+      ready: false,
+      status: 'incomplete',
+      open_questions: missing.map((c) => c.verbatim_question),
+      remaining_control_ids: missing.map((c) => c.id),
+      remaining_count: missing.length,
+      answered_count: cl.schema.controls.length - missing.length,
+    };
+    mode = 'client-gate';
+  } else if (state.liveMode.available) {
+    st.busy = true;
+    st.result = null;
+    st.mode = 'live-pending';
+    try {
+      const resp = await fetch('./api/clarify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image_id: partId, answers: st.answers }),
+      });
+      if (!resp.ok) throw new Error(`api/clarify HTTP ${resp.status}`);
+      const j = await resp.json();
+      result = j;
+      mode = 'live';
+      diag.clarifyEvents.push({ part: partId, mode: 'live', status: j.status, ready: !!j.ready });
+    } catch (err) {
+      diag.errors.push(`api/clarify failed for ${partId}: ${String(err)}`);
+      result = { ready: false, status: 'api_error', open_questions: [], message: String(err && err.message ? err.message : err) };
+      mode = 'live-error';
+    }
+    st.busy = false;
+  } else {
+    const match = (cl.precomputed || []).find((p) => sameAnswers(p.answers, st.answers));
+    if (match) {
+      result = match;
+      mode = 'offline-precomputed';
+      diag.clarifyEvents.push({ part: partId, mode: 'offline-precomputed', status: match.status, ready: !!match.ready, variant: match.id });
+    } else {
+      result = {
+        ready: false,
+        status: 'not_precomputed',
+        open_questions: [],
+        message: cl.offline_note,
+      };
+      mode = 'offline-miss';
+      diag.clarifyEvents.push({ part: partId, mode: 'offline-miss', status: 'not_precomputed', ready: false });
+    }
+  }
+  st.result = result;
+  st.mode = mode;
+  setClarifyDiag(partId);
+  renderSidebar();
+  renderClarifyCards();
+  if (result && result.ready) {
+    // clarified to ready=true -> show the real build123d 3D mesh right away
+    await selectPart(partId, { silentHash: true });
+  } else if (state.selected === partId) {
+    $('#viewer-wrap').hidden = true;
+    $('#clarify-wrap').hidden = false;
+    renderClarifyStage(part);
+    renderInspector(part);
+    updateSidebarActive();
+  }
+}
+
+function resetClarification(partId) {
+  const part = state.byId.get(partId);
+  if (!part || !part.clarification) return;
+  state.clarifyState.set(partId, { answers: {}, result: null, mode: null, busy: false });
+  diag.clarifyEvents.push({ part: partId, mode: 'reset', status: 'unanswered', ready: false });
+  setClarifyDiag(partId);
+  renderSidebar();
+  renderClarifyCards();
+  if (state.selected === partId) {
+    $('#viewer-wrap').hidden = true;
+    $('#clarify-wrap').hidden = false;
+    viewer.clearCurrent();
+    renderClarifyStage(part);
+    renderInspector(part);
+    updateSidebarActive();
+  } else {
+    updateSidebarActive();
+  }
+}
+
+function onClarifyWidgetEvent(e) {
+  const widget = e.target.closest('.cl-widget');
+  if (!widget) return;
+  const partId = widget.dataset.clPart;
+  const controlId = widget.dataset.clControl;
+  const part = state.byId.get(partId);
+  if (!part || !part.clarification) return;
+  const control = part.clarification.schema.controls.find((c) => c.id === controlId);
+  if (!control) return;
+  const st = getClar(partId);
+  const ans = readWidgetAnswer(widget, control);
+  const wasAnswered = controlAnswered(control, st.answers[controlId]);
+  if (ans === undefined) delete st.answers[controlId];
+  else st.answers[controlId] = ans;
+  const nowAnswered = controlAnswered(control, st.answers[controlId]);
+  diag.clarifyEvents.push({ part: partId, control: controlId, event: e.type, answered: nowAnswered });
+  // change (radio / checkbox / committed number blur): immediate re-evaluation;
+  // typing: only re-evaluate when a control flips between unanswered/answered
+  if (e.type === 'change') {
+    scheduleClarifyRender(partId, true);
+  } else if (wasAnswered !== nowAnswered) {
+    scheduleClarifyRender(partId, false);
   }
 }
 
@@ -944,11 +1443,31 @@ function wireEvents() {
       focusPartFromCard(focusBtn.dataset.focusPart);
       return;
     }
+    const resetBtn = e.target.closest('[data-cl-reset]');
+    if (resetBtn) {
+      e.preventDefault();
+      resetClarification(resetBtn.dataset.clReset);
+      return;
+    }
+    const view3d = e.target.closest('[data-cl-view3d]');
+    if (view3d) {
+      selectPart(view3d.dataset.clView3d);
+      const wb = $('#workbench');
+      if (wb) wb.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
+    if (e.target.closest('.cl-widget') || e.target.closest('input') || e.target.closest('label') || e.target.closest('button')) {
+      return; // clarification controls / buttons handle their own events
+    }
     const card = e.target.closest('.clarify-card');
     if (card) {
       focusPartFromCard(card.dataset.clarifyPart);
     }
   });
+
+  // clarification answer widgets (delegated so re-rendered cards keep working)
+  document.addEventListener('input', onClarifyWidgetEvent);
+  document.addEventListener('change', onClarifyWidgetEvent);
 
   // lightbox close
   $('#lightbox').addEventListener('click', (e) => {
@@ -976,6 +1495,30 @@ async function main() {
   const data = await resp.json();
   state.data = data;
   for (const p of data.parts) state.byId.set(p.id, p);
+
+  // Local live-sandbox detection (scripts/serve_webui_v2_demo.py overrides
+  // ./mode.json at request time). Static offline bundle serves live_api=false -> 200.
+  try {
+    const mresp = await fetch('./mode.json', { cache: 'no-store' });
+    if (mresp.ok) {
+      const mj = await mresp.json();
+      if (mj && mj.live_api) {
+        state.liveMode = { available: true, mode: 'live', build123d: mj.build123d_version || null };
+      }
+    }
+  } catch (_) {
+    /* stays offline-precomputed */
+  }
+  const pill = $('#offline-pill');
+  if (pill) {
+    pill.textContent = state.liveMode.available
+      ? '本地实时沙箱 · 127.0.0.1 本机服务 · 零外部请求'
+      : '离线 · 零 CDN · three.js 0.188.0 (MIT)';
+  }
+  diag.liveMode = state.liveMode;
+  for (const p of data.parts) {
+    if (p.clarification) setClarifyDiag(p.id);
+  }
 
   let theme = 'dark';
   try {
@@ -1015,7 +1558,9 @@ async function main() {
 window.__demo = {
   selectPart,
   switchTab,
+  resetClarification,
   getState: () => ({ selected: state.selected, tab: state.tab, shade: state.shade, colorIndex: state.colorIndex }),
+  getClarify: (id) => JSON.parse(JSON.stringify(diag.clarify[id] || null)),
   diag,
 };
 

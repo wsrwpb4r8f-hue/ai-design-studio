@@ -58,6 +58,7 @@ if str(REPO_ROOT) not in sys.path:
 import numpy as np  # noqa: E402
 
 from ais.pipeline.drawing_to_spec import map_prediction_record  # noqa: E402
+from ais.pipeline import clarification_session  # noqa: E402
 from ais.pipeline import run_part  # noqa: E402
 from ais.sandbox import SandboxConfig  # noqa: E402
 from ais.spec import validate_spec  # noqa: E402
@@ -346,6 +347,135 @@ def _jsonable_value(v: Any) -> Any:
     return str(v)
 
 
+# ---------------------------------------------------------------------------
+# Interactive clarification loop (4 ready=false drawings)
+# ---------------------------------------------------------------------------
+def _analytic_volume_from_v1(spec_v1: Mapping[str, Any]) -> float | None:
+    """Independent analytic volume (mm^3) for the 4 clarified families."""
+    pm = {p["name"]: float(p["value"]) for p in spec_v1.get("parameters") or []}
+    pt = spec_v1.get("part_type")
+    features = spec_v1.get("features") or []
+    if pt == "heat_sink":
+        f2 = next(f for f in features if f["type"] == "box_array")
+        cnt = int(f2["positions"]["count"])
+        return (
+            pm["length"] * pm["width"] * pm["base_height"]
+            + cnt * pm["fin_length"] * pm["fin_thickness"] * pm["fin_height"]
+        )
+    if pt == "enclosure":
+        r = pm["hole_diameter"] / 2.0
+        return (
+            pm["length"] * pm["width"] * pm["height"]
+            - pm["inner_length"] * pm["inner_width"] * pm["cavity_height"]
+            - 4.0 * math.pi * r * r * pm["bottom_thickness"]
+        )
+    if pt == "bridge_block":
+        r = pm["hole_diameter"] / 2.0
+        n = len(next(f for f in features if f["type"] == "through_hole")["positions"]["points"])
+        return (
+            pm["length_overall"] * pm["width_overall"] * pm["height_overall"]
+            - pm["cutout_length"] * pm["cutout_width"] * pm["height_overall"]
+            - n * math.pi * r * r * pm["height_overall"]
+        )
+    if pt == "bracket":
+        r = pm["hole_diameter"] / 2.0
+        base = pm["overall_length"] * pm["overall_width"] * pm["base_thickness"]
+        plate_extra = (
+            pm["plate_thickness"] * pm["overall_width"] * (pm["total_height"] - pm["base_thickness"])
+        )
+        return base + plate_extra - 2.0 * math.pi * r * r * pm["base_thickness"] - 2.0 * math.pi * r * r * pm["plate_thickness"]
+    return None
+
+
+def _build_clarification_data(
+    rec: Mapping[str, Any],
+    *,
+    image_id: str,
+    sandbox_config: SandboxConfig,
+    clarify_meshes: dict[str, dict[str, Any]],
+    clarify_summary: dict[str, int],
+) -> dict[str, Any]:
+    cs = clarification_session
+    schema = cs.build_clarification_schema(rec)
+    family = schema["family"]
+
+    # 1) strictly unanswered default: ready=false, no geometry, all questions listed
+    empty = cs.apply_answers(rec, {}, build=False)
+    if empty["ready"] or empty["spec_v1"] is not None or empty["mesh"] is not None or empty["build"] is not None:
+        raise RuntimeError(f"{image_id}: unanswered clarification must stay ready=false with no geometry")
+    if list(empty["open_questions"]) != [c["verbatim_question"] for c in schema["controls"]]:
+        raise RuntimeError(f"{image_id}: unanswered clarification must list every verbatim open_question")
+    clarify_summary["empty_refusals_checked"] += 1
+
+    # 2) one-answer partial refusal for EVERY control (verified at build time)
+    variants = cs.CANONICAL_ANSWER_SETS[family]
+    first = variants[0]["answers"]
+    for c in schema["controls"]:
+        part_out = cs.apply_answers(rec, {c["id"]: first[c["id"]]}, build=False)
+        if part_out["ready"] or part_out["spec_v1"] is not None or part_out["mesh"] is not None:
+            raise RuntimeError(f"{image_id}: 1-answer partial {c['id']} must stay ready=false with no geometry")
+        if len(part_out["open_questions"]) != len(schema["controls"]) - 1:
+            raise RuntimeError(f"{image_id}: 1-answer partial {c['id']} must list the remaining open_questions")
+        clarify_summary["partial_refusals_checked"] += 1
+
+    # 3) precompute verified real build123d meshes for the canonical complete-answer sets
+    precomputed: list[dict[str, Any]] = []
+    for variant in variants:
+        ans = cs.normalize_answers(schema, variant["answers"])
+        if len(ans) != len(schema["controls"]):
+            raise RuntimeError(f"{image_id}/{variant['id']}: canonical answer set does not cover every control")
+        mesh_key = f"{image_id}__{variant['id']}"
+        mesh_file = f"data/clarify/{mesh_key}.json"
+        out = cs.apply_answers(
+            rec, ans, build=True, sandbox_config=sandbox_config, mesh_file=mesh_file
+        )
+        if not out["ready"] or out["status"] != "clarified_ready":
+            raise RuntimeError(f"{image_id}/{variant['id']}: canonical answers did not become ready: {out['open_questions']}")
+        b = out["build"]
+        if not (b["validate_spec_ok"] and b["build_pass"] and b["solid_count"] == 1):
+            raise RuntimeError(f"{image_id}/{variant['id']}: build failed: {json.dumps(b, ensure_ascii=False)[:400]}")
+        for gid in ("C1", "C2", "C3", "C4"):
+            if b["gates"].get(gid) != "pass":
+                raise RuntimeError(f"{image_id}/{variant['id']}: gate {gid}={b['gates'].get(gid)}")
+        want = _analytic_volume_from_v1(out["spec_v1"])
+        if want is None or abs(out["build"]["volume_mm3"] - want) / want > 1e-6:
+            raise RuntimeError(f"{image_id}/{variant['id']}: volume {out['build']['volume_mm3']} != analytic {want}")
+        clarify_meshes[mesh_key] = out["mesh"]
+        precomputed.append(
+            {
+                "id": variant["id"],
+                "name": variant["name"],
+                "note": variant.get("note", ""),
+                "answers": ans,
+                "answers_key": cs.answers_fingerprint(ans),
+                "ready": True,
+                "status": out["status"],
+                "provenance": out["provenance"],
+                "parameters": out["parameters"],
+                "derived_items": out["derived_items"],
+                "build": dict(b),
+                "mesh": out["mesh_summary"],
+                "analytic_volume_mm3": round(float(want), 6),
+            }
+        )
+        clarify_summary["precomputed_meshes"] += 1
+
+    clarify_summary["parts"] += 1
+    clarify_summary["controls"] += len(schema["controls"])
+    clarify_summary["precomputed_sets"] += len(precomputed)
+    return {
+        "schema_version": schema["schema_version"],
+        "family": family,
+        "readiness_policy": schema["readiness_policy"],
+        "schema": schema,
+        "precomputed": precomputed,
+        "offline_note": (
+            "离线静态包只预计算并附带上述标准答案组的真实 build123d 网格；"
+            "其他答案组合请用 scripts/serve_webui_v2_demo.py 启动本地实时沙箱（真正的 drawing_to_spec + build123d 0.15 沙盒）。"
+        ),
+    }
+
+
 def build_demo_data(
     fixtures_dir: Path,
     *,
@@ -528,6 +658,31 @@ def build_demo_data(
     n_ready = sum(1 for p in parts if p["ready"])
     n_built = sum(1 for p in parts if p["ready"] and p["build"] and p["build"].get("build_pass"))
 
+    # ---- interactive clarification loop data (4 ready=false parts) ----------
+    clarify_meshes: dict[str, dict[str, Any]] = {}
+    clarify_summary = {
+        "parts": 0,
+        "controls": 0,
+        "precomputed_sets": 0,
+        "precomputed_meshes": 0,
+        "partial_refusals_checked": 0,
+        "empty_refusals_checked": 0,
+    }
+    for part in parts:
+        if part["ready"]:
+            continue
+        rec = next((r for r in predictions if r.get("image_id") == part["id"]), None)
+        if rec is None:
+            raise RuntimeError(f"{part['id']}: ready=false part has no prediction record")
+        clar = _build_clarification_data(
+            rec,
+            image_id=part["id"],
+            sandbox_config=sandbox_config or SandboxConfig(wall_seconds=60.0, cpu_seconds=40),
+            clarify_meshes=clarify_meshes,
+            clarify_summary=clarify_summary,
+        )
+        part["clarification"] = clar
+
     sources = [
         {
             "file": PREDICTIONS_NAME,
@@ -616,6 +771,7 @@ def build_demo_data(
             "open_questions_total": oq_total,
         },
         "parts": parts,
+        "clarification_summary": clarify_summary,
         "safe_gate": {
             "metrics": {
                 "passed": sum(1 for s in safe_items if s["needs_clarification"] and s["blocks_codegen"]),
@@ -671,7 +827,7 @@ def build_demo_data(
             "three_js_version": "0.188.0",
         },
     }
-    return {"data": data, "meshes": meshes}
+    return {"data": data, "meshes": meshes, "clarify_meshes": clarify_meshes}
 
 
 def _build123d_version() -> str:
@@ -737,6 +893,22 @@ def write_bundle(
     _write_json(out_dir / "data" / "demo-data.json", data)
     for image_id, doc in meshes.items():
         _write_json(out_dir / "data" / "meshes" / f"{image_id}.json", doc)
+    for key, doc in (built.get("clarify_meshes") or {}).items():
+        _write_json(out_dir / "data" / "clarify" / f"{key}.json", doc)
+    # mode.json: static bundle says live_api=false; scripts/serve_webui_v2_demo.py
+    # overrides this exact path with live_api=true when serving the live sandbox.
+    _write_json(
+        out_dir / "mode.json",
+        {
+            "live_api": False,
+            "mode": "static-offline-precomputed",
+            "clarification_summary": data.get("clarification_summary") or {},
+            "note": (
+                "静态离线包：此文件由 build_webui_v2_demo.py 写出（live_api=false，使用离线预计算真 build123d 网格）；"
+                "用 scripts/serve_webui_v2_demo.py 提供时该路径被覆盖为 live_api=true（本地实时沙箱）。"
+            ),
+        },
+    )
 
     # 4) vendored three.js 0.188.0 (MIT) — copied from the repo vendor dir
     vendor_src_manifest = load_json(VENDOR_SRC / "VENDOR_MANIFEST.json")
@@ -833,6 +1005,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(
         f"      ready {data['counts']['ready']}/{data['counts']['total']} · build_pass {data['counts']['build_pass']}/{data['counts']['ready']} · "
         f"derived {data['counts']['derived_total']} · open_questions {data['counts']['open_questions_total']} · meshes {len(built['meshes'])}"
+    )
+    cs = data.get("clarification_summary") or {}
+    print(
+        f"      clarification: parts {cs.get('parts')} · controls {cs.get('controls')} · precomputed sets {cs.get('precomputed_sets')} · "
+        f"meshes {cs.get('precomputed_meshes')} · partial refusals checked {cs.get('partial_refusals_checked')}"
     )
 
     print(f"[2/3] writing bundle to {out_dir} ...")

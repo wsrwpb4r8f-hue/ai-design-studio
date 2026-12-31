@@ -72,6 +72,35 @@ SUPPORTED_FAMILIES: tuple[str, ...] = (
     "counterbore_plate",
 )
 _READY_FAMILIES = frozenset(SUPPORTED_FAMILIES)
+# Families that stay ready=false by default and can only become ready after an
+# explicit, documented user clarification (see ais/pipeline/clarification_session.py).
+CLARIFIABLE_FAMILIES: tuple[str, ...] = ("bracket", "enclosure", "bridge_block")
+_CLARIFIABLE = frozenset(CLARIFIABLE_FAMILIES)
+_CLAR_MARKER_PREFIX = "clar:"
+_V1_FEATURE_TYPES = frozenset(
+    {"box", "cylinder", "tube", "through_hole", "counterbored_hole", "through_slot", "corner_fillet", "box_array"}
+)
+
+
+def _clar_markers(desc: str | None) -> dict[str, str]:
+    """Parse ``| clar:k=v;k2=v2`` clarification markers appended to part_description.
+
+    The markers are a machine-readable record of explicit user answers (only
+    ever written by clarification_session.py after the user answered the exact
+    verbatim open_question).  They never appear in an un-clarified drawing.
+    """
+    out: dict[str, str] = {}
+    for seg in str(desc or "").split("|"):
+        seg = seg.strip()
+        if not seg.lower().startswith(_CLAR_MARKER_PREFIX):
+            continue
+        for tok in seg[len(_CLAR_MARKER_PREFIX):].split(";"):
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                k, v = k.strip(), v.strip()
+                if k:
+                    out[k] = v
+    return out
 
 _COUNT_ROLES = frozenset({"bolt_count", "fin_count", "hole_count"})
 _DEG_ROLES = frozenset({"start_angle"})
@@ -203,6 +232,7 @@ def _normalize_parameters(parameters: Sequence[Mapping[str, Any]] | None) -> lis
             continue
         unit = str(p.get("unit") or "mm").strip().lower() or "mm"
         conf = p.get("confidence")
+        src = str(p.get("source") or "image_estimate").strip().lower()
         out.append(
             {
                 "raw_name": name,
@@ -210,6 +240,9 @@ def _normalize_parameters(parameters: Sequence[Mapping[str, Any]] | None) -> lis
                 "unit": unit,
                 "confidence": float(conf) if _is_num(conf) else None,
                 "evidence_ref": p.get("evidence_ref") if isinstance(p.get("evidence_ref"), str) else None,
+                "source": "user_clarification" if src == "user_clarification" else "image_estimate",
+                "note": str(p.get("clarification_note") or "")[:200],
+                "description": str(p.get("description") or "")[:200],
             }
         )
     # Canonical order: name.  Input order is never allowed to matter.
@@ -306,6 +339,29 @@ def _role_for_param(name: str) -> str:
     """Map a parameter name to a geometric role purely by domain semantics."""
     n = (name or "").strip().lower()
 
+    # clarification-only roles (only supplied by clarification_session.py as
+    # source=user_clarification; never present in an un-clarified drawing)
+    if n == "plate_thickness":
+        return "plate_thickness"
+    if n == "base_thickness":
+        return "base_thickness"
+    if n == "bottom_thickness":
+        return "bottom_thickness"
+    if n == "top_thickness":
+        return "top_thickness"
+    if n == "upper_hole_z":
+        return "upper_hole_z"
+    if n == "upper_hole_y1":
+        return "upper_hole_y1"
+    if n == "upper_hole_y2":
+        return "upper_hole_y2"
+    if n == "fin_gap":
+        return "fin_gap"
+    if n == "cutout_x":
+        return "cutout_x"
+    if n == "cutout_y":
+        return "cutout_y"
+
     # spot-face / counterbore
     if "counterbore" in n or "cbore" in n or "spotface" in n:
         return "counterbore_depth" if "depth" in n else "counterbore_d"
@@ -390,6 +446,8 @@ def _role_for_param(name: str) -> str:
             return "hole_x2"
         if tail in ("y", "y1") or head in ("hole_y", "hole_y1"):
             return "hole_y"
+        if tail == "y2" or head == "hole_y2":
+            return "hole_y2"
         if "offset" in n or "inset" in n or "distance" in n or "edge" in n:
             return "hole_offset"
         if "diameter" in n or "dia" in n or n.endswith("_d"):
@@ -439,6 +497,9 @@ def _classify(roles: Mapping[str, dict[str, Any]], dims: Sequence[Mapping[str, A
         return "disk"
     if {"left_step_length", "center_step_length", "right_step_length", "center_d", "end_d"} & r:
         return "shaft"
+    # clarified L-bracket: base_thickness + plate_thickness + overall length/width + hole_d
+    if {"base_thickness", "plate_thickness", "length", "width"} <= r:
+        return "bracket"
     if {"length", "width", "thickness", "hole_d"} <= r:
         if "hole_offset" in r:
             return "plate"
@@ -521,6 +582,7 @@ class _Draft:
         self.known_linear: list[float] = []
         self.used_params: set[str] = set()
         self.count_metadata: list[dict[str, Any]] = []
+        self.clarified: bool = False
 
     # -- params ------------------------------------------------------------
     def add_direct(
@@ -537,22 +599,38 @@ class _Draft:
         val = float(raw["value"])
         lo, hi = _v_bounds(val, u)
         conf = raw.get("confidence")
+        is_user = str(raw.get("source") or "") == "user_clarification"
+        note = str(raw.get("note") or "").strip()
+        if is_user:
+            provenance = "user_clarification"
+            provenance_label = "人工确认 (user_clarification)"
+        else:
+            provenance = "drawing"
+            provenance_label = "图纸提取 (drawing)"
         d = {
             "name": pname,
             "value": _clean_num(val),
             "unit": u,
             "min": lo,
             "max": hi,
-            "description": description[:200],
-            "source": "image_estimate",
-            "confirmed": False,
+            "description": (description or str(raw.get("description") or pname))[:200],
+            "source": "user_clarification" if is_user else "image_estimate",
+            "confirmed": True if is_user else False,
             "criticality": criticality,
-            "confidence": float(conf) if conf is not None else 0.9,
-            "estimated": True,
+            "confidence": 1.0 if is_user else (float(conf) if conf is not None else 0.9),
+            "estimated": (not is_user),
+            "provenance": provenance,
+            "provenance_label": provenance_label,
             "evidence_ref": raw.get("evidence_ref") or "E1",
-            "estimate_note": f"drawing read: {raw['raw_name']}={_fmt(val)} {u}",
+            "estimate_note": (
+                f"user clarification: {note or description}"[:200]
+                if is_user
+                else f"drawing read: {raw['raw_name']}={_fmt(val)} {u}"
+            ),
             "derived": False,
         }
+        if is_user and note:
+            d["clarification_note"] = note
         self.params.append(d)
         self.used_params.add(str(raw["raw_name"]))
         return d
@@ -582,6 +660,8 @@ class _Draft:
             "criticality": criticality,
             "derived": True,
             "derivation": derivation,
+            "provenance": "derived",
+            "provenance_label": "推导 (derived, 见 derivation)",
         }
         self.params.append(d)
         return d
@@ -1415,11 +1495,13 @@ def _map_heat_sink(
     roles: Mapping[str, dict[str, Any]], dims: Sequence[Mapping[str, Any]], desc: str = ""
 ) -> _Draft:
     draft = _Draft("heat_sink", "heat_sink", "散热底座（矩形底板 + 线性鳍片阵列）")
+    clar = _clar_markers(desc)
     L = roles.get("length")
     W = roles.get("width")
     TH = roles.get("height")
     BH = roles.get("base_height")
     FP = roles.get("fin_pitch")
+    FG = roles.get("fin_gap")
     FW = roles.get("fin_thickness")
     FC = roles.get("fin_count")
     FL = roles.get("fin_length")
@@ -1434,7 +1516,7 @@ def _map_heat_sink(
         missing.append("total_height（总高）")
     if not BH:
         missing.append("base_height（底板厚）")
-    if not FP:
+    if not FP and not FG:
         missing.append("fin_spacing / fin_pitch（鳍片间距）")
     if not FW:
         missing.append("fin_thickness（鳍片厚）")
@@ -1442,29 +1524,59 @@ def _map_heat_sink(
         draft.question("缺少必要参数：" + "、".join(missing) + "，无法确定散热底座几何。")
         return draft
 
-    Lv, Wv, THv, BHv, FPv, FWv = (
+    Lv, Wv, THv, BHv, FWv = (
         float(L["value"]),
         float(W["value"]),
         float(TH["value"]),
         float(BH["value"]),
-        float(FP["value"]),
         float(FW["value"]),
     )
     # Slot-vs-pitch semantics: an explicit "pitch"/"中心距" name means centre-to-centre;
-    # a bare "spacing" is ambiguous between centre pitch and clear gap.
-    pitch_name = str(FP["raw_name"]).lower()
-    pitch_is_explicit = ("pitch" in pitch_name) or ("center" in pitch_name) or ("center_to_center" in pitch_name)
+    # a bare "spacing" is ambiguous between centre pitch and clear gap.  A user
+    # clarification (fin_gap = clear gap, source=user_clarification) resolves the
+    # ambiguity explicitly: centre pitch = gap + fin thickness.
+    gap_mode = FG is not None and FP is None
+    gap_v = 0.0
+    if gap_mode:
+        gap_v = float(FG["value"])
+        FPv = gap_v + FWv
+        pitch_name = "fin_gap"
+        pitch_is_explicit = True
+        draft.used_params.add(str(FG["raw_name"]))
+    else:
+        FPv = float(FP["value"])
+        pitch_name = str(FP["raw_name"]).lower()
+        pitch_is_explicit = ("pitch" in pitch_name) or ("center" in pitch_name) or ("center_to_center" in pitch_name)
+    if FP is not None and FG is not None:
+        draft.question("fin_pitch 与 fin_gap 同时给出：间距语义冲突，无法确定阵列中心距。")
     desc_l = (desc or "").lower()
-    centered_declared = any(t in desc_l for t in ("centered", "centre", "center", "symmetric", "居中", "对称"))
-    unique_ok = bool(pitch_is_explicit and centered_declared and FC is not None and FL is not None)
+    centered_declared = (
+        any(t in desc_l for t in ("centered", "centre", "center", "symmetric", "居中", "对称"))
+        or clar.get("centered") == "true"
+    )
+    if clar.get("centered") == "from_edge":
+        draft.question("鳍片阵列从一侧边缘起排：起始偏移量未给出，无法唯一确定阵列位置（本演示仅支持居中对称 centered=true）。")
+    if clar.get("orient") not in (None, "x_full_length_array_y"):
+        draft.question("鳍片排布方向/宽度不是「沿 X 全长、沿 Y 阵列」：本演示的 build123d 生成器仅支持该方向。")
+    unique_ok = bool(pitch_is_explicit and centered_declared and FC is not None and FL is not None and not draft.questions)
 
     pL = draft.add_direct(L, description="底板长 X")
     pW = draft.add_direct(W, description="底板宽 Y")
     pTH = draft.add_direct(TH, description="总高 Z（含底板）")
     pBH = draft.add_direct(BH, description="底板厚 Z")
-    pFP = draft.add_direct(
-        FP, description="鳍片中心距 pitch（相邻鳍片中心到中心）" if pitch_is_explicit else "鳍片间距（中心距或净间隙语义未定）"
-    )
+    if gap_mode:
+        pFG = draft.add_direct(FG, description="鳍片净间隙 gap（用户澄清：fin_spacing 为净间隙）")
+        gap_deriv = (
+            f"fin_pitch = fin_gap + fin_thickness = {_fmt(gap_v)} + {_fmt(FWv)} = {_fmt(FPv)} mm "
+            f"(user clarification: fin_spacing is the clear gap, centre pitch = gap + thickness)"
+        )
+        pFP = draft.add_derived_param("fin_pitch", FPv, "mm", "鳍片中心距 pitch（= 净间隙 gap + 鳍片厚）", gap_deriv)
+        draft.add_derived_item("F2", "fin_pitch_mm", _clean_num(FPv), "mm", gap_deriv)
+    else:
+        pFP = draft.add_direct(
+            FP,
+            description="鳍片中心距 pitch（相邻鳍片中心到中心）" if pitch_is_explicit else "鳍片间距（中心距或净间隙语义未定）",
+        )
     pFW = draft.add_direct(FW, description="单片鳍片厚")
 
     # fin count: named parameter and/or the multiplicity of the fin-thickness dimension
@@ -1473,6 +1585,10 @@ def _map_heat_sink(
     if FC is not None:
         cnt = int(round(float(FC["value"])))
         draft.used_params.add(str(FC["raw_name"]))
+        # fin_count is kept as a v2 parameter so its provenance (drawing vs
+        # user_clarification) is explicit; v1 downgrade skips unit=count because
+        # the count lives inside the box_array positions in v1.0.
+        pFC = draft.add_direct(FC, description="鳍片数量（片）", unit="count")
     elif dim_counts:
         cnt = dim_counts[0]
 
@@ -1505,7 +1621,7 @@ def _map_heat_sink(
                 )
             else:
                 draft.question("鳍片数量未给出（缺少 fin_count 参数或标注重数）：无法确定鳍片阵列的实例数。")
-        if cnt is not None and cnt >= 1:
+        if cnt is not None and cnt >= 1 and not gap_mode:
             span_pitch = (cnt - 1) * FPv + FWv
             span_gap = cnt * FWv + (cnt - 1) * FPv
             margin_pitch = (Wv - span_pitch) / 2.0
@@ -1515,12 +1631,14 @@ def _map_heat_sink(
                 f"若 {cnt} 片×{_fmt(FWv)} mm 居中于 {_fmt(Wv)} mm 宽度：pitch 解释总占宽 {_fmt(span_pitch)} mm（每侧边距 {_fmt(margin_pitch)} mm），"
                 f"gap 解释总占宽 {_fmt(span_gap)} mm（每侧边距 {_fmt(margin_gap)} mm）——两种几何不同。"
             )
-        draft.question(f"鳍片阵列在底板 {_fmt(Wv)} mm 宽度上的定位未说明：居中对称（centered=true）还是从一侧边缘起排？")
+        if clar.get("centered") != "from_edge":
+            draft.question(f"鳍片阵列在底板 {_fmt(Wv)} mm 宽度上的定位未说明：居中对称（centered=true）还是从一侧边缘起排？")
         if FL is None:
             draft.question(f"鳍片长度未给出（无 fin_length 参数）：鳍片是否沿底板全长 {_fmt(Lv)} mm（X 方向）贯通布置？")
-        draft.question(
-            f"鳍片沿哪个方向排布（X 还是 Y）以及鳍片是否与底板同宽：参数仅给出 length={_fmt(Lv)}、width={_fmt(Wv)}，两者相等时尤难区分。"
-        )
+        if clar.get("orient") != "x_full_length_array_y":
+            draft.question(
+                f"鳍片沿哪个方向排布（X 还是 Y）以及鳍片是否与底板同宽：参数仅给出 length={_fmt(Lv)}、width={_fmt(Wv)}，两者相等时尤难区分。"
+            )
         draft.features.append(
             {
                 "id": "F1",
@@ -1594,34 +1712,39 @@ def _map_heat_sink(
             "derived": False,
         }
     )
-    draft.features.append(
-        {
-            "id": "F2",
-            "type": "box_array",
-            "params": {
-                "length": {"param": pFL["name"]},
-                "width": {"param": pFW["name"]},
-                "height": {"param": pFH["name"]},
-            },
-            "positions": {
-                "kind": "linear_array",
-                "axis": "y",
-                "count": int(cnt),
-                "pitch_param": pFP["name"],
-                "centered": True,
-            },
+    fc_is_user = str(FC.get("source") or "") == "user_clarification"
+    f2_feature = {
+        "id": "F2",
+        "type": "box_array",
+        "params": {
+            "length": {"param": pFL["name"]},
+            "width": {"param": pFW["name"]},
+            "height": {"param": pFH["name"]},
+        },
+        "positions": {
+            "kind": "linear_array",
+            "axis": "y",
+            "count": int(cnt),
+            "pitch_param": pFP["name"],
+            "centered": True,
+        },
+        "derived": True,
+        "derivation": array_deriv,
+        "derived_coordinates": {
+            "centres_y_centred_mm": ys_centred,
+            "centres_y_corner_mm": ys_corner,
             "derived": True,
             "derivation": array_deriv,
-            "derived_coordinates": {
-                "centres_y_centred_mm": ys_centred,
-                "centres_y_corner_mm": ys_corner,
-                "derived": True,
-                "derivation": array_deriv,
-                "item_id": d_arr["id"],
-            },
-            "count_sources": [f"parameter {FC['raw_name']}={cnt}"],
-        }
-    )
+            "item_id": d_arr["id"],
+        },
+        "count_sources": [
+            f"parameter {FC['raw_name']}={cnt}"
+            + (" (人工确认 user_clarification)" if fc_is_user else " (图纸提取 drawing)")
+        ],
+    }
+    if fc_is_user:
+        f2_feature["count_provenance"] = "user_clarification"
+    draft.features.append(f2_feature)
     draft.summary = (
         f"{_fmt(Lv)}×{_fmt(Wv)}×{_fmt(THv)} mm 散热底座：底板厚 {_fmt(BHv)} mm，"
         f"{cnt} 片 {_fmt(FLv)}×{_fmt(FWv)}×{_fmt(fin_h)} mm 鳍片沿 Y 以中心距 {_fmt(FPv)} mm 居中排布"
@@ -1629,58 +1752,227 @@ def _map_heat_sink(
     return draft
 
 
-def _map_bracket(roles: Mapping[str, dict[str, Any]], dims: Sequence[Mapping[str, Any]]) -> _Draft:
+def _map_bracket(
+    roles: Mapping[str, dict[str, Any]], dims: Sequence[Mapping[str, Any]], desc: str = ""
+) -> _Draft:
+    clar = _clar_markers(desc)
     draft = _Draft("bracket", "bracket", "多视图 L 形支架（未唯一确定）")
     L = roles.get("length")
     W = roles.get("width")
     T = roles.get("thickness")
     HD = roles.get("hole_d")
+    BT = roles.get("base_thickness")
+    PT = roles.get("plate_thickness")
+    THt = roles.get("height")  # total_height (vertical plate overall height)
+    HX1 = roles.get("hole_x1")
+    HX2 = roles.get("hole_x2")
+    HY = roles.get("hole_y")
+    UHZ = roles.get("upper_hole_z")
+    UHY1 = roles.get("upper_hole_y1")
+    UHY2 = roles.get("upper_hole_y2")
 
-    t_dims = [d for d in dims if d["kind"] == "thickness"]
-    if len(t_dims) >= 2:
-        vals = "、".join(_fmt(d["value_mm"]) for d in sorted(t_dims, key=lambda x: x["value_mm"]))
-        draft.question(
-            f"图纸含 {len(t_dims)} 条厚度标注（{vals} mm，kind=thickness）但只有单一 thickness 参数"
-            + (f"={_fmt(T['value'])} mm" if T else "")
-            + "：无法区分底板厚度与竖板厚度（重复/未区分厚度标注）。"
-        )
-    if HD is not None:
-        hc = _dim_counts_for(dims, float(HD["value"]), kinds=("diameter",))
-        n_txt = f"{hc[0]}×" if hc else ""
-        draft.question(
-            f"孔面归属不明：标注 {n_txt}Ø{_fmt(HD['value'])} 通孔分布在俯视图与侧视图（底板 + 竖板）两个面，"
-            f"但预测未给出孔坐标参数，也未区分孔轴方向（底板 z 向 vs 竖板 y 向），无法确定每个孔属于哪个面。"
-        )
-        draft.question(
-            "缺少孔位参数（如 hole_offset / hole_x1, hole_x2, hole_y / upper_hole_z）与竖板参数（total_height、plate_thickness）："
-            "无法确定 L 形两板的尺寸、相对位置与 4 个孔的坐标。"
-        )
-    if L and W and T:
-        pL = draft.add_direct(L, description="底板/支架长度 X（候选）")
-        pW = draft.add_direct(W, description="底板宽度 Y（候选）")
-        pT = draft.add_direct(T, description="底板厚度 Z（候选，厚度归属未定）")
+    clarified_mode = (
+        any(x is not None for x in (BT, PT, THt, HX1, HX2, HY, UHZ, UHY1, UHY2)) or bool(clar)
+    )
+    if not clarified_mode:
+        # ---- original unresolved path (verbatim; never ready) -------------
+        t_dims = [d for d in dims if d["kind"] == "thickness"]
+        if len(t_dims) >= 2:
+            vals = "、".join(_fmt(d["value_mm"]) for d in sorted(t_dims, key=lambda x: x["value_mm"]))
+            draft.question(
+                f"图纸含 {len(t_dims)} 条厚度标注（{vals} mm，kind=thickness）但只有单一 thickness 参数"
+                + (f"={_fmt(T['value'])} mm" if T else "")
+                + "：无法区分底板厚度与竖板厚度（重复/未区分厚度标注）。"
+            )
         if HD is not None:
-            draft.add_direct(HD, description="通孔直径（候选，孔面归属/坐标未定）")
-        draft.features.append(
-            {
-                "id": "F1",
-                "type": "box",
-                "params": {
-                    "length": {"param": pL["name"]},
-                    "width": {"param": pW["name"]},
-                    "height": {"param": pT["name"]},
-                },
-                "derived": False,
-            }
+            hc = _dim_counts_for(dims, float(HD["value"]), kinds=("diameter",))
+            n_txt = f"{hc[0]}×" if hc else ""
+            draft.question(
+                f"孔面归属不明：标注 {n_txt}Ø{_fmt(HD['value'])} 通孔分布在俯视图与侧视图（底板 + 竖板）两个面，"
+                f"但预测未给出孔坐标参数，也未区分孔轴方向（底板 z 向 vs 竖板 y 向），无法确定每个孔属于哪个面。"
+            )
+            draft.question(
+                "缺少孔位参数（如 hole_offset / hole_x1, hole_x2, hole_y / upper_hole_z）与竖板参数（total_height、plate_thickness）："
+                "无法确定 L 形两板的尺寸、相对位置与 4 个孔的坐标。"
+            )
+        if L and W and T:
+            pL = draft.add_direct(L, description="底板/支架长度 X（候选）")
+            pW = draft.add_direct(W, description="底板宽度 Y（候选）")
+            pT = draft.add_direct(T, description="底板厚度 Z（候选，厚度归属未定）")
+            if HD is not None:
+                draft.add_direct(HD, description="通孔直径（候选，孔面归属/坐标未定）")
+            draft.features.append(
+                {
+                    "id": "F1",
+                    "type": "box",
+                    "params": {
+                        "length": {"param": pL["name"]},
+                        "width": {"param": pW["name"]},
+                        "height": {"param": pT["name"]},
+                    },
+                    "derived": False,
+                }
+            )
+        draft.summary = (
+            f"{_fmt(L['value']) if L else '?'}×{_fmt(W['value']) if W else '?'}×{_fmt(T['value']) if T else '?'} mm 候选底板；"
+            f"多视图 L 形支架的厚度归属、孔面归属与裸尺寸未绑定 → not ready"
         )
+        return draft
+
+    # ---- clarified path (only reachable after explicit user answers) ------
+    draft.title = "L 形支架（底板 + 竖板 + 4×通孔，用户澄清后）"
+    draft.clarified = True
+    if BT is None or PT is None:
+        draft.question("L 形支架厚度归属仍未确认：需提供 base_thickness 与 plate_thickness。")
+    if THt is None:
+        draft.question("竖板总高 total_height 未确认。")
+    if HD is None:
+        draft.question("通孔直径 hole_diameter 缺失。")
+    if HX1 is None or HX2 is None or HY is None:
+        draft.question("底板孔位未确认：需提供 hole_x1 / hole_x2 / hole_y。")
+    if UHZ is None or UHY1 is None or UHY2 is None:
+        draft.question("竖板孔位未确认：需提供 upper_hole_z / upper_hole_y1 / upper_hole_y2。")
+    if clar.get("faces") != "base2_z_plate2_y":
+        draft.question("孔面归属未确认：需选择「底面 2 孔沿 Z 向贯穿底板 + 竖板 2 孔沿 X 向贯穿竖板厚度」。")
+    if clar.get("bare_dims") != "bound":
+        draft.question("裸尺寸绑定未确认：需确认未绑定裸尺寸已逐一绑定到参数。")
+    if not L or not W:
+        draft.question("缺少底板外形尺寸 overall_length / overall_width。")
+    if draft.questions:
+        return draft
+
+    Lv, Wv = float(L["value"]), float(W["value"])
+    BTv, PTv, THv = float(BT["value"]), float(PT["value"]), float(THt["value"])
+    hd = float(HD["value"])
+    r = hd / 2.0
+    x1, x2, hy = float(HX1["value"]), float(HX2["value"]), float(HY["value"])
+    uhz, uhy1, uhy2 = float(UHZ["value"]), float(UHY1["value"]), float(UHY2["value"])
+    if BTv <= _DIM_TOL or PTv <= _DIM_TOL:
+        draft.question("板厚必须为正：base_thickness / plate_thickness > 0。")
+    if THv <= BTv + _DIM_TOL:
+        draft.question(f"total_height={_fmt(THv)} 必须 > base_thickness={_fmt(BTv)}（否则竖板不高于底板）。")
+    if PTv >= Lv - _DIM_TOL:
+        draft.question(f"plate_thickness={_fmt(PTv)} 必须 < overall_length={_fmt(Lv)}。")
+    if hd <= _DIM_TOL:
+        draft.question("hole_diameter 必须 > 0。")
+    if not draft.questions:
+        for nm, val in (("hole_x1", x1), ("hole_x2", x2)):
+            if val - r < PTv - _DIM_TOL or val + r > Lv + _DIM_TOL:
+                draft.question(f"{nm}={_fmt(val)} 处 Ø{_fmt(hd)} 孔越界：须在竖板右侧 (plate_thickness+半径) 与底板右端之间。")
+        if hy - r < -_DIM_TOL or hy + r > Wv + _DIM_TOL:
+            draft.question(f"hole_y={_fmt(hy)} 处 Ø{_fmt(hd)} 孔超出底板宽度 {_fmt(Wv)}。")
+        if abs(x1 - x2) < hd - _DIM_TOL:
+            draft.question(f"底板两孔 hole_x1={_fmt(x1)} 与 hole_x2={_fmt(x2)} 水平间距 < Ø{_fmt(hd)}：两孔重叠。")
+        for nm, val in (("upper_hole_y1", uhy1), ("upper_hole_y2", uhy2)):
+            if val - r < -_DIM_TOL or val + r > Wv + _DIM_TOL:
+                draft.question(f"{nm}={_fmt(val)} 处 Ø{_fmt(hd)} 孔超出竖板宽度 {_fmt(Wv)}。")
+        if abs(uhy1 - uhy2) < hd - _DIM_TOL:
+            draft.question(f"竖板两孔 upper_hole_y1={_fmt(uhy1)} 与 upper_hole_y2={_fmt(uhy2)} 间距 < Ø{_fmt(hd)}：两孔重叠。")
+        if uhz - r < BTv - _DIM_TOL or uhz + r > THv + _DIM_TOL:
+            draft.question(f"upper_hole_z={_fmt(uhz)} 处 Ø{_fmt(hd)} 孔越出竖板高度（须在 base_thickness={_fmt(BTv)} 与 total_height={_fmt(THv)} 之间）。")
+    if draft.questions:
+        return draft
+
+    pL = draft.add_direct(L, description="底板长 X（overall_length，含竖板）")
+    pW = draft.add_direct(W, description="底板/竖板宽 Y（overall_width）")
+    pBT = draft.add_direct(BT, description="底板厚度 Z")
+    pPT = draft.add_direct(PT, description="竖板厚度 X")
+    pTH = draft.add_direct(THt, description="竖板总高 Z（含底板）")
+    pHD = draft.add_direct(HD, description="通孔直径（4×Ø）")
+    pHX1 = draft.add_direct(HX1, description="底板左孔 X 坐标")
+    pHX2 = draft.add_direct(HX2, description="底板右孔 X 坐标")
+    pHY = draft.add_direct(HY, description="底板孔 Y 坐标")
+    pUHZ = draft.add_direct(UHZ, description="竖板孔中心 Z 高度")
+    pUHY1 = draft.add_direct(UHY1, description="竖板孔 1 Y 坐标")
+    pUHY2 = draft.add_direct(UHY2, description="竖板孔 2 Y 坐标")
+
+    base_hole_deriv = (
+        f"底板 2×Ø{_fmt(hd)} 通孔（Z 向贯穿底板）：孔心 = (hole_x1, hole_y) = ({_fmt(x1)}, {_fmt(hy)})、"
+        f"(hole_x2, hole_y) = ({_fmt(x2)}, {_fmt(hy)})；孔面归属 = 底面（用户确认）"
+    )
+    plate_hole_deriv = (
+        f"竖板 2×Ø{_fmt(hd)} 通孔（沿 X 向贯穿竖板厚度 {_fmt(PTv)} mm）：x 恒为 plate_thickness/2 = {_fmt(PTv / 2.0)}；"
+        f"(y, z) = ({_fmt(uhy1)}, {_fmt(uhz)})、({_fmt(uhy2)}, {_fmt(uhz)})（用户确认 upper_hole_y1/y2 与 upper_hole_z）"
+    )
+    draft.add_derived_item("F3", "base_hole_centres_xy_mm", [[_clean_num(x1), _clean_num(hy)], [_clean_num(x2), _clean_num(hy)]], "mm", base_hole_deriv)
+    draft.add_derived_item("F4", "plate_hole_centres_yz_mm", [[_clean_num(uhy1), _clean_num(uhz)], [_clean_num(uhy2), _clean_num(uhz)]], "mm", plate_hole_deriv)
+    draft.add_derived_item(
+        "F1/F2",
+        "bbox_mm",
+        [_clean_num(Lv), _clean_num(Wv), _clean_num(THv)],
+        "mm",
+        f"bbox = max(overall_length={_fmt(Lv)}, plate_thickness={_fmt(PTv)}) × overall_width={_fmt(Wv)} × total_height={_fmt(THv)}",
+    )
+    draft.features.append(
+        {
+            "id": "F1",
+            "type": "box",
+            "params": {
+                "length": {"param": pL["name"]},
+                "width": {"param": pW["name"]},
+                "height": {"param": pBT["name"]},
+            },
+            "derived": False,
+        }
+    )
+    draft.features.append(
+        {
+            "id": "F2",
+            "type": "box",
+            "params": {
+                "length": {"param": pPT["name"]},
+                "width": {"param": pW["name"]},
+                "height": {"param": pTH["name"]},
+            },
+            "derived": True,
+            "derivation": f"竖板立于底板左端 x∈[0, plate_thickness={_fmt(PTv)}]，与底板共享最小角 (0,0,0)，总高 total_height={_fmt(THv)}（含底板）",
+        }
+    )
+    draft.features.append(
+        {
+            "id": "F3",
+            "type": "through_hole",
+            "params": {"diameter": {"param": pHD["name"]}},
+            "positions": {
+                "kind": "explicit_xy",
+                "points": [
+                    {"x": {"param": pHX1["name"]}, "y": {"param": pHY["name"]}},
+                    {"x": {"param": pHX2["name"]}, "y": {"param": pHY["name"]}},
+                ],
+            },
+            "axis": "z",
+            "derived": True,
+            "derivation": base_hole_deriv,
+        }
+    )
+    draft.features.append(
+        {
+            "id": "F4",
+            "type": "through_hole",
+            "params": {"diameter": {"param": pHD["name"]}},
+            "positions": {
+                "kind": "explicit_xy",
+                "points": [
+                    {"x": {"param": pUHY1["name"]}, "y": {"param": pUHZ["name"]}},
+                    {"x": {"param": pUHY2["name"]}, "y": {"param": pUHZ["name"]}},
+                ],
+            },
+            "axis": "x",
+            "derived": True,
+            "derivation": plate_hole_deriv,
+        }
+    )
     draft.summary = (
-        f"{_fmt(L['value']) if L else '?'}×{_fmt(W['value']) if W else '?'}×{_fmt(T['value']) if T else '?'} mm 候选底板；"
-        f"多视图 L 形支架的厚度归属、孔面归属与裸尺寸未绑定 → not ready"
+        f"{_fmt(Lv)}×{_fmt(Wv)}×{_fmt(THv)} mm L 形支架：底板厚 {_fmt(BTv)} mm、左端竖板厚 {_fmt(PTv)} mm；"
+        f"底板 2×Ø{_fmt(hd)}（Z 向）+ 竖板 2×Ø{_fmt(hd)}（X 向）通孔（用户澄清后唯一确定）"
     )
     return draft
 
 
-def _map_enclosure(roles: Mapping[str, dict[str, Any]], dims: Sequence[Mapping[str, Any]]) -> _Draft:
+def _map_enclosure(
+    roles: Mapping[str, dict[str, Any]], dims: Sequence[Mapping[str, Any]], desc: str = ""
+) -> _Draft:
+    clar = _clar_markers(desc)
     draft = _Draft("enclosure", "enclosure", "矩形壳体（开口/封闭与底厚未说明）")
     L = roles.get("length")
     W = roles.get("width")
@@ -1688,32 +1980,135 @@ def _map_enclosure(roles: Mapping[str, dict[str, Any]], dims: Sequence[Mapping[s
     WT = roles.get("wall_thickness")
     HD = roles.get("hole_d")
     HO = roles.get("hole_offset")
+    BT = roles.get("bottom_thickness")
+    TT = roles.get("top_thickness")
     if not L or not W or not H or not WT:
         draft.question("缺少必要参数：length / width / height / wall_thickness，无法确定壳体外形与壁厚。")
         return draft
     Lv, Wv, Hv, WTv = float(L["value"]), float(W["value"]), float(H["value"]), float(WT["value"])
-    draft.question("未说明外壳顶部是开口（open-top）还是封闭（closed）壳体：预测中没有 open/closed 参数或描述。")
-    draft.question(
-        f"底板厚度未单独给出：wall_thickness={_fmt(WTv)} mm 是否同时作为底板厚度？（决定内腔深度与 C5 壁厚判定）"
-    )
-    if HD is not None:
-        hc = _dim_counts_for(dims, float(HD["value"]), kinds=("diameter",))
-        n_txt = f"{hc[0]}×" if hc else ""
-        pos_txt = f"，孔心距边 hole_offset={_fmt(HO['value'])} mm" if HO is not None else ""
+
+    clarified_mode = (BT is not None) or (TT is not None) or bool(clar)
+    if not clarified_mode:
+        # ---- original unresolved path (verbatim; never ready) -------------
+        draft.question("未说明外壳顶部是开口（open-top）还是封闭（closed）壳体：预测中没有 open/closed 参数或描述。")
         draft.question(
-            f"{n_txt}Ø{_fmt(HD['value'])} 通孔所在面与贯穿方向未绑定：是否位于底面并沿 z 向贯穿{pos_txt}？"
+            f"底板厚度未单独给出：wall_thickness={_fmt(WTv)} mm 是否同时作为底板厚度？（决定内腔深度与 C5 壁厚判定）"
         )
-    draft.question(
-        f"内腔是否按 wall_thickness={_fmt(WTv)} mm 等厚内缩（内腔长宽 = length−2·wall_thickness × width−2·wall_thickness）？"
-    )
+        if HD is not None:
+            hc = _dim_counts_for(dims, float(HD["value"]), kinds=("diameter",))
+            n_txt = f"{hc[0]}×" if hc else ""
+            pos_txt = f"，孔心距边 hole_offset={_fmt(HO['value'])} mm" if HO is not None else ""
+            draft.question(
+                f"{n_txt}Ø{_fmt(HD['value'])} 通孔所在面与贯穿方向未绑定：是否位于底面并沿 z 向贯穿{pos_txt}？"
+            )
+        draft.question(
+            f"内腔是否按 wall_thickness={_fmt(WTv)} mm 等厚内缩（内腔长宽 = length−2·wall_thickness × width−2·wall_thickness）？"
+        )
+        pL = draft.add_direct(L, description="外形长 X")
+        pW = draft.add_direct(W, description="外形宽 Y")
+        pH = draft.add_direct(H, description="外形高 Z")
+        pWT = draft.add_direct(WT, description="壁厚（底板厚度是否相同未说明）")
+        if HO is not None:
+            draft.add_direct(HO, description="孔心距相邻两边距离（孔所在面未定）")
+        if HD is not None:
+            draft.add_direct(HD, description="通孔直径（孔所在面未定）")
+        draft.features.append(
+            {
+                "id": "F1",
+                "type": "box",
+                "params": {
+                    "length": {"param": pL["name"]},
+                    "width": {"param": pW["name"]},
+                    "height": {"param": pH["name"]},
+                },
+                "derived": False,
+            }
+        )
+        draft.summary = (
+            f"{_fmt(Lv)}×{_fmt(Wv)}×{_fmt(Hv)} mm 壳体，壁厚 {_fmt(WTv)} mm；"
+            f"开口/封闭状态、底板厚度与孔所在面未说明 → not ready"
+        )
+        return draft
+
+    # ---- clarified path (only reachable after explicit user answers) ------
+    draft.title = "矩形壳体（用户澄清后）"
+    draft.clarified = True
+    top_choice = clar.get("top") if clar.get("top") in ("open_top", "closed") else None
+    if top_choice is None:
+        draft.question("仍未确认：外壳顶部是开口（open-top）还是封闭（closed）。")
+    if BT is None:
+        draft.question("仍未确认：底板厚度 bottom_thickness（是否等于 wall_thickness）。")
+    if clar.get("holes") != "bottom_z":
+        draft.question("仍未确认：通孔所在面/贯穿方向（本演示支持：底面 4 角、沿 Z 向贯穿、孔心距边 hole_offset）。")
+    if clar.get("cavity") != "uniform_inset":
+        draft.question("仍未确认：内腔是否按 wall_thickness 等厚内缩（内腔长宽 = length−2·wall_thickness × width−2·wall_thickness）。")
+    if HD is None or HO is None:
+        draft.question("缺少通孔直径 hole_diameter 或孔心距边 hole_offset：无法布置底面四角通孔。")
+    if draft.questions:
+        return draft
+
+    BTv = float(BT["value"])
+    TTv = float(TT["value"]) if TT is not None else (WTv if top_choice == "closed" else 0.0)
+    if top_choice == "closed" and TTv <= _DIM_TOL:
+        draft.question("封闭（closed）壳体的顶壁厚 top_thickness 必须 > 0。")
+    if top_choice == "open_top" and abs(TTv) > _DIM_TOL:
+        draft.question("开口（open-top）壳体的顶壁厚应为 0。")
+    if BTv <= _DIM_TOL or BTv >= Hv - _DIM_TOL:
+        draft.question(f"bottom_thickness={_fmt(BTv)} 必须 > 0 且 < height={_fmt(Hv)}。")
+    if 2.0 * WTv >= min(Lv, Wv) - _DIM_TOL:
+        draft.question(f"2·wall_thickness={_fmt(2 * WTv)} 必须 < min(length, width)={_fmt(min(Lv, Wv))}。")
+    inner_L = Lv - 2.0 * WTv
+    inner_W = Wv - 2.0 * WTv
+    cavity_h = Hv - BTv - TTv
+    if cavity_h <= _DIM_TOL:
+        draft.question(
+            f"内腔高 cavity_height = height − bottom_thickness − top_thickness = {_fmt(cavity_h)} ≤ 0：请检查底板/顶壁厚度。"
+        )
+    hd = float(HD["value"])
+    ho = float(HO["value"])
+    hr = hd / 2.0
+    if ho - hr < -_DIM_TOL or ho + hr > min(Lv, Wv) + _DIM_TOL:
+        draft.question(f"hole_offset={_fmt(ho)} 处 Ø{_fmt(hd)} 孔超出壳体底面 {_fmt(Lv)}×{_fmt(Wv)}。")
+    if 2.0 * ho + hd > min(Lv, Wv) + _DIM_TOL:
+        draft.question(f"2·hole_offset + Ø = {_fmt(2 * ho + hd)} > min(length, width)={_fmt(min(Lv, Wv))}：四角孔重叠或越界。")
+    if draft.questions:
+        return draft
+
     pL = draft.add_direct(L, description="外形长 X")
     pW = draft.add_direct(W, description="外形宽 Y")
     pH = draft.add_direct(H, description="外形高 Z")
-    pWT = draft.add_direct(WT, description="壁厚（底板厚度是否相同未说明）")
-    if HO is not None:
-        draft.add_direct(HO, description="孔心距相邻两边距离（孔所在面未定）")
-    if HD is not None:
-        draft.add_direct(HD, description="通孔直径（孔所在面未定）")
+    pWT = draft.add_direct(WT, description="侧壁厚（wall_thickness）")
+    pBT = draft.add_direct(BT, description="底板厚度 Z")
+    if TT is not None:
+        pTT = draft.add_direct(TT, description="顶壁厚度 Z（封闭=wall_thickness，开口=0）")
+    else:
+        pTT = draft.add_derived_param(
+            "top_thickness",
+            TTv,
+            "mm",
+            "顶壁厚度 Z（封闭=wall_thickness，开口=0）",
+            f"top_thickness = {'wall_thickness' if top_choice == 'closed' else '0'} = {_fmt(TTv)} mm",
+        )
+    pHD = draft.add_direct(HD, description="底面通孔直径（4×Ø）")
+    pHO = draft.add_direct(HO, description="孔心距相邻两边距离")
+
+    inner_l_deriv = f"inner_length = length - 2·wall_thickness = {_fmt(Lv)} - 2·{_fmt(WTv)} = {_fmt(inner_L)} mm"
+    inner_w_deriv = f"inner_width = width - 2·wall_thickness = {_fmt(Wv)} - 2·{_fmt(WTv)} = {_fmt(inner_W)} mm"
+    cav_h_deriv = (
+        f"cavity_height = height - bottom_thickness - top_thickness = {_fmt(Hv)} - {_fmt(BTv)} - {_fmt(TTv)} = {_fmt(cavity_h)} mm"
+    )
+    pIL = draft.add_derived_param("inner_length", inner_L, "mm", "内腔长 X（等厚内缩）", inner_l_deriv)
+    pIW = draft.add_derived_param("inner_width", inner_W, "mm", "内腔宽 Y（等厚内缩）", inner_w_deriv)
+    pCH = draft.add_derived_param("cavity_height", cavity_h, "mm", "内腔高 Z", cav_h_deriv)
+    draft.add_derived_item("F1", "inner_length_mm", _clean_num(inner_L), "mm", inner_l_deriv)
+    draft.add_derived_item("F1", "inner_width_mm", _clean_num(inner_W), "mm", inner_w_deriv)
+    draft.add_derived_item("F1", "cavity_height_mm", _clean_num(cavity_h), "mm", cav_h_deriv)
+    hole_deriv = (
+        f"底面 4×Ø{_fmt(hd)} 通孔（Z 向贯穿底板 {_fmt(BTv)} mm）：孔心 = (hole_offset, hole_offset)、"
+        f"(length−hole_offset, hole_offset)、(hole_offset, width−hole_offset)、(length−hole_offset, width−hole_offset) "
+        f"= ({_fmt(ho)}, {_fmt(ho)})、({_fmt(Lv - ho)}, {_fmt(ho)})、({_fmt(ho)}, {_fmt(Wv - ho)})、({_fmt(Lv - ho)}, {_fmt(Wv - ho)})"
+    )
+    draft.add_derived_item("F3", "hole_centres_xy_mm", [[_clean_num(ho), _clean_num(ho)], [_clean_num(Lv - ho), _clean_num(ho)], [_clean_num(ho), _clean_num(Wv - ho)], [_clean_num(Lv - ho), _clean_num(Wv - ho)]], "mm", hole_deriv)
     draft.features.append(
         {
             "id": "F1",
@@ -1726,14 +2121,33 @@ def _map_enclosure(roles: Mapping[str, dict[str, Any]], dims: Sequence[Mapping[s
             "derived": False,
         }
     )
+    # Hollow cavity: PartSpec v1.0 has no cavity feature type, so the cavity is
+    # carried by the derived parameters inner_length / inner_width /
+    # cavity_height / bottom_thickness / top_thickness; the build generator
+    # reads the enclosure convention from part_type + those parameters.
+    draft.features.append(
+        {
+            "id": "F3",
+            "type": "through_hole",
+            "params": {"diameter": {"param": pHD["name"]}},
+            "positions": {"kind": "corners", "inset_param": pHO["name"]},
+            "axis": "z",
+            "derived": True,
+            "derivation": hole_deriv,
+        }
+    )
     draft.summary = (
-        f"{_fmt(Lv)}×{_fmt(Wv)}×{_fmt(Hv)} mm 壳体，壁厚 {_fmt(WTv)} mm；"
-        f"开口/封闭状态、底板厚度与孔所在面未说明 → not ready"
+        f"{_fmt(Lv)}×{_fmt(Wv)}×{_fmt(Hv)} mm {'开口（open-top）' if top_choice == 'open_top' else '封闭（closed）'}壳体："
+        f"侧壁厚 {_fmt(WTv)} mm，底板厚 {_fmt(BTv)} mm，顶壁厚 {_fmt(TTv)} mm，"
+        f"内腔 {_fmt(inner_L)}×{_fmt(inner_W)}×{_fmt(cavity_h)} mm；底面 4×Ø{_fmt(hd)} 通孔（孔心距边 {_fmt(ho)} mm）"
     )
     return draft
 
 
-def _map_bridge_block(roles: Mapping[str, dict[str, Any]], dims: Sequence[Mapping[str, Any]]) -> _Draft:
+def _map_bridge_block(
+    roles: Mapping[str, dict[str, Any]], dims: Sequence[Mapping[str, Any]], desc: str = ""
+) -> _Draft:
+    clar = _clar_markers(desc)
     draft = _Draft("bridge_block", "bridge_block", "带槽桥接块（槽位/坐标未绑定）")
     L = roles.get("length")
     W = roles.get("width")
@@ -1742,34 +2156,143 @@ def _map_bridge_block(roles: Mapping[str, dict[str, Any]], dims: Sequence[Mappin
     CS = roles.get("cutout_size")
     CL = roles.get("cutout_length")
     CW = roles.get("cutout_width")
+    CX = roles.get("cutout_x")
+    CY = roles.get("cutout_y")
+    HX1 = roles.get("hole_x1")
+    HX2 = roles.get("hole_x2")
+    HY1 = roles.get("hole_y")  # hole_y1
+    HY2 = roles.get("hole_y2")
     if not L or not W or not H:
         draft.question("缺少必要参数：length / width / height，无法确定桥接块外形。")
         return draft
     Lv, Wv, Hv = float(L["value"]), float(W["value"]), float(H["value"])
+
+    clarified_mode = (
+        any(x is not None for x in (CL, CW, CX, CY, HX1, HX2, HY1, HY2)) or bool(clar)
+    )
+    if not clarified_mode:
+        # ---- original unresolved path (verbatim; never ready) -------------
+        if CS is not None:
+            draft.question(
+                f"中心通槽位置未绑定：cutout_size={_fmt(CS['value'])} mm 只给出边长，没有 cutout_x / cutout_y 参数或居中声明；"
+                f"槽中心是否位于板中心 (length/2={_fmt(Lv / 2)}, width/2={_fmt(Wv / 2)})？"
+            )
+            draft.question(
+                f"通槽形状/方向未说明：cutout_size={_fmt(CS['value'])} mm 是 20×20 正方形截面沿高度 z 向贯穿，还是单方向矩形槽？"
+            )
+        if CL is not None or CW is not None:
+            draft.question("槽的边长/宽度参数不完整或槽轴方向未说明。")
+        if HD is not None:
+            hc = _dim_counts_for(dims, float(HD["value"]), kinds=("diameter",))
+            n_txt = f"{hc[0]}×" if hc else ""
+            draft.question(
+                f"{n_txt}Ø{_fmt(HD['value'])} 通孔坐标未绑定：预测没有 hole_x1/hole_x2/hole_y/hole_offset 参数，"
+                f"图中裸尺寸无法唯一对应到孔中心坐标。"
+            )
+        pL = draft.add_direct(L, description="块长 X（候选）")
+        pW = draft.add_direct(W, description="块宽 Y（候选）")
+        pH = draft.add_direct(H, description="块高 Z（候选）")
+        if CS is not None:
+            draft.add_direct(CS, description="中心方形通槽边长（位置未绑定）")
+        if HD is not None:
+            draft.add_direct(HD, description="通孔直径（坐标未绑定）")
+        draft.features.append(
+            {
+                "id": "F1",
+                "type": "box",
+                "params": {
+                    "length": {"param": pL["name"]},
+                    "width": {"param": pW["name"]},
+                    "height": {"param": pH["name"]},
+                },
+                "derived": False,
+            }
+        )
+        draft.summary = (
+            f"{_fmt(Lv)}×{_fmt(Wv)}×{_fmt(Hv)} mm 桥接块候选外形；通槽位置/形状与孔坐标未绑定 → not ready"
+        )
+        return draft
+
+    # ---- clarified path (only reachable after explicit user answers) ------
+    draft.title = "桥接块（通槽 + 4×通孔，用户澄清后）"
+    draft.clarified = True
+    if CX is None or CY is None:
+        draft.question("通槽中心未确认：需提供 cutout_x / cutout_y（或确认居中 = length/2, width/2）。")
+    if CL is None or CW is None or clar.get("shape") != "square_through_z":
+        draft.question("通槽形状/方向未确认：需确认正方形截面沿 Z 向贯穿（cutout_length = cutout_width = cutout_size）。")
+    if HX1 is None or HX2 is None or HY1 is None or HY2 is None or HD is None:
+        draft.question("通孔坐标未确认：需提供 hole_x1 / hole_x2 / hole_y1 / hole_y2（及 hole_diameter）。")
+    if clar.get("bare_dims") != "bound":
+        draft.question("裸尺寸绑定未确认：需确认未绑定裸尺寸已逐一绑定到参数。")
+    if draft.questions:
+        return draft
+
+    cw, cl = float(CW["value"]), float(CL["value"])
+    cx, cy = float(CX["value"]), float(CY["value"])
+    hd = float(HD["value"])
+    r = hd / 2.0
+    x1, x2 = float(HX1["value"]), float(HX2["value"])
+    y1, y2 = float(HY1["value"]), float(HY2["value"])
+    if cw <= _DIM_TOL or cl <= _DIM_TOL:
+        draft.question("通槽边长 cutout_length / cutout_width 必须 > 0。")
+    if CS is not None and (abs(cw - float(CS["value"])) > _DIM_TOL or abs(cl - float(CS["value"])) > _DIM_TOL):
+        draft.question(
+            f"通槽 cutout_length={_fmt(cl)} / cutout_width={_fmt(cw)} 与图纸 cutout_size={_fmt(float(CS['value']))} 不一致：非正方形通槽未在本演示支持。"
+        )
+    if cx - cl / 2.0 < -_DIM_TOL or cx + cl / 2.0 > Lv + _DIM_TOL:
+        draft.question(f"通槽 X 范围 [{_fmt(cx - cl / 2.0)}, {_fmt(cx + cl / 2.0)}] 超出块长 {_fmt(Lv)}。")
+    if cy - cw / 2.0 < -_DIM_TOL or cy + cw / 2.0 > Wv + _DIM_TOL:
+        draft.question(f"通槽 Y 范围 [{_fmt(cy - cw / 2.0)}, {_fmt(cy + cw / 2.0)}] 超出块宽 {_fmt(Wv)}。")
+    if hd <= _DIM_TOL:
+        draft.question("hole_diameter 必须 > 0。")
+    if not draft.questions:
+        for nm, x, y in (("hole_x1/hole_y1", x1, y1), ("hole_x2/hole_y1", x2, y1), ("hole_x1/hole_y2", x1, y2), ("hole_x2/hole_y2", x2, y2)):
+            if x - r < -_DIM_TOL or x + r > Lv + _DIM_TOL or y - r < -_DIM_TOL or y + r > Wv + _DIM_TOL:
+                draft.question(f"{nm} = ({_fmt(x)}, {_fmt(y)}) 处 Ø{_fmt(hd)} 孔超出块外形 {_fmt(Lv)}×{_fmt(Wv)}。")
+            dx = max(cx - cl / 2.0 - x, 0.0, x - (cx + cl / 2.0))
+            dy = max(cy - cw / 2.0 - y, 0.0, y - (cy + cw / 2.0))
+            if (dx * dx + dy * dy) ** 0.5 < r - _DIM_TOL:
+                draft.question(f"{nm} = ({_fmt(x)}, {_fmt(y)}) 处 Ø{_fmt(hd)} 孔与中心通槽重叠。")
+        pairs = (
+            (("hole_x1/hole_y1", x1, y1), ("hole_x2/hole_y1", x2, y1)),
+            (("hole_x1/hole_y1", x1, y1), ("hole_x1/hole_y2", x1, y2)),
+            (("hole_x1/hole_y1", x1, y1), ("hole_x2/hole_y2", x2, y2)),
+            (("hole_x2/hole_y1", x2, y1), ("hole_x1/hole_y2", x1, y2)),
+            (("hole_x2/hole_y1", x2, y1), ("hole_x2/hole_y2", x2, y2)),
+            (("hole_x1/hole_y2", x1, y2), ("hole_x2/hole_y2", x2, y2)),
+        )
+        for (na, ax, ay), (nb, bx, by) in pairs:
+            if ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5 < hd - _DIM_TOL:
+                draft.question(f"{na} 与 {nb} 两孔中心距 < Ø{_fmt(hd)}：两孔重叠。")
+    if draft.questions:
+        return draft
+
+    pL = draft.add_direct(L, description="块长 X（overall_length）")
+    pW = draft.add_direct(W, description="块宽 Y（overall_width）")
+    pH = draft.add_direct(H, description="块高 Z（overall_height）")
+    pCL = draft.add_direct(CL, description="通槽长 X（正方形截面边长）")
+    pCW = draft.add_direct(CW, description="通槽宽 Y（正方形截面边长）")
+    pCX = draft.add_direct(CX, description="通槽中心 X")
+    pCY = draft.add_direct(CY, description="通槽中心 Y")
     if CS is not None:
-        draft.question(
-            f"中心通槽位置未绑定：cutout_size={_fmt(CS['value'])} mm 只给出边长，没有 cutout_x / cutout_y 参数或居中声明；"
-            f"槽中心是否位于板中心 (length/2={_fmt(Lv / 2)}, width/2={_fmt(Wv / 2)})？"
-        )
-        draft.question(
-            f"通槽形状/方向未说明：cutout_size={_fmt(CS['value'])} mm 是 20×20 正方形截面沿高度 z 向贯穿，还是单方向矩形槽？"
-        )
-    if CL is not None or CW is not None:
-        draft.question("槽的边长/宽度参数不完整或槽轴方向未说明。")
-    if HD is not None:
-        hc = _dim_counts_for(dims, float(HD["value"]), kinds=("diameter",))
-        n_txt = f"{hc[0]}×" if hc else ""
-        draft.question(
-            f"{n_txt}Ø{_fmt(HD['value'])} 通孔坐标未绑定：预测没有 hole_x1/hole_x2/hole_y/hole_offset 参数，"
-            f"图中裸尺寸无法唯一对应到孔中心坐标。"
-        )
-    pL = draft.add_direct(L, description="块长 X（候选）")
-    pW = draft.add_direct(W, description="块宽 Y（候选）")
-    pH = draft.add_direct(H, description="块高 Z（候选）")
-    if CS is not None:
-        draft.add_direct(CS, description="中心方形通槽边长（位置未绑定）")
-    if HD is not None:
-        draft.add_direct(HD, description="通孔直径（坐标未绑定）")
+        pCS = draft.add_direct(CS, description="图标注 cutout_size（正方形通槽边长）")
+    pHD = draft.add_direct(HD, description="通孔直径（4×Ø）")
+    pHX1 = draft.add_direct(HX1, description="左列孔 X 坐标")
+    pHX2 = draft.add_direct(HX2, description="右列孔 X 坐标")
+    pHY1 = draft.add_direct(HY1, description="下排孔 Y 坐标")
+    pHY2 = draft.add_direct(HY2, description="上排孔 Y 坐标")
+
+    slot_deriv = (
+        f"通槽中心 = (cutout_x, cutout_y) = ({_fmt(cx)}, {_fmt(cy)})；截面 cutout_length×cutout_width = "
+        f"{_fmt(cl)}×{_fmt(cw)} mm，沿 Z 向贯穿块高 {_fmt(Hv)} mm（{clar.get('shape')}）"
+    )
+    hole_deriv = (
+        f"4×Ø{_fmt(hd)} 通孔（Z 向贯穿）：孔心 = (hole_x1, hole_y1) = ({_fmt(x1)}, {_fmt(y1)})、"
+        f"(hole_x2, hole_y1) = ({_fmt(x2)}, {_fmt(y1)})、(hole_x1, hole_y2) = ({_fmt(x1)}, {_fmt(y2)})、"
+        f"(hole_x2, hole_y2) = ({_fmt(x2)}, {_fmt(y2)})"
+    )
+    draft.add_derived_item("F2", "slot_centre_xy_mm", [_clean_num(cx), _clean_num(cy)], "mm", slot_deriv)
+    draft.add_derived_item("F3", "hole_centres_xy_mm", [[_clean_num(x1), _clean_num(y1)], [_clean_num(x2), _clean_num(y1)], [_clean_num(x1), _clean_num(y2)], [_clean_num(x2), _clean_num(y2)]], "mm", hole_deriv)
     draft.features.append(
         {
             "id": "F1",
@@ -1782,8 +2305,39 @@ def _map_bridge_block(roles: Mapping[str, dict[str, Any]], dims: Sequence[Mappin
             "derived": False,
         }
     )
+    draft.features.append(
+        {
+            "id": "F2",
+            "type": "through_slot",
+            "params": {"length": {"param": pCL["name"]}, "width": {"param": pCW["name"]}},
+            "positions": {"kind": "explicit_xy", "points": [{"x": {"param": pCX["name"]}, "y": {"param": pCY["name"]}}]},
+            "axis": "z",
+            "derived": True,
+            "derivation": slot_deriv,
+        }
+    )
+    draft.features.append(
+        {
+            "id": "F3",
+            "type": "through_hole",
+            "params": {"diameter": {"param": pHD["name"]}},
+            "positions": {
+                "kind": "explicit_xy",
+                "points": [
+                    {"x": {"param": pHX1["name"]}, "y": {"param": pHY1["name"]}},
+                    {"x": {"param": pHX2["name"]}, "y": {"param": pHY1["name"]}},
+                    {"x": {"param": pHX1["name"]}, "y": {"param": pHY2["name"]}},
+                    {"x": {"param": pHX2["name"]}, "y": {"param": pHY2["name"]}},
+                ],
+            },
+            "axis": "z",
+            "derived": True,
+            "derivation": hole_deriv,
+        }
+    )
     draft.summary = (
-        f"{_fmt(Lv)}×{_fmt(Wv)}×{_fmt(Hv)} mm 桥接块候选外形；通槽位置/形状与孔坐标未绑定 → not ready"
+        f"{_fmt(Lv)}×{_fmt(Wv)}×{_fmt(Hv)} mm 桥接块：{_fmt(cl)}×{_fmt(cw)} mm 方形通槽沿 Z 贯穿（槽中心 {_fmt(cx)}, {_fmt(cy)}）；"
+        f"4×Ø{_fmt(hd)} 通孔位于 ({_fmt(x1)}, {_fmt(y1)})、({_fmt(x2)}, {_fmt(y1)})、({_fmt(x1)}, {_fmt(y2)})、({_fmt(x2)}, {_fmt(y2)})（用户澄清后唯一确定）"
     )
     return draft
 
@@ -1860,11 +2414,11 @@ def map_dimensions_and_parameters(
     elif family == "heat_sink":
         draft = _map_heat_sink(roles, dims, desc)
     elif family == "bracket":
-        draft = _map_bracket(roles, dims)
+        draft = _map_bracket(roles, dims, desc)
     elif family == "enclosure":
-        draft = _map_enclosure(roles, dims)
+        draft = _map_enclosure(roles, dims, desc)
     elif family == "bridge_block":
-        draft = _map_bridge_block(roles, dims)
+        draft = _map_bridge_block(roles, dims, desc)
     else:
         draft = _map_unknown(roles, dims)
 
@@ -1876,11 +2430,16 @@ def map_dimensions_and_parameters(
         if q not in questions:
             questions.append(q)
 
+    # Families that may become ready only after an explicit user clarification
+    # (bracket / enclosure / bridge_block) are strict about unused/unknown
+    # parameters only once the clarified path was taken.
+    strict_family = family in _READY_FAMILIES or (family in _CLARIFIABLE and bool(getattr(draft, "clarified", False)))
+
     # unknown parameters / unconsumed parameters (strict for only the ready-capable families)
     if unknown_params:
-        if family in _READY_FAMILIES:
+        if strict_family:
             questions.append("存在未识别语义的参数：" + "、".join(sorted(unknown_params)) + "，无法映射到几何特征。")
-    if family in _READY_FAMILIES and draft.params:
+    if strict_family and draft.params:
         unused = [p["raw_name"] for p in params if p["raw_name"] not in draft.used_params]
         if unused:
             questions.append("存在未被几何映射消费的参数：" + "、".join(sorted(set(unused))) + "。")
@@ -1901,11 +2460,21 @@ def map_dimensions_and_parameters(
             f"存在 {len(unbound)} 条未绑定裸尺寸：{_format_unbound(unbound)} mm（无法一一对应到任何参数或推导量）。"
         )
 
-    ready = bool(family in _READY_FAMILIES and not questions)
+    ready = bool((family in _READY_FAMILIES or (family in _CLARIFIABLE and bool(getattr(draft, "clarified", False)))) and not questions)
 
     # ---- assemble enriched PartSpec v2 ------------------------------------
     pname_set = {p["name"] for p in draft.params}
     all_param_names = sorted(pname_set)
+    # count-unit parameters are skipped by the v1 downgrade (the count lives in
+    # the feature positions), so assumptions must not reference them
+    linear_param_names = sorted(p["name"] for p in draft.params if p.get("unit") != "count")
+    user_names = sorted(p["name"] for p in draft.params if p.get("source") == "user_clarification")
+    derived_names = sorted(p["name"] for p in draft.params if p.get("derived") is True)
+    drawing_names = sorted(
+        p["name"]
+        for p in draft.params
+        if p.get("source") != "user_clarification" and p.get("derived") is not True
+    )
 
     # assumptions: min_wall default + provenance + derived summary
     assumptions: list[dict[str, Any]] = []
@@ -1918,15 +2487,25 @@ def map_dimensions_and_parameters(
         }
     )
     if all_param_names:
+        if user_names:
+            a2_text = (
+                "L3 图纸映射 + 用户澄清：图纸提取参数（provenance=drawing / source=image_estimate）："
+                + "、".join(drawing_names)
+                + "；人工确认参数（provenance=user_clarification / source=user_clarification / confirmed=true）："
+                + "、".join(user_names)
+                + "。用户确认值绝未伪装成图纸提取值；推导量公式见 derived_items。"
+            )
+        else:
+            a2_text = (
+                "L3 图纸映射：参数值取自图纸读取（image_estimate）并经几何语义/唯一性门禁接受为名义尺寸，"
+                "未经用户逐项确认；推导量的公式见 derived_items。"
+            )
         assumptions.append(
             {
                 "id": "A2",
-                "text": (
-                    "L3 图纸映射：参数值取自图纸读取（image_estimate）并经几何语义/唯一性门禁接受为名义尺寸，"
-                    "未经用户逐项确认；推导量的公式见 derived_items。"
-                ),
-                "source": "ai_default",
-                "affects": list(all_param_names),
+                "text": a2_text[:500],
+                "source": "user" if user_names else "ai_default",
+                "affects": ([n for n in (user_names + drawing_names) if n in linear_param_names] if user_names else list(linear_param_names)),
             }
         )
     if draft.derived:
@@ -1973,6 +2552,17 @@ def map_dimensions_and_parameters(
         "assumptions": assumptions,
         "derived_items": draft.derived,
         "evidence": ev_list,
+        "clarified": bool(getattr(draft, "clarified", False) or user_names),
+        "provenance": {
+            "drawing": drawing_names,
+            "user_clarification": user_names,
+            "derived": derived_names,
+            "labels": {
+                "drawing": "图纸提取 (drawing)",
+                "user_clarification": "人工确认 (user_clarification)",
+                "derived": "推导 (derived, 公式见 derived_items)",
+            },
+        },
     }
 
     spec_v1 = downgrade_enriched_v2_to_v1(spec_v2) if ready else None
@@ -2059,6 +2649,9 @@ def downgrade_enriched_v2_to_v1(enriched_v2: Mapping[str, Any]) -> dict[str, Any
     features: list[dict[str, Any]] = []
     for f in enriched_v2.get("features") or []:
         if not isinstance(f, Mapping):
+            continue
+        if f.get("type") not in _V1_FEATURE_TYPES:
+            # enrichment-only annotation (e.g. enclosure_cavity) — not a PartSpec v1.0 feature type
             continue
         clean: dict[str, Any] = {"id": f.get("id"), "type": f.get("type"), "params": copy.deepcopy(f.get("params") or {})}
         if "positions" in f and f.get("positions") is not None:

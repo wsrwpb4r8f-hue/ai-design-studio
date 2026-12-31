@@ -273,6 +273,114 @@ def generate_build123d_script(v1_spec: Mapping[str, Any]) -> str:
         lines += ["    return bp.part", ""]
         return "\n".join(lines)
 
+    # ---- bracket: base box + vertical plate box + z holes + x holes -------
+    if part_type == "bracket":
+        if len(boxes) < 2:
+            raise ValueError("bracket: requires base box and vertical plate box features")
+        base_ = boxes[0].get("params") or {}
+        plate_ = boxes[1].get("params") or {}
+        L = _rv(base_["length"], pmap)
+        W = _rv(base_["width"], pmap)
+        BT = _rv(base_["height"], pmap)
+        PT = _rv(plate_["length"], pmap)
+        TH = _rv(plate_["height"], pmap)
+        add(f"Box({_fmt(L)}, {_fmt(W)}, {_fmt(BT)}, align=(Align.MIN, Align.MIN, Align.MIN))")
+        add(f"Box({_fmt(PT)}, {_fmt(W)}, {_fmt(TH)}, align=(Align.MIN, Align.MIN, Align.MIN))")
+        for f in features:
+            if f.get("type") != "through_hole":
+                continue
+            fp = f.get("params") or {}
+            pos = f.get("positions") or {}
+            if pos.get("kind") != "explicit_xy":
+                raise ValueError("bracket: through_hole must use explicit_xy positions")
+            d = _rv(fp["diameter"], pmap)
+            axis = str(f.get("axis", "z")).lower()
+            for pt in pos.get("points") or []:
+                pu = _rv(pt["x"], pmap)
+                pv = _rv(pt["y"], pmap)
+                if axis == "z":
+                    add(f"with Locations(({_fmt(pu)}, {_fmt(pv)}, {_fmt(TH / 2.0)})):")
+                    add2(f"Cylinder({_fmt(d / 2)}, {_fmt(TH + 4)}, mode=Mode.SUBTRACT)")
+                elif axis == "x":
+                    add(f"with Locations(({_fmt(PT / 2.0)}, {_fmt(pu)}, {_fmt(pv)})):")
+                    add2(f"Cylinder({_fmt(d / 2)}, {_fmt(PT + 4)}, rotation=(0, 90, 0), mode=Mode.SUBTRACT)")
+                else:
+                    raise ValueError(f"bracket: unsupported hole axis {axis!r}")
+        lines += ["    return bp.part", ""]
+        return "\n".join(lines)
+
+    # ---- enclosure: outer box + hollow cavity + bottom corner holes --------
+    if part_type == "enclosure":
+        if not boxes:
+            raise ValueError("enclosure: missing base box feature")
+        bp_ = boxes[0].get("params") or {}
+        L = _rv(bp_["length"], pmap)
+        W = _rv(bp_["width"], pmap)
+        H = _rv(bp_["height"], pmap)
+        t = pmap["wall_thickness"]
+        bottom = pmap.get("bottom_thickness", t)
+        top = pmap.get("top_thickness", 0.0)
+        add(f"Box({_fmt(L)}, {_fmt(W)}, {_fmt(H)}, align=(Align.MIN, Align.MIN, Align.MIN))")
+        inner_l = L - 2.0 * t
+        inner_w = W - 2.0 * t
+        cut_h = (H - bottom + 1.0) if top <= 1e-9 else (H - bottom - top)
+        add(f"with Locations(({_fmt(t)}, {_fmt(t)}, {_fmt(bottom)})):")
+        add2(
+            f"Box({_fmt(inner_l)}, {_fmt(inner_w)}, {_fmt(cut_h)}, align=(Align.MIN, Align.MIN, Align.MIN), mode=Mode.SUBTRACT)"
+        )
+        for f in features:
+            if f.get("type") != "through_hole":
+                continue
+            fp = f.get("params") or {}
+            pos = f.get("positions") or {}
+            if pos.get("kind") != "corners":
+                raise ValueError("enclosure: through_hole must use corners positions")
+            d = _rv(fp["diameter"], pmap)
+            inset = pmap[pos["inset_param"]]
+            pts = [(inset, inset), (L - inset, inset), (inset, W - inset), (L - inset, W - inset)]
+            for px, py in pts:
+                add(f"with Locations(({_fmt(px)}, {_fmt(py)}, {_fmt(bottom / 2.0)})):")
+                add2(f"Cylinder({_fmt(d / 2)}, {_fmt(bottom + 2)}, mode=Mode.SUBTRACT)")
+        lines += ["    return bp.part", ""]
+        return "\n".join(lines)
+
+    # ---- bridge_block: box + square through slot + corner holes -------------
+    if part_type == "bridge_block":
+        if not boxes:
+            raise ValueError("bridge_block: missing base box feature")
+        bp_ = boxes[0].get("params") or {}
+        L = _rv(bp_["length"], pmap)
+        W = _rv(bp_["width"], pmap)
+        H = _rv(bp_["height"], pmap)
+        add(f"Box({_fmt(L)}, {_fmt(W)}, {_fmt(H)}, align=(Align.MIN, Align.MIN, Align.MIN))")
+        for f in features:
+            ftype = f.get("type")
+            fp = f.get("params") or {}
+            pos = f.get("positions") or {}
+            if ftype == "through_slot":
+                sl = _rv(fp["length"], pmap)
+                sw = _rv(fp["width"], pmap)
+                if pos.get("kind") != "explicit_xy":
+                    raise ValueError("bridge_block: through_slot must use explicit_xy positions")
+                for pt in pos.get("points") or []:
+                    cx = _rv(pt["x"], pmap)
+                    cy = _rv(pt["y"], pmap)
+                    add(f"with Locations(({_fmt(cx)}, {_fmt(cy)}, {_fmt(H / 2.0)})):")
+                    add2(f"Box({_fmt(sl)}, {_fmt(sw)}, {_fmt(H + 4)}, mode=Mode.SUBTRACT)")
+            elif ftype == "through_hole":
+                if str(f.get("axis", "z")).lower() != "z":
+                    raise ValueError("bridge_block: through_hole axis must be z")
+                d = _rv(fp["diameter"], pmap)
+                if pos.get("kind") != "explicit_xy":
+                    raise ValueError("bridge_block: through_hole must use explicit_xy positions")
+                for pt in pos.get("points") or []:
+                    cx = _rv(pt["x"], pmap)
+                    cy = _rv(pt["y"], pmap)
+                    add(f"with Locations(({_fmt(cx)}, {_fmt(cy)}, {_fmt(H / 2.0)})):")
+                    add2(f"Cylinder({_fmt(d / 2)}, {_fmt(H + 4)}, mode=Mode.SUBTRACT)")
+        lines += ["    return bp.part", ""]
+        return "\n".join(lines)
+
     raise ValueError(f"unsupported part_type for L3 build script: {part_type!r}")
 
 

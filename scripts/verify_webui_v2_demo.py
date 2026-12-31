@@ -17,7 +17,8 @@ Checks (all recorded into <bundle>/VERIFICATION.json):
        * all <img> elements loaded with naturalWidth > 0;
        * mobile (390×844) has no horizontal overflow.
   3. Saves screenshots: overview.png, ready-3d.png, not-ready-openq.png,
-     clarify-cards.png (landing section) and mobile.png into <bundle>/screenshots/.
+     clarify-cards.png (landing section), clarify-empty.png, clarify-partial-refused.png,
+     clarify-complete-3d.png, safegate.png, mobile.png into <bundle>/screenshots/.
 
 Usage:
     /workspace/.tools/pwenv/bin/python scripts/verify_webui_v2_demo.py \
@@ -145,7 +146,14 @@ def main(argv: list[str] | None = None) -> int:
         ]
         pngs = [p["png"] for p in data["parts"]] + [s["png"] for s in data["safe_gate"]["items"]]
         meshes = [p["mesh"]["file"] for p in data["parts"] if p.get("mesh")]
-        must += pngs + meshes
+        clarify_mesh_files: list[str] = []
+        for p in data["parts"]:
+            cl = p.get("clarification")
+            if not cl:
+                continue
+            for pre in cl.get("precomputed") or []:
+                clarify_mesh_files.append(pre["mesh"]["file"])
+        must += ["mode.json"] + pngs + meshes + clarify_mesh_files
 
         http_results: dict[str, Any] = {}
         all_200 = True
@@ -168,9 +176,10 @@ def main(argv: list[str] | None = None) -> int:
             "all_200_and_match_disk": all_200,
             "png_count": len(pngs),
             "mesh_count": len(meshes),
+            "clarify_mesh_count": len(clarify_mesh_files),
             "results": http_results,
         }
-        print(f"[http] {len(must)} routes checked (10+2 PNG, {len(meshes)} meshes, vendor) → all_ok={all_200}")
+        print(f"[http] {len(must)} routes checked (10+2 PNG, {len(meshes)} meshes, {len(clarify_mesh_files)} clarify meshes, vendor, mode.json) → all_ok={all_200}")
         if not all_200:
             print(json.dumps({k: v for k, v in http_results.items() if v.get("status") != 200 or not v.get("matches_disk")}, indent=1))
 
@@ -244,6 +253,17 @@ def main(argv: list[str] | None = None) -> int:
                             selected: window.__demoDiag.selected,
                             diagErrors: window.__demoDiag.errors.slice(),
                             externalRequests: window.__demoDiag.externalRequests.slice(),
+                            clarifyDiag: JSON.parse(JSON.stringify(window.__demoDiag.clarify || {})),
+                            clarifyMode: JSON.parse(JSON.stringify(window.__demoDiag.liveMode || null)),
+                            clarifyControls: Array.from(document.querySelectorAll('.clarify-card .cl-widget')).map(w => ({
+                                part: w.dataset.clPart, control: w.dataset.clControl, kind: w.dataset.clKind,
+                                radiosChecked: w.querySelectorAll('input.cl-radio:checked').length,
+                                inputsFilled: Array.from(w.querySelectorAll('input.cl-num')).filter(i => i.value !== '').length,
+                                checksChecked: w.querySelectorAll('input.cl-check:checked').length,
+                            })),
+                            clarifyCardStates: cards.map(c => c.querySelector('[data-cl-card-state]')?.getAttribute('data-cl-card-state') || null),
+                            clarifyResetButtons: document.querySelectorAll('.clarify-card [data-cl-reset]').length,
+                            clarifyMeshLoads: Object.keys(window.__demoDiag.meshLoads || {}).filter(k => k.startsWith('clarify:')).length,
                         };
                     }"""
                 )
@@ -317,6 +337,9 @@ def main(argv: list[str] | None = None) -> int:
                 page.wait_for_timeout(250)
                 clarify_cards_path = shots_dir / "clarify-cards.png"
                 page.locator("#clarify-section").screenshot(path=str(clarify_cards_path))
+                # screenshot: clarify-empty.png — INITIAL load: 4 ready=false parts, 18 verbatim
+                # open_questions + controls, ZERO pre-filled answers, NO 3D for these parts
+                page.locator("#clarify-section").screenshot(path=str(shots_dir / "clarify-empty.png"))
 
                 # ---------- click all 6 ready parts ----------
                 ready_parts = [p for p in data["parts"] if p["ready"]]
@@ -426,6 +449,359 @@ def main(argv: list[str] | None = None) -> int:
                 page.wait_for_timeout(400)
                 page.screenshot(path=str(shots_dir / "not-ready-openq.png"))
 
+                # ---------- INTERACTIVE CLARIFICATION LOOP ----------
+                # (A) initial-load contract: zero pre-filled answers, all 18 verbatim questions, no 3D
+                expected_clarify_parts = [p for p in data["parts"] if p.get("clarification")]
+                expected_controls_total = sum(
+                    len(p["clarification"]["schema"]["controls"]) for p in expected_clarify_parts
+                )
+                ctrl_initial = initial["clarifyControls"]
+                zero_prefilled = all(
+                    c["radiosChecked"] == 0 and c["inputsFilled"] == 0 and c["checksChecked"] == 0 for c in ctrl_initial
+                )
+                clarify_diag_ok = all(
+                    (initial["clarifyDiag"].get(p["id"]) or {}).get("ready") is False
+                    and (initial["clarifyDiag"].get(p["id"]) or {}).get("answered") == 0
+                    and (initial["clarifyDiag"].get(p["id"]) or {}).get("status") == "unanswered"
+                    for p in expected_clarify_parts
+                )
+                reset_labels = page.evaluate(
+                    "() => Array.from(document.querySelectorAll('.clarify-card [data-cl-reset]')).map(b => b.innerText.trim())"
+                )
+                clarify_initial_ok = (
+                    len(expected_clarify_parts) == 4
+                    and expected_controls_total == 18
+                    and sum(c["oqCount"] for c in initial["clarifyCards"]) == 18
+                    and len(ctrl_initial) == expected_controls_total
+                    and zero_prefilled
+                    and clarify_diag_ok
+                    and initial["clarifyResetButtons"] == 4
+                    and reset_labels == ["重置为未确认（恢复 ready=false）"] * 4
+                    and all(s != "ready" for s in initial["clarifyCardStates"])
+                    and initial["clarifyMeshLoads"] == 0
+                    and initial["clarifyMode"] is not None
+                    and initial["clarifyMode"].get("available") is False
+                )
+
+                def _cl(scope, cid):
+                    return page.locator(f'{scope} .cl-widget[data-cl-control="{cid}"]')
+
+                def _choose(scope, cid, value):
+                    _cl(scope, cid).locator(f'input.cl-radio[value="{value}"]').check()
+                    page.wait_for_timeout(180)
+
+                def _fill(scope, cid, values):
+                    for k, v in values.items():
+                        inp = _cl(scope, cid).locator(f'input.cl-num[data-cl-field="{k}"]')
+                        inp.fill(str(v))
+                        inp.press("Tab")
+                        page.wait_for_timeout(200)
+
+                def _wait_diag(pid, expr):
+                    page.wait_for_function(
+                        "(args) => { const d = window.__demoDiag.clarify[args.id]; return !!(d && ( " + expr + " )); }",
+                        arg={"id": pid},
+                        timeout=30000,
+                    )
+
+                # (B) PARTIAL refusal: answer ONLY 1 of 6 heat_sink questions -> stays ready=false
+                _choose("#clarify-wrap", "q2_spacing_semantics", "pitch")
+                _wait_diag("pub-dwg-09", "d.answered === 1 && d.remaining === 5 && d.ready === false && d.status === 'incomplete'")
+                page.wait_for_timeout(250)
+                partial = page.evaluate(
+                    """() => {
+                        const wrap = document.querySelector('#clarify-wrap');
+                        const card = document.querySelector('.clarify-card[data-clarify-part="pub-dwg-09"]');
+                        const status = card.querySelector('.cl-status');
+                        return {
+                            stageStatus: wrap.querySelector('.cl-status')?.getAttribute('data-cl-status'),
+                            stageRemaining: Array.from(wrap.querySelectorAll('.cl-remain-list li')).map(e => e.innerText.trim()),
+                            cardState: card.querySelector('[data-cl-card-state]')?.getAttribute('data-cl-card-state'),
+                            cardStatus: status?.getAttribute('data-cl-status'),
+                            cardRemainingCount: card.querySelectorAll('.cl-remain-list li').length,
+                            cardRemaining: Array.from(card.querySelectorAll('.cl-remain-list li')).map(e => e.innerText.trim()),
+                            cardHasReadyBadge: !!card.querySelector('.badge.ready'),
+                            answeredMarks: card.querySelectorAll('.oq-item.answered').length,
+                            answeredBadgeText: card.querySelector('.oq-item.answered .badge.usercl')?.innerText || '',
+                            viewerHidden: document.querySelector('#viewer-wrap').hidden,
+                            clarifyMeshLoads: Object.keys(window.__demoDiag.meshLoads || {}).filter(k => k.startsWith('clarify:')).length,
+                            diagReady: window.__demoDiag.clarify['pub-dwg-09'].ready,
+                        };
+                    }"""
+                )
+                heat_q = [q.strip() for q in heat["open_questions"]]
+                partial_ok = (
+                    partial["stageStatus"] == "incomplete"
+                    and partial["cardState"] == "incomplete"
+                    and partial["cardStatus"] == "incomplete"
+                    and partial["cardRemainingCount"] == 5
+                    and partial["cardRemaining"] == [q for i, q in enumerate(heat_q) if i != 2]
+                    and partial["stageRemaining"] == [q for i, q in enumerate(heat_q) if i != 2]
+                    and partial["cardHasReadyBadge"] is False
+                    and partial["answeredMarks"] == 1
+                    and "人工确认 (user_clarification)" in partial["answeredBadgeText"]
+                    and partial["viewerHidden"] is True
+                    and partial["clarifyMeshLoads"] == 0
+                    and partial["diagReady"] is False
+                )
+                page.locator('.clarify-card[data-clarify-part="pub-dwg-09"]').screenshot(
+                    path=str(shots_dir / "clarify-partial-refused.png")
+                )
+
+                # (C) COMPLETE answers on pub-dwg-09 heat_sink (pitch) -> ready=true + real 3D
+                _choose("#clarify-wrap", "q0_total_height", "includes_base")
+                _wait_diag("pub-dwg-09", "d.answered === 2")
+                _fill("#clarify-wrap", "q1_fin_count", {"fin_count": 5})
+                _wait_diag("pub-dwg-09", "d.answered === 3")
+                _choose("#clarify-wrap", "q3_centered", "centered")
+                _wait_diag("pub-dwg-09", "d.answered === 4")
+                _fill("#clarify-wrap", "q4_fin_length", {"fin_length": 60})
+                _wait_diag("pub-dwg-09", "d.answered === 5")
+                _choose("#clarify-wrap", "q5_orientation", "x_full_length_array_y")
+                _wait_diag("pub-dwg-09", "d.ready === true && d.status === 'clarified_ready' && d.mode === 'offline-precomputed'")
+                page.wait_for_function(
+                    "() => { const m = window.__demoDiag.meshLoads['clarify:pub-dwg-09']; return !!(m && m.status === 'ok'); }",
+                    timeout=20000,
+                )
+                page.wait_for_timeout(600)
+                complete = page.evaluate(
+                    """() => {
+                        const card = document.querySelector('.clarify-card[data-clarify-part="pub-dwg-09"]');
+                        const wrap = document.querySelector('#viewer-wrap');
+                        const insp = document.querySelector('#inspector')?.innerText || '';
+                        const hud = document.querySelector('#viewer-hud')?.innerText || '';
+                        const cardText = card.innerText;
+                        return {
+                            selected: window.__demoDiag.selected,
+                            viewerVisible: !wrap.hidden && wrap.getBoundingClientRect().width > 100,
+                            viewerTitle: document.querySelector('#viewer-title')?.innerText,
+                            hud,
+                            cardState: card.querySelector('[data-cl-card-state]')?.getAttribute('data-cl-card-state'),
+                            cardMode: card.querySelector('[data-cl-card-mode]')?.getAttribute('data-cl-card-mode'),
+                            cardModeText: card.querySelector('[data-cl-card-mode]')?.innerText,
+                            cardStatus: card.querySelector('.cl-status')?.getAttribute('data-cl-status'),
+                            cardStatusMode: card.querySelector('.cl-status')?.getAttribute('data-cl-mode'),
+                            cardHasOfflineBadge: cardText.includes('离线预计算真 build123d 网格'),
+                            cardHasUserClarBadge: cardText.includes('人工确认 (user_clarification)'),
+                            cardHasDrawingBadge: cardText.includes('图纸提取 (drawing)'),
+                            cardProvRows: Array.from(card.querySelectorAll('.cl-prov tr[data-prov]')).map(r => ({name: r.children[0].innerText, prov: r.getAttribute('data-prov'), label: r.children[2].innerText.trim()})),
+                            inspHasProv: insp.includes('参数来源 provenance') && insp.includes('人工确认 (user_clarification)') && insp.includes('图纸提取 (drawing)'),
+                            inspHasGates: insp.includes('C1') && insp.includes('C4'),
+                            inspHasBbox: insp.includes('bbox'),
+                            mesh: window.__demoDiag.meshLoads['clarify:pub-dwg-09'],
+                            cardResetEnabled: !card.querySelector('[data-cl-reset]').disabled,
+                            answeredMarks: card.querySelectorAll('.oq-item.answered').length,
+                            selectedBadge: window.__demoDiag.clarify['pub-dwg-09'],
+                        };
+                    }"""
+                )
+                complete_stats = png_color_stats(page.locator("#viewport").screenshot())
+                prov_rows = {r["name"]: r for r in complete["cardProvRows"]}
+                complete_ok = (
+                    complete["selected"] == "pub-dwg-09"
+                    and complete["viewerVisible"]
+                    and complete["cardState"] == "ready"
+                    and complete["cardMode"] == "offline-precomputed"
+                    and complete["cardModeText"] == "离线预计算真 build123d 网格"
+                    and complete["cardStatus"] == "ready"
+                    and complete["cardStatusMode"] == "offline-precomputed"
+                    and complete["cardHasOfflineBadge"]
+                    and complete["cardHasUserClarBadge"]
+                    and complete["cardHasDrawingBadge"]
+                    and complete["inspHasProv"]
+                    and complete["inspHasGates"]
+                    and complete["inspHasBbox"]
+                    and complete["mesh"]
+                    and complete["mesh"].get("file") == "data/clarify/pub-dwg-09__pitch.json"
+                    and "bbox 60 × 60 × 20" in complete["hud"]
+                    and "27,000" in complete["hud"]
+                    and "solid_count 1" in complete["hud"]
+                    and "C1 ✓ PASS" in complete["hud"] and "C4 ✓ PASS" in complete["hud"]
+                    and complete["cardResetEnabled"]
+                    and complete["answeredMarks"] == 6
+                    and prov_rows.get("fin_pitch", {}).get("prov") == "user_clarification"
+                    and prov_rows.get("fin_pitch", {}).get("label") == "人工确认 (user_clarification)"
+                    and prov_rows.get("fin_count", {}).get("prov") == "user_clarification"
+                    and prov_rows.get("fin_length", {}).get("prov") == "user_clarification"
+                    and prov_rows.get("length", {}).get("prov") == "drawing"
+                    and prov_rows.get("length", {}).get("label") == "图纸提取 (drawing)"
+                    and prov_rows.get("base_height", {}).get("prov") == "drawing"
+                    and complete_stats.get("colored_pixels_fraction", 0) > 0.002
+                    and complete_stats.get("distinct_colors", 0) > 30
+                )
+                # screenshot: clarify-complete-3d.png (real 3D mesh + bbox/volume/C1–C4 + provenance)
+                page.evaluate("document.querySelector('#workbench').scrollIntoView({block:'start'})")
+                page.wait_for_timeout(350)
+                page.screenshot(path=str(shots_dir / "clarify-complete-3d.png"))
+
+                # (D) reset -> honest empty state (ready=false), then GAP variant -> distinct mesh
+                page.locator('.clarify-card[data-clarify-part="pub-dwg-09"] [data-cl-reset]').click()
+                _wait_diag("pub-dwg-09", "d.ready === false && d.answered === 0 && d.status === 'unanswered'")
+                page.wait_for_timeout(250)
+                reset_state = page.evaluate(
+                    """() => {
+                        const card = document.querySelector('.clarify-card[data-clarify-part="pub-dwg-09"]');
+                        const wrap = document.querySelector('#clarify-wrap');
+                        return {
+                            cardState: card.querySelector('[data-cl-card-state]')?.getAttribute('data-cl-card-state'),
+                            cardProgress: card.querySelector('[data-cl-progress]')?.getAttribute('data-cl-progress'),
+                            cardControlsFilled: Array.from(card.querySelectorAll('.cl-widget input')).filter(i => (i.type === 'checkbox' || i.type === 'radio') ? i.checked : i.value !== '').length,
+                            stageVisible: !wrap.hidden,
+                            stageQuestions: Array.from(wrap.querySelectorAll('.open-question .oq-text')).map(e => e.innerText.trim()),
+                            viewerHidden: document.querySelector('#viewer-wrap').hidden,
+                            resetDisabled: card.querySelector('[data-cl-reset]').disabled,
+                        };
+                    }"""
+                )
+                reset_ok = (
+                    reset_state["cardState"] == "unanswered"
+                    and reset_state["cardProgress"] == "0/6"
+                    and reset_state["cardControlsFilled"] == 0
+                    and reset_state["stageVisible"]
+                    and reset_state["stageQuestions"] == heat_q
+                    and reset_state["viewerHidden"]
+                    and reset_state["resetDisabled"]
+                )
+                _choose("#clarify-wrap", "q0_total_height", "includes_base")
+                _wait_diag("pub-dwg-09", "d.answered === 1")
+                _fill("#clarify-wrap", "q1_fin_count", {"fin_count": 5})
+                _wait_diag("pub-dwg-09", "d.answered === 2")
+                _choose("#clarify-wrap", "q2_spacing_semantics", "gap")
+                _wait_diag("pub-dwg-09", "d.answered === 3")
+                _choose("#clarify-wrap", "q3_centered", "centered")
+                _wait_diag("pub-dwg-09", "d.answered === 4")
+                _fill("#clarify-wrap", "q4_fin_length", {"fin_length": 60})
+                _wait_diag("pub-dwg-09", "d.answered === 5")
+                _choose("#clarify-wrap", "q5_orientation", "x_full_length_array_y")
+                _wait_diag("pub-dwg-09", "d.ready === true && d.mode === 'offline-precomputed'")
+                page.wait_for_function(
+                    "() => { const m = window.__demoDiag.meshLoads['clarify:pub-dwg-09']; return !!(m && m.status === 'ok' && m.file === 'data/clarify/pub-dwg-09__gap.json'); }",
+                    timeout=20000,
+                )
+                page.wait_for_timeout(500)
+                gap_state = page.evaluate(
+                    """() => ({
+                        file: window.__demoDiag.meshLoads['clarify:pub-dwg-09']?.file,
+                        hud: document.querySelector('#viewer-hud')?.innerText || '',
+                        prov: Array.from(document.querySelectorAll('.clarify-card[data-clarify-part="pub-dwg-09"] .cl-prov tr[data-prov]')).map(r => ({name: r.children[0].innerText, prov: r.getAttribute('data-prov'), value: r.children[1].innerText.trim()})),
+                    })"""
+                )
+                gap_rows = {r["name"]: r for r in gap_state["prov"]}
+                gap_ok = (
+                    gap_state["file"] == "data/clarify/pub-dwg-09__gap.json"
+                    and "27,000" in gap_state["hud"]
+                    and "C1 ✓ PASS" in gap_state["hud"]
+                    and gap_rows.get("fin_gap", {}).get("prov") == "user_clarification"
+                    and gap_rows.get("fin_pitch", {}).get("prov") == "derived"
+                    and "14" in gap_rows.get("fin_pitch", {}).get("value", "")
+                )
+
+                # (E) COMPLETE answers on pub-dwg-04 enclosure (open-top -> closed) -> real 3D
+                ENC = '.clarify-card[data-clarify-part="pub-dwg-04"]'
+                _choose(ENC, "q0_top_type", "open_top")
+                _wait_diag("pub-dwg-04", "d.answered === 1")
+                _fill(ENC, "q1_bottom_thickness", {"bottom_thickness": 3})
+                _wait_diag("pub-dwg-04", "d.answered === 2")
+                _choose(ENC, "q2_holes_face", "bottom_z")
+                _wait_diag("pub-dwg-04", "d.answered === 3")
+                _choose(ENC, "q3_cavity", "uniform_inset")
+                _wait_diag("pub-dwg-04", "d.ready === true && d.status === 'clarified_ready' && d.mode === 'offline-precomputed'")
+                page.wait_for_function(
+                    "() => { const m = window.__demoDiag.meshLoads['clarify:pub-dwg-04']; return !!(m && m.status === 'ok' && m.file === 'data/clarify/pub-dwg-04__open_top.json'); }",
+                    timeout=20000,
+                )
+                page.wait_for_timeout(600)
+                enc_open = page.evaluate(
+                    """() => ({
+                        selected: window.__demoDiag.selected,
+                        hud: document.querySelector('#viewer-hud')?.innerText || '',
+                        viewerVisible: !document.querySelector('#viewer-wrap').hidden,
+                        insp: document.querySelector('#inspector')?.innerText || '',
+                        prov: Array.from(document.querySelectorAll('.clarify-card[data-clarify-part="pub-dwg-04"] .cl-prov tr[data-prov]')).map(r => ({name: r.children[0].innerText, prov: r.getAttribute('data-prov')})),
+                    })"""
+                )
+                enc_open_stats = png_color_stats(page.locator("#viewport").screenshot())
+                enc_prov = {r["name"]: r for r in enc_open["prov"]}
+                enc_open_ok = bool(
+                    enc_open["selected"] == "pub-dwg-04"
+                    and enc_open["viewerVisible"]
+                    and "bbox 120 × 80 × 40" in enc_open["hud"]
+                    and "71,717.2" in enc_open["hud"]
+                    and "solid_count 1" in enc_open["hud"]
+                    and "C1 ✓ PASS" in enc_open["hud"] and "C4 ✓ PASS" in enc_open["hud"]
+                    and enc_prov.get("bottom_thickness", {}).get("prov") == "user_clarification"
+                    and enc_prov.get("top_thickness", {}).get("prov") == "user_clarification"
+                    and enc_prov.get("length", {}).get("prov") == "drawing"
+                    and enc_prov.get("wall_thickness", {}).get("prov") == "drawing"
+                    and "人工确认 (user_clarification)" in enc_open["insp"]
+                    and enc_open_stats.get("colored_pixels_fraction", 0) > 0.002
+                )
+                # switch enclosure to CLOSED -> distinct volume 97,025.20 + distinct mesh
+                _choose(ENC, "q0_top_type", "closed")
+                _wait_diag("pub-dwg-04", "d.ready === true && d.status === 'clarified_ready'")
+                page.wait_for_function(
+                    "() => { const m = window.__demoDiag.meshLoads['clarify:pub-dwg-04']; return !!(m && m.status === 'ok' && m.file === 'data/clarify/pub-dwg-04__closed.json'); }",
+                    timeout=20000,
+                )
+                page.wait_for_timeout(500)
+                enc_closed = page.evaluate(
+                    """() => ({hud: document.querySelector('#viewer-hud')?.innerText || '', file: window.__demoDiag.meshLoads['clarify:pub-dwg-04']?.file})"""
+                )
+                enc_closed_ok = bool(
+                    enc_closed["file"] == "data/clarify/pub-dwg-04__closed.json"
+                    and "97,025.2" in enc_closed["hud"]
+                    and "C1 ✓ PASS" in enc_closed["hud"]
+                    and "C4 ✓ PASS" in enc_closed["hud"]
+                )
+                # reset enclosure -> honest empty state again
+                page.locator(ENC + " [data-cl-reset]").click()
+                _wait_diag("pub-dwg-04", "d.ready === false && d.answered === 0 && d.status === 'unanswered'")
+                page.wait_for_timeout(200)
+                enc_reset_ok = page.evaluate(
+                    """() => {
+                        const card = document.querySelector('.clarify-card[data-clarify-part="pub-dwg-04"]');
+                        const wrap = document.querySelector('#clarify-wrap');
+                        return card.querySelector('[data-cl-card-state]')?.getAttribute('data-cl-card-state') === 'unanswered'
+                            && !wrap.hidden
+                            && wrap.querySelectorAll('.open-question').length === 4
+                            && document.querySelector('#viewer-wrap').hidden;
+                    }"""
+                )
+                clarify_loop_report = {
+                    "initial": {
+                        "parts": len(expected_clarify_parts),
+                        "controls": expected_controls_total,
+                        "widgets": len(ctrl_initial),
+                        "zero_prefilled": zero_prefilled,
+                        "diag_ok": clarify_diag_ok,
+                        "reset_buttons": initial["clarifyResetButtons"],
+                        "reset_labels": reset_labels,
+                        "card_states": initial["clarifyCardStates"],
+                        "clarify_mesh_loads": initial["clarifyMeshLoads"],
+                        "mode": initial["clarifyMode"],
+                        "ok": clarify_initial_ok,
+                    },
+                    "partial_one_answer": {**partial, "ok": partial_ok},
+                    "complete_heat_sink_pitch": {**complete, "canvas_render": complete_stats, "ok": complete_ok},
+                    "reset_heat_sink": {**reset_state, "ok": reset_ok},
+                    "complete_heat_sink_gap": {**gap_state, "ok": gap_ok},
+                    "complete_enclosure_open_top": {**enc_open, "canvas_render": enc_open_stats, "ok": enc_open_ok},
+                    "enclosure_closed": {**enc_closed, "ok": enc_closed_ok},
+                    "reset_enclosure": {"ok": bool(enc_reset_ok)},
+                }
+                clarify_loop_ok = all(
+                    [
+                        clarify_initial_ok,
+                        partial_ok,
+                        complete_ok,
+                        reset_ok,
+                        gap_ok,
+                        enc_open_ok,
+                        enc_closed_ok,
+                        bool(enc_reset_ok),
+                    ]
+                )
+
                 # ---------- safe gate tab ----------
                 page.locator('.tab-btn[data-tab="safegate"]').click()
                 page.wait_for_timeout(300)
@@ -491,10 +867,168 @@ def main(argv: list[str] | None = None) -> int:
                 mpage.screenshot(path=str(shots_dir / "mobile.png"), full_page=False)
                 mctx.close()
 
+                # ---------- LIVE local sandbox mode (scripts/serve_webui_v2_demo.py) ----------
+                live_report: dict[str, Any] = {"ok": False}
+                lp = None
+                try:
+                    import socket as _socket
+                    import subprocess as _subprocess
+                    import time as _time
+
+                    _sock = _socket.socket()
+                    _sock.bind(("127.0.0.1", 0))
+                    lport = _sock.getsockname()[1]
+                    _sock.close()
+                    lpred = Path(
+                        "/workspace/downloads/public-drawing-fixtures-2026-12-31/predictions-repacked-evref-adapted.json"
+                    )
+                    venv_py = Path(__file__).resolve().parents[1] / ".venv" / "bin" / "python"
+                    lp = _subprocess.Popen(
+                        [
+                            str(venv_py),
+                            str(Path(__file__).resolve().parent / "serve_webui_v2_demo.py"),
+                            "--bundle",
+                            str(bundle),
+                            "--predictions",
+                            str(lpred),
+                            "--host",
+                            "127.0.0.1",
+                            "--port",
+                            str(lport),
+                        ],
+                        stdout=_subprocess.DEVNULL,
+                        stderr=_subprocess.DEVNULL,
+                    )
+                    lbase = f"http://127.0.0.1:{lport}"
+                    try:
+                        health = None
+                        for _ in range(160):
+                            try:
+                                with urllib.request.urlopen(lbase + "/api/health", timeout=2) as r:
+                                    health = json.loads(r.read().decode("utf-8"))
+                                break
+                            except Exception:
+                                _time.sleep(0.25)
+                        if health is None:
+                            raise RuntimeError("live server did not become healthy")
+                        lctx = browser.new_context(viewport={"width": 1440, "height": 1000}, device_scale_factor=1)
+                        lpage = lctx.new_page()
+                        lerrs: list[str] = []
+                        lpage.on("pageerror", lambda e: lerrs.append(str(e)))
+                        lpage.goto(lbase + "/index.html", wait_until="load")
+                        lpage.wait_for_function("() => window.__demoDiag && window.__demoDiag.ready === true", timeout=30000)
+                        lpage.wait_for_timeout(500)
+                        lmode = lpage.evaluate(
+                            """() => ({live: window.__demoDiag.liveMode, pill: document.querySelector('#offline-pill')?.innerText, note: document.querySelector('#clarify-mode-note')?.innerText})"""
+                        )
+                        L = '.clarify-card[data-clarify-part="pub-dwg-09"]'
+
+                        def _lw(cid):
+                            return lpage.locator(f'{L} .cl-widget[data-cl-control="{cid}"]')
+
+                        # partial: 1 answer -> still ready=false
+                        _lw("q2_spacing_semantics").locator('input.cl-radio[value="pitch"]').check()
+                        lpage.wait_for_timeout(400)
+                        lpartial = lpage.evaluate(
+                            "() => JSON.parse(JSON.stringify(window.__demoDiag.clarify['pub-dwg-09']))"
+                        )
+                        # complete all 6 -> real live sandbox POST /api/clarify (build123d 0.15)
+                        _lw("q0_total_height").locator('input.cl-radio[value="includes_base"]').check()
+                        lpage.wait_for_timeout(350)
+                        fin_inp = _lw("q1_fin_count").locator('input.cl-num[data-cl-field="fin_count"]')
+                        fin_inp.fill("5")
+                        fin_inp.press("Tab")
+                        lpage.wait_for_timeout(350)
+                        _lw("q3_centered").locator('input.cl-radio[value="centered"]').check()
+                        lpage.wait_for_timeout(350)
+                        len_inp = _lw("q4_fin_length").locator('input.cl-num[data-cl-field="fin_length"]')
+                        len_inp.fill("60")
+                        len_inp.press("Tab")
+                        lpage.wait_for_timeout(350)
+                        _lw("q5_orientation").locator('input.cl-radio[value="x_full_length_array_y"]').check()
+                        lpage.wait_for_function(
+                            "() => { const d = window.__demoDiag.clarify['pub-dwg-09']; return !!(d && d.ready === true && d.status === 'clarified_ready' && d.mode === 'live'); }",
+                            timeout=90000,
+                        )
+                        lpage.wait_for_timeout(700)
+                        lfin = lpage.evaluate(
+                            """() => {
+                                const card = document.querySelector('.clarify-card[data-clarify-part="pub-dwg-09"]');
+                                return {
+                                    selected: window.__demoDiag.selected,
+                                    hud: document.querySelector('#viewer-hud')?.innerText || '',
+                                    title: document.querySelector('#viewer-title')?.innerText || '',
+                                    cardMode: card.querySelector('[data-cl-mesh-mode]')?.getAttribute('data-cl-mesh-mode'),
+                                    cardModeText: card.querySelector('[data-cl-mesh-mode]')?.innerText,
+                                    mesh: window.__demoDiag.meshLoads['clarify:pub-dwg-09'],
+                                    viewerVisible: !document.querySelector('#viewer-wrap').hidden,
+                                    inspProv: (document.querySelector('#inspector')?.innerText || '').includes('人工确认 (user_clarification)'),
+                                    events: window.__demoDiag.clarifyEvents.slice(),
+                                };
+                            }"""
+                        )
+                        lstats = png_color_stats(lpage.locator("#viewport").screenshot())
+                        live_report = {
+                            "base": lbase,
+                            "health": health,
+                            "mode": lmode,
+                            "partial": lpartial,
+                            "final": lfin,
+                            "canvas_render": lstats,
+                            "page_errors": lerrs,
+                            "ok": bool(
+                                health.get("ok")
+                                and health.get("mode") == "live"
+                                and lmode["live"]
+                                and lmode["live"].get("available") is True
+                                and "本地实时沙箱" in (lmode.get("pill") or "")
+                                and lpartial
+                                and lpartial.get("answered") == 1
+                                and lpartial.get("remaining") == 5
+                                and lpartial.get("ready") is False
+                                and lfin["selected"] == "pub-dwg-09"
+                                and lfin["viewerVisible"]
+                                and lfin["cardMode"] == "live"
+                                and "本地实时沙箱" in (lfin["cardModeText"] or "")
+                                and lfin["mesh"]
+                                and lfin["mesh"].get("status") == "ok"
+                                and lfin["mesh"].get("file") == "inline:/api/clarify"
+                                and "bbox 60 × 60 × 20" in lfin["hud"]
+                                and "27,000" in lfin["hud"]
+                                and "C1 ✓ PASS" in lfin["hud"]
+                                and "C4 ✓ PASS" in lfin["hud"]
+                                and lfin["inspProv"]
+                                and lstats.get("colored_pixels_fraction", 0) > 0.002
+                                and lstats.get("distinct_colors", 0) > 30
+                                and not lerrs
+                            ),
+                        }
+                        lpage.wait_for_timeout(100)
+                        lctx.close()
+                    finally:
+                        if lp is not None:
+                            lp.terminate()
+                            try:
+                                lp.wait(timeout=5)
+                            except Exception:
+                                lp.kill()
+                except Exception as exc:  # pragma: no cover - defensive
+                    live_report = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
                 browser.close()
 
             screenshot_info = {}
-            for name in ("overview.png", "ready-3d.png", "not-ready-openq.png", "clarify-cards.png", "safegate.png", "mobile.png"):
+            for name in (
+                "overview.png",
+                "ready-3d.png",
+                "not-ready-openq.png",
+                "clarify-cards.png",
+                "clarify-empty.png",
+                "clarify-partial-refused.png",
+                "clarify-complete-3d.png",
+                "safegate.png",
+                "mobile.png",
+            ):
                 f = shots_dir / name
                 if f.exists():
                     screenshot_info[name] = {"path": f"file://{f}", "bytes": f.stat().st_size}
@@ -532,6 +1066,10 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 "clarify_stage_pub_dwg_09": clarify_stage,
                 "clarify_stage_ok": clarify_stage_ok,
+                "clarify_loop": clarify_loop_report,
+                "clarify_loop_ok": clarify_loop_ok,
+                "clarify_live_mode": live_report,
+                "clarify_live_mode_ok": bool(live_report.get("ok")),
                 "safegate_tab": {"ok": safegate_ok, "cards": [c["id"] for c in safegate["cards"]]},
                 "about_tab_ok": about_ok,
                 "console_errors": console_errors,
@@ -562,6 +1100,15 @@ def main(argv: list[str] | None = None) -> int:
                 "all_6_ready_3d_ok": browser_report["all_6_ready_3d_ok"],
                 "controls_ok": controls_ok,
                 "clarify_stage_ok": clarify_stage_ok,
+                "clarify_initial_zero_prefilled_no_3d_ok": clarify_initial_ok,
+                "clarify_partial_one_answer_refused_ok": partial_ok,
+                "clarify_complete_heat_sink_pitch_3d_ok": complete_ok,
+                "clarify_reset_ok": reset_ok,
+                "clarify_complete_heat_sink_gap_3d_ok": gap_ok,
+                "clarify_complete_enclosure_open_top_3d_ok": enc_open_ok,
+                "clarify_enclosure_closed_ok": enc_closed_ok,
+                "clarify_enclosure_reset_ok": bool(enc_reset_ok),
+                "clarify_live_mode_ok": bool(live_report.get("ok")),
                 "safegate_tab_ok": safegate_ok,
                 "about_tab_ok": about_ok,
                 "console_ok": console_ok,

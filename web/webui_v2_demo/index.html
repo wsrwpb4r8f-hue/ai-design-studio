@@ -93,10 +93,11 @@
         <section class="clarify-section" id="clarify-section" aria-labelledby="clarify-section-title">
           <div class="section-head">
             <div>
-              <h2 id="clarify-section-title">需人工确认 · ready=false（4 件）</h2>
-              <p class="section-sub">唯一性判定拦下的 4 张图：参数看似齐全、但几何并不唯一 —— 下面把每条 <code>open_questions</code> 原文列全，<strong>没有 3D 模型，也不用占位方块冒充</strong>。点击卡片可把原图与提取尺寸聚焦到上方详情。</p>
+              <h2 id="clarify-section-title">需人工确认 · ready=false（4 件）→ 互动澄清 → 真 build123d 3D</h2>
+              <p class="section-sub">唯一性判定拦下的 4 张图：参数看似齐全、但几何并不唯一 —— 下面把每条 <code>open_questions</code> 原文列全（共 18 条，每条 1:1 对应一个控件），<strong>初始没有任何答案预填，没有 3D 模型，也不用占位方块冒充</strong>。逐条回答（人工确认 <code>user_clarification</code>，绝不伪装成图纸提取）后才会重跑 <code>drawing_to_spec</code> + <code>build123d 0.15</code> 沙箱：部分回答仍 <code>ready=false</code> 并列出剩余 open_questions；全部回答才 <code>ready=true</code> 并显示真实 3D 网格。</p>
+              <p class="section-sub" id="clarify-mode-note"></p>
             </div>
-            <span class="badge notready big">4 / 10 拒绝硬猜</span>
+            <span class="badge notready big" id="clarify-live-summary">已澄清 0 / 4 · 初始全部 ready=false</span>
           </div>
           <div class="clarify-cards" id="clarify-cards"></div>
         </section>
