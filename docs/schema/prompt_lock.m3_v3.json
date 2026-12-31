@@ -1,0 +1,79 @@
+{
+  "lock_schema_version": 1,
+  "lock_id": "m3-v3-prompt-lock",
+  "prompt_version": "m3-v3",
+  "not_a_benchmark_score": true,
+  "scope": "offline prompt/schema integrity lock only; NOT an LLM benchmark score",
+  "generated_by": "scripts/audit_m3_v3_prompts.py --write-lock",
+  "hash_algorithm": "sha256",
+  "normalization": "Unicode NFC; CRLF/CR -> LF; UTF-8 without BOM",
+  "generation_basis": {
+    "command": "python scripts/audit_m3_v3_prompts.py --write-lock",
+    "locked_target_names": [
+      "PROMPT_VERSION",
+      "PART_SPEC_RULES",
+      "CLARIFY_AND_SPEC_PROMPT",
+      "BUILD123D_CHEATSHEET",
+      "GENERATE_SCRIPT_PROMPT",
+      "REPAIR_PROMPT"
+    ],
+    "prompt_source": "ais/llm/prompts.py public prompt constants/rules (live module attributes)",
+    "schema_source": "docs/schema/part_spec.v1.schema.json",
+    "normalization": "Unicode NFC; CRLF/CR -> LF; UTF-8 without BOM",
+    "excluded": "prompts.py message builders, helpers and comments are not prompt surface and are not pinned",
+    "not_a_benchmark_score": true
+  },
+  "source_files": {
+    "prompts_module": "ais/llm/prompts.py",
+    "schema": "docs/schema/part_spec.v1.schema.json"
+  },
+  "targets": {
+    "PROMPT_VERSION": {
+      "kind": "constant",
+      "sha256": "8b7c7d2851a0271785c0ac92bbeb9e6116137b0167234aab78882151798c49b4",
+      "value": "m3-v3"
+    },
+    "PART_SPEC_RULES": {
+      "kind": "prompt_text",
+      "sha256": "bc5d3f6cb3efa4fc3be441669496fb2740622709ab792f3852a496329be72573",
+      "chars": 6509,
+      "utf8_bytes": 8715
+    },
+    "CLARIFY_AND_SPEC_PROMPT": {
+      "kind": "prompt_text",
+      "sha256": "13cb3078b2a9e6a2462029ebaa8bee6ae9e2ad20fcb222f88f72d1158472267e",
+      "chars": 7209,
+      "utf8_bytes": 9929
+    },
+    "BUILD123D_CHEATSHEET": {
+      "kind": "prompt_text",
+      "sha256": "58b6fc14f8825ae113900cfbaceea5311034bfe9cba5929b7202328ffb2fe820",
+      "chars": 2394,
+      "utf8_bytes": 3328
+    },
+    "GENERATE_SCRIPT_PROMPT": {
+      "kind": "prompt_text",
+      "sha256": "1798742323c4df8a645179cc2d008a6fd34353c0c0b92db61cbf358b7dd8d10e",
+      "chars": 3199,
+      "utf8_bytes": 4689
+    },
+    "REPAIR_PROMPT": {
+      "kind": "prompt_text",
+      "sha256": "75ea636645ca2fdbb518290df8391c2f5d87b8d7d6416b3ef642cea2981e2760",
+      "chars": 656,
+      "utf8_bytes": 1188
+    }
+  },
+  "prompt_hashes": {
+    "CLARIFY_AND_SPEC_PROMPT": "13cb3078b2a9e6a2462029ebaa8bee6ae9e2ad20fcb222f88f72d1158472267e",
+    "GENERATE_SCRIPT_PROMPT": "1798742323c4df8a645179cc2d008a6fd34353c0c0b92db61cbf358b7dd8d10e",
+    "REPAIR_PROMPT": "75ea636645ca2fdbb518290df8391c2f5d87b8d7d6416b3ef642cea2981e2760",
+    "BUILD123D_CHEATSHEET": "58b6fc14f8825ae113900cfbaceea5311034bfe9cba5929b7202328ffb2fe820"
+  },
+  "schema": {
+    "path": "docs/schema/part_spec.v1.schema.json",
+    "sha256": "c3b9cec00f6ee37e412a897608037cf5165899e74b8a1fb579d149ab11739916",
+    "chars": 17296,
+    "utf8_bytes": 19404
+  }
+}

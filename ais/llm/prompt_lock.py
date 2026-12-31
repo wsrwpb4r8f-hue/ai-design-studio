@@ -1,4 +1,4 @@
-"""Deterministic SHA-256 lock for the ``m3-v2`` prompt surface + PartSpec v1 schema.
+"""Deterministic SHA-256 lock for the ``m3-v3`` prompt surface + PartSpec v1 schema.
 
 Purpose
 -------
@@ -6,7 +6,12 @@ Pins every public prompt template / rule constant exported by
 ``ais/llm/prompts.py`` (``PROMPT_VERSION``, ``PART_SPEC_RULES`` and the four
 prompt templates) together with ``docs/schema/part_spec.v1.schema.json`` to a
 deterministic SHA-256 snapshot stored in
-``docs/schema/prompt_lock.m3_v2.json``.
+``docs/schema/prompt_lock.m3_v3.json``.
+
+The previous ``docs/schema/prompt_lock.m3_v2.json`` is kept on disk as a frozen
+historical snapshot (never rewritten by this module); pass it explicitly to
+``verify_prompt_lock(lock_path)`` / ``audit_m3_v3_prompts.py --lock-path`` to
+inspect that historical lock.
 
 This is an **offline integrity guard only** — it is *not* a benchmark score and
 makes no LLM / network calls.  If any prompt constant or schema byte drifts,
@@ -28,13 +33,14 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_LOCK_PATH = REPO_ROOT / "docs" / "schema" / "prompt_lock.m3_v2.json"
+DEFAULT_LOCK_PATH = REPO_ROOT / "docs" / "schema" / "prompt_lock.m3_v3.json"
+HISTORICAL_M3_V2_LOCK_PATH = REPO_ROOT / "docs" / "schema" / "prompt_lock.m3_v2.json"
 DEFAULT_SCHEMA_REL_PATH = "docs/schema/part_spec.v1.schema.json"
 DEFAULT_SCHEMA_PATH = REPO_ROOT / DEFAULT_SCHEMA_REL_PATH
 PROMPTS_MODULE_REL_PATH = "ais/llm/prompts.py"
 
 LOCK_SCHEMA_VERSION = 1
-LOCK_ID = "m3-v2-prompt-lock"
+LOCK_ID = "m3-v3-prompt-lock"
 HASH_ALGORITHM = "sha256"
 NORMALIZATION = "Unicode NFC; CRLF/CR -> LF; UTF-8 without BOM"
 
@@ -129,11 +135,11 @@ def build_lock_document(
         "prompt_version": normalize_text(getattr(mod, "PROMPT_VERSION")),
         "not_a_benchmark_score": True,
         "scope": "offline prompt/schema integrity lock only; NOT an LLM benchmark score",
-        "generated_by": "scripts/audit_m3_v2_prompts.py --write-lock",
+        "generated_by": "scripts/audit_m3_v3_prompts.py --write-lock",
         "hash_algorithm": HASH_ALGORITHM,
         "normalization": NORMALIZATION,
         "generation_basis": {
-            "command": "python scripts/audit_m3_v2_prompts.py --write-lock",
+            "command": "python scripts/audit_m3_v3_prompts.py --write-lock",
             "locked_target_names": list(LOCK_TARGETS),
             "prompt_source": "ais/llm/prompts.py public prompt constants/rules (live module attributes)",
             "schema_source": DEFAULT_SCHEMA_REL_PATH,
@@ -310,6 +316,7 @@ __all__ = [
     "DEFAULT_LOCK_PATH",
     "DEFAULT_SCHEMA_PATH",
     "DEFAULT_SCHEMA_REL_PATH",
+    "HISTORICAL_M3_V2_LOCK_PATH",
     "LOCK_ID",
     "LOCK_TARGETS",
     "PROMPT_TEMPLATE_NAMES",

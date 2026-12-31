@@ -86,7 +86,7 @@ def test_public_dry_run_reports_metadata_and_raw_count_rules():
     assert meta["temperature_fixed_zero"] is True
     assert meta["prompt_version"] == "m5-v1"
     # template version is tracked separately from the suite prompt-text version
-    assert meta["prompt_template_version"] == "m3-v2"
+    assert meta["prompt_template_version"] == "m3-v3"
     assert len(meta["prompt_sha256"]) == 10
     assert all(len(v) == 64 for v in meta["prompt_sha256"].values())
     assert "prompt_template_hashes" in meta

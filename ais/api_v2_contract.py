@@ -13,8 +13,8 @@
 
 复用的真实逻辑（非 stub）
 ------------------------
-* ``ais.llm.prompt_lock.verify_prompt_lock`` —— 每次构造响应都实时校验 W1 锁定的
-  ``m3-v2`` prompt/schema 哈希（``docs/schema/prompt_lock.m3_v2.json``）。
+* ``ais.llm.prompt_lock.verify_prompt_lock`` —— 每次构造响应都实时校验当前锁定的
+  ``m3-v3`` prompt/schema 哈希（``docs/schema/prompt_lock.m3_v3.json``）。
 * ``ais.spec.v2_compat.validate_v2_spec`` / ``downgrade_v2_to_v1`` —— v2 校验与
   v2→v1 降级门禁（低置信度/未确认 critical 估算绝不硬生成）。
 * ``ais.spec.v2_clarify.apply_clarification_reply`` —— 用户答复解析、含糊拦截、
@@ -239,7 +239,7 @@ def _sanitize_mismatches(mismatches: Any) -> list[dict[str, Any]]:
 
 
 def prompt_binding() -> dict[str, Any]:
-    """实时读取 W1 ``m3-v2`` 锁，生成契约/会话响应共用的哈希绑定摘要。
+    """实时读取当前 prompt 锁，生成契约/会话响应共用的哈希绑定摘要。
 
     不包含 ``verify_prompt_lock()["lock_path"]``（服务端绝对路径）。
     """
@@ -299,7 +299,7 @@ def contract_metadata() -> dict[str, Any]:
         {
             "method": "GET",
             "path": "/api/v2/contract",
-            "summary": "契约版本、m3-v2 锁校验摘要、限制值、端点清单与草案声明",
+            "summary": f"契约版本、{binding.get('prompt_template_version')} 锁校验摘要、限制值、端点清单与草案声明",
         },
         {
             "method": "POST",

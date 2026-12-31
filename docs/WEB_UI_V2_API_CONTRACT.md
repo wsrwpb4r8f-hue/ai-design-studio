@@ -15,20 +15,20 @@
 
 ---
 
-## 1. 版本与绑定哈希（对齐 W1 `m3-v2` 锁）
+## 1. 版本与绑定哈希（对齐当前 `m3-v3` 锁；历史 `m3-v2` 快照保留不动）
 
 契约版本：`web-ui-v2-api-contract-draft-1`
 
 每次构造契约/会话响应时，都会实时调用 `ais.llm.prompt_lock.verify_prompt_lock()` 并读取
-`docs/schema/prompt_lock.m3_v2.json`，带出下列绑定字段（与 W1 锁一致，单测直接对照
+`docs/schema/prompt_lock.m3_v3.json`，带出下列绑定字段（与当前锁一致，单测直接对照
 `verify_prompt_lock()` 验证）：
 
 | 字段 | 值（当前仓库实测） | 说明 |
 |---|---|---|
-| `prompt_template_version` | `m3-v2` | W1 锁定的 prompt 版本 |
-| `prompt_lock_id` | `m3-v2-prompt-lock` | 锁文件 `lock_id` |
+| `prompt_template_version` | `m3-v3` | 当前锁定的 prompt 版本 |
+| `prompt_lock_id` | `m3-v3-prompt-lock` | 锁文件 `lock_id` |
 | `prompt_lock_ok` | `true` | `verify_prompt_lock()["ok"]` |
-| `prompt_lock_sha256` | `8f8ce280d3494957ce47a4675dd6eabf9fd59f339294b8a14bd0b5f6f9f8d19b` | `verify_prompt_lock()["lock_sha256"]`（锁文件规范化后的 SHA-256） |
+| `prompt_lock_sha256` | `f28b6dd32f18795c98fe43ca4a66a909757eea6294b8064763e8f9b5b335bf94` | `verify_prompt_lock()["lock_sha256"]`（锁文件规范化后的 SHA-256） |
 | `part_spec_v1_schema_sha256` | `c3b9cec00f6ee37e412a897608037cf5165899e74b8a1fb579d149ab11739916` | 锁文件 `schema.sha256`（`part_spec.v1.schema.json`） |
 | `part_spec_v2_schema_version` | `2.0` | `docs/schema/part_spec.v2.schema.json` 的 `schema_version.const` |
 | `part_spec_v2_schema_sha256` | `9863b0a2ebbd8c84b10fa8d3c8b5dab4641771810465fe454172ab0e397b2b00` | `docs/schema/part_spec.v2.schema.json` 规范化 SHA-256 |
@@ -82,7 +82,7 @@ client = TestClient(create_v2_contract_app())
 
 ### 3.1 `GET /api/v2/contract`
 
-返回契约版本、`m3-v2` 锁校验摘要（见 §1）、限制值、端点清单、状态机、错误码表、安全约束、
+返回契约版本、`m3-v3` 锁校验摘要（见 §1）、限制值、端点清单、状态机、错误码表、安全约束、
 草案声明。关键字段：
 
 ```json
@@ -94,10 +94,10 @@ client = TestClient(create_v2_contract_app())
   "web_ui_render_implemented": false,
   "real_gpu_preview_implemented": false,
   "mounted_in_ais_server": false,
-  "prompt_template_version": "m3-v2",
-  "prompt_lock_id": "m3-v2-prompt-lock",
+  "prompt_template_version": "m3-v3",
+  "prompt_lock_id": "m3-v3-prompt-lock",
   "prompt_lock_ok": true,
-  "prompt_lock_sha256": "8f8ce280…9d19b",
+  "prompt_lock_sha256": "f28b6dd3…5bf94",
   "part_spec_v1_schema_sha256": "c3b9cec0…39916",
   "part_spec_v2_schema_version": "2.0",
   "part_spec_v2_schema_sha256": "9863b0a2…2b00",
@@ -183,7 +183,7 @@ client = TestClient(create_v2_contract_app())
   "audit_log": [],
   "can_downgrade": false,
   "blocks_codegen": true,
-  "prompt_binding": { "prompt_template_version": "m3-v2", "prompt_lock_sha256": "…", "…": "…" },
+  "prompt_binding": { "prompt_template_version": "m3-v3", "prompt_lock_sha256": "…", "…": "…" },
   "contract_draft_only": true,
   "real_vlm_connected": false
 }
@@ -243,7 +243,7 @@ old_confirmed / new_confirmed / reason / evidence_ref`），明确确认时在 v
   "open_questions": [ { "id": "Q1", "target_kind": "parameter", "target_id": "length", "blocking": true, "status": "open" } ],
   "error": { "code": "AMBIGUOUS_BLOCKED", "message": "…" },
   "contract_draft_only": true, "real_vlm_connected": false,
-  "prompt_binding": { "prompt_template_version": "m3-v2", "…": "…" }
+  "prompt_binding": { "prompt_template_version": "m3-v3", "…": "…" }
 }
 ```
 

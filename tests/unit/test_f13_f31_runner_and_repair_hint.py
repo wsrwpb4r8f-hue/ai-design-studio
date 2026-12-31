@@ -8,7 +8,7 @@ never raw model output, prompts, scripts or secrets.
 F3.1 — ``ais/llm/prompts.build_repair_messages()`` appends one generic,
 deterministic C4 per-feature hole-aggregation hint when a feature misses >= 2
 holes; single-hole misses and non-C4 failures add nothing; no part number or
-dimension is hard-coded. The m3-v2 prompt lock must stay byte-identical.
+dimension is hard-coded. The prompt lock must stay byte-identical.
 """
 
 from __future__ import annotations
@@ -31,8 +31,8 @@ from ais.llm import prompts as prompts_mod  # noqa: E402
 from ais.llm.client import LLMConfig  # noqa: E402
 from ais.llm.prompt_lock import DEFAULT_LOCK_PATH, verify_prompt_lock  # noqa: E402
 
-LOCK_SHA256 = "8f8ce280d3494957ce47a4675dd6eabf9fd59f339294b8a14bd0b5f6f9f8d19b"
-AUDIT_SCRIPT = ROOT / "scripts" / "audit_m3_v2_prompts.py"
+LOCK_SHA256 = "f28b6dd32f18795c98fe43ca4a66a909757eea6294b8064763e8f9b5b335bf94"
+AUDIT_SCRIPT = ROOT / "scripts" / "audit_m3_v3_prompts.py"
 SECRET = "sk-benchmark-secret-1234567890abcdef"
 
 
@@ -378,14 +378,14 @@ def test_hint_contains_no_hardcoded_part_number_or_dimension():
 
 
 # ---------------------------------------------------------------------------
-# Prompt lock integrity (m3-v2 constants untouched)
+# Prompt lock integrity (m3-v3 constants untouched)
 # ---------------------------------------------------------------------------
 def test_prompt_lock_still_passes_with_identical_sha256():
     res = verify_prompt_lock(DEFAULT_LOCK_PATH)
     assert res["ok"] is True, res["mismatches"]
     assert res["mismatches"] == []
     assert res["lock_sha256"] == LOCK_SHA256
-    assert res["prompt_version"] == "m3-v2"
+    assert res["prompt_version"] == "m3-v3"
     assert "REPAIR_PROMPT" in res["checked"] and "BUILD123D_CHEATSHEET" in res["checked"]
 
     proc = subprocess.run(

@@ -1,10 +1,11 @@
-"""m3-v2 prompt-rule alignment + P05 coaxial-cylinder expected_bbox regression.
+"""m3-v2/m3-v3 prompt-rule alignment + P05 coaxial-cylinder expected_bbox regression.
 
 Covers:
-  1. Prompt version is ``m3-v2`` and PART_SPEC_RULES carries the three
+  1. Prompt version is ``m3-v3`` and PART_SPEC_RULES carries the three
      schema/semantic-aligned hard rules (constraints[].id regex, axis branch
      whitelist, cylinder-base center hole / polar array) with positive and
-     negative examples.
+     negative examples; BUILD123D_CHEATSHEET documents the verified
+     Mode.SUBTRACT / Cylinder alignment semantics and hole templates.
   2. Positive examples pass structural + semantic validation; negative examples
      are rejected (schema pattern / oneOf / semantic UNRESOLVED_VALUE).
   3. expected_bbox: coaxial stacked cylinders sum their heights (stepped shaft
@@ -33,9 +34,60 @@ from ais.spec import validate_spec
 
 
 def test_prompt_version_is_m3_v2_and_embedded_in_rules():
-    assert PROMPT_VERSION == "m3-v2"
-    assert "m3-v2" in PART_SPEC_RULES
-    assert "m3-v2" in CLARIFY_AND_SPEC_PROMPT
+    assert PROMPT_VERSION == "m3-v3"
+    assert "m3-v3" in PART_SPEC_RULES
+    assert "m3-v3" in CLARIFY_AND_SPEC_PROMPT
+
+
+def test_build123d_cheatsheet_documents_subtract_semantics_and_safe_templates():
+    from ais.llm.prompts import BUILD123D_CHEATSHEET
+
+    for token in (
+        "Nothing to subtract from",
+        "静默忽略",
+        "extrude(amount=T + 2, mode=Mode.SUBTRACT)",
+        "Cylinder(d / 2, T + 2, align=(Align.CENTER, Align.CENTER, Align.MIN), mode=Mode.SUBTRACT)",
+        "默认三轴居中",
+        "只切一半",
+        "BuildPart(clean=False)",
+        "TypeError",
+        "仅当 Rectangle 是完整板面且圆完全落在其内部时才可用",
+    ):
+        assert token in BUILD123D_CHEATSHEET, token
+
+
+def test_build123d_cheatsheet_hole_templates_and_centered_cylinder_pitfall():
+    """The m3-v3 cheatsheet templates really cut through a z∈[0,T] plate in build123d 0.15.0."""
+    import math
+
+    from build123d import Align, Box, BuildPart, BuildSketch, Circle, Cylinder, Locations, Mode, extrude
+
+    L, W, T, d, x, y = 40.0, 20.0, 5.0, 4.0, 8.0, 0.0
+    full = L * W * T
+    hole = math.pi * (d / 2) ** 2 * T
+
+    # template ①: hole outline as an independent ADD sketch face, then extrude SUBTRACT
+    with BuildPart() as bp1:
+        Box(L, W, T, align=(Align.CENTER, Align.CENTER, Align.MIN))
+        with BuildSketch():
+            with Locations((x, y)):
+                Circle(d / 2, mode=Mode.ADD)
+        extrude(amount=T + 2, mode=Mode.SUBTRACT)
+    assert abs(bp1.part.volume - (full - hole)) < 1e-6
+
+    # template ②: direct 3D cylinder SUBTRACT with Align.MIN + height T + 2
+    with BuildPart() as bp2:
+        Box(L, W, T, align=(Align.CENTER, Align.CENTER, Align.MIN))
+        with Locations((x, y, 0)):
+            Cylinder(d / 2, T + 2, align=(Align.CENTER, Align.CENTER, Align.MIN), mode=Mode.SUBTRACT)
+    assert abs(bp2.part.volume - (full - hole)) < 1e-6
+
+    # documented pitfall: default-centered Cylinder(d/2, T) at z=0 only cuts half the hole
+    with BuildPart() as bp3:
+        Box(L, W, T, align=(Align.CENTER, Align.CENTER, Align.MIN))
+        with Locations((x, y, 0)):
+            Cylinder(d / 2, T, mode=Mode.SUBTRACT)
+    assert abs((full - bp3.part.volume) - hole / 2) < 1e-6
 
 
 def test_part_spec_rules_contain_three_hard_rules_with_examples():

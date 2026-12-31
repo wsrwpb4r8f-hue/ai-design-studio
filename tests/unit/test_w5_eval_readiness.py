@@ -330,7 +330,7 @@ def test_dry_run_readiness_report_public_and_private_no_leak(tmp_path):
     assert report["llm_benchmark_executed"] is False
     assert report["real_llm_calls"] == 0
     assert report["part_spec_schema_version"] == "1.0"
-    assert report["prompt_template_version"] == "m3-v2"
+    assert report["prompt_template_version"] == "m3-v3"
     assert report["prompt_template_hashes"] and all(
         len(h) == 64 for h in report["prompt_template_hashes"].values()
     )
@@ -398,7 +398,7 @@ def test_cli_dry_run_json_and_out_file(tmp_path):
     assert doc["is_dry_run"] is True
     assert doc["is_real_llm_benchmark"] is False
     assert doc["real_llm_calls"] == 0
-    assert doc["prompt_template_version"] == "m3-v2"
+    assert doc["prompt_template_version"] == "m3-v3"
     assert doc["counts"]["public_parts"] == 10
     assert doc["counts"]["heldout_parts"] == 10
     assert SENTINEL not in proc.stdout

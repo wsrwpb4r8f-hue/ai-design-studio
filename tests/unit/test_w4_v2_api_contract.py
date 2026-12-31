@@ -5,8 +5,8 @@
    不是端到端图生 CAD 实测，也没有浏览器 UI 渲染或真实 GPU 预览。
 
 覆盖：
-  1. ``GET /api/v2/contract``：草案标志、``m3-v2`` 锁校验摘要、W1 准确哈希（与
-     ``verify_prompt_lock()`` / ``prompt_lock.m3_v2.json`` 一致）、限制值、端点清单。
+  1. ``GET /api/v2/contract``：草案标志、``m3-v3`` 锁校验摘要、W1 准确哈希（与
+     ``verify_prompt_lock()`` / ``prompt_lock.m3_v3.json`` 一致）、限制值、端点清单。
   2. 上传正例：PNG（无 spec → ``awaiting_vlm``；带 ``mounting_plate_from_image.v2.json``
      mock → ``ready_to_downgrade``；带模糊低置信度 mock → ``needs_clarification``）、
      JPEG/WebP 也被接受。
@@ -45,13 +45,13 @@ from ais.api_v2_contract import (
     MAX_UPLOAD_BYTES,
     create_v2_contract_app,
 )
-from ais.llm.prompt_lock import sha256_file, verify_prompt_lock
+from ais.llm.prompt_lock import DEFAULT_LOCK_PATH, sha256_file, verify_prompt_lock
 from ais.spec import validate_spec
 from ais.spec.schema import schema_errors
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE_V2_PATH = REPO_ROOT / "docs" / "schema" / "examples" / "mounting_plate_from_image.v2.json"
-LOCK_PATH = REPO_ROOT / "docs" / "schema" / "prompt_lock.m3_v2.json"
+LOCK_PATH = DEFAULT_LOCK_PATH
 V1_SCHEMA_PATH = REPO_ROOT / "docs" / "schema" / "part_spec.v1.schema.json"
 V2_SCHEMA_PATH = REPO_ROOT / "docs" / "schema" / "part_spec.v2.schema.json"
 
@@ -168,6 +168,7 @@ def _assert_clean(resp) -> None:
     assert "/home/" not in text
     assert "lock_path" not in text
     assert "prompt_lock.m3_v2.json" not in text
+    assert "prompt_lock.m3_v3.json" not in text
     # 绝无 API Key / 环境变量值泄漏
     assert "api_key" not in text.lower()
     assert "sk-" not in text.lower()
@@ -261,8 +262,8 @@ def test_contract_w1_hash_binding_matches_verify_prompt_lock(client):
     assert verify["mismatches"] == []
 
     assert body["prompt_lock_ok"] is True
-    assert body["prompt_template_version"] == "m3-v2"
-    assert body["prompt_lock_id"] == verify["lock_id"] == "m3-v2-prompt-lock"
+    assert body["prompt_template_version"] == "m3-v3"
+    assert body["prompt_lock_id"] == verify["lock_id"] == "m3-v3-prompt-lock"
     assert body["prompt_lock_sha256"] == verify["lock_sha256"]
     assert body["prompt_lock_sha256"] == sha256_file(LOCK_PATH)
     assert body["prompt_lock_checked"] == verify["checked"]
@@ -314,7 +315,7 @@ def test_upload_png_without_spec_enters_awaiting_vlm(client):
     assert img["magic_signature"] == "image/png"
     assert img["stored_on_disk"] is False
     assert img["raw_bytes_retained"] is False
-    assert body["prompt_binding"]["prompt_template_version"] == "m3-v2"
+    assert body["prompt_binding"]["prompt_template_version"] == "m3-v3"
     assert body["prompt_binding"]["prompt_lock_sha256"] == verify_prompt_lock()["lock_sha256"]
 
     get_resp = client.get(f"/api/v2/sessions/{sid}")
@@ -950,7 +951,7 @@ def test_multipart_upload_png_enters_awaiting_vlm(client):
     assert img["magic_signature"] == "image/png"
     assert img["stored_on_disk"] is False
     assert img["raw_bytes_retained"] is False
-    assert body["prompt_binding"]["prompt_template_version"] == "m3-v2"
+    assert body["prompt_binding"]["prompt_template_version"] == "m3-v3"
 
     sid = body["session_id"]
     g = client.get(f"/api/v2/sessions/{sid}")

@@ -22,13 +22,13 @@ import json
 import re
 from typing import Any
 
-PROMPT_VERSION = "m3-v2"
+PROMPT_VERSION = "m3-v3"
 
 # ---------------------------------------------------------------------------
 # 公共：PartSpec v1.0 规则摘要（给 Clarify/Spec 调用，离线内嵌，非联网）
 # ---------------------------------------------------------------------------
 PART_SPEC_RULES = """\
-【PartSpec v1.0 硬规则（Prompt 版本 m3-v2；必须全部遵守，输出必须能被 JSON Schema + 语义校验器一次通过）】
+【PartSpec v1.0 硬规则（Prompt 版本 m3-v3；必须全部遵守，输出必须能被 JSON Schema + 语义校验器一次通过）】
 顶层字段（全部必填，禁止任何额外字段）：
   schema_version: 固定 "1.0"
   part_type: 枚举之一 mounting_plate | bracket | flange | enclosure | shaft | disk | bushing | bridge_block | heat_sink | counterbored_plate | custom
@@ -139,18 +139,38 @@ BUILD123D_CHEATSHEET = """\
         return part                          # 返回一个 build123d Shape/Part（单实体）
 - 常用 API：
     with BuildPart() as bp:
-        Box(L, W, H, align=(Align.CENTER, Align.CENTER, Align.MIN))       # 长方体
-        with Locations((x, y, z)): Cylinder(d / 2, h, mode=Mode.SUBTRACT)  # 挖圆孔（z 轴）
+        Box(L, W, H, align=(Align.CENTER, Align.CENTER, Align.MIN))       # 长方体，z∈[0,H]
+        with BuildSketch() as sk:                                         # 草图（默认 XY 平面）
+            ...
+        extrude(amount=T)                                                 # 草图面沿 +Z 拉伸（默认 Mode.ADD）
+        fillet(bp.edges().filter_by(Axis.Z), radius=r)                     # 四角圆角
+    return bp.part
+- 挖孔（实测正确的两种模板，优先用模板①/②）：
+    模板①（草图里只画要挖掉的孔轮廓（独立 ADD 面），再拉伸 SUBTRACT）：
+        with BuildSketch() as sk:
+            with Locations((x1, y1), (x2, y2)):
+                Circle(d / 2, mode=Mode.ADD)        # 只画孔轮廓，不要把整块板面画进来
+        extrude(amount=T + 2, mode=Mode.SUBTRACT)  # 比板厚更长，确保切穿
+    模板②（直接 3D 圆柱 SUBTRACT）：
+        with Locations((x, y, 0)):
+            Cylinder(d / 2, T + 2, align=(Align.CENTER, Align.CENTER, Align.MIN), mode=Mode.SUBTRACT)
+- 关键陷阱（实测）：
+    1) BuildSketch 内的 Mode.SUBTRACT 只能从已有草图面里扣：草图第一步就 SUBTRACT 会抛
+       RuntimeError: Nothing to subtract from；与已有面不相交会被静默忽略（孔没挖出来也不报错）。
+    2) Cylinder 默认三轴居中：直接 Cylinder(d / 2, T, mode=Mode.SUBTRACT) 放在 z=0 时只切到 z∈[-T/2, T/2]，
+       对 z∈[0,T] 的板只切一半；要么用 align=(Align.CENTER, Align.CENTER, Align.MIN) + 高度 T + 2（模板②），
+       要么把中心放到板厚中点。
+    3) 草图内「Rectangle(L, W) 后 Circle(..., mode=Mode.SUBTRACT)」的写法仅当 Rectangle 是完整板面且圆完全落在其内部时才可用：
         with BuildSketch() as sk:
             Rectangle(L, W)
             with Locations((x1, y1), (x2, y2)): Circle(d / 2, mode=Mode.SUBTRACT)
-        extrude(amount=T)
-        fillet(bp.edges().filter_by(Axis.Z), radius=r)                     # 四角圆角
-    return bp.part
+        extrude(amount=T)                          # 默认 ADD：从空 BuildPart 直接生成带孔板，不能再套 SUBTRACT
+       若 BuildPart 里已经有 Box 实体、或圆没有完全落在矩形内部，不要用这个写法去扣孔，请改用模板①或模板②。
+    4) build123d 0.15.0 不支持臆造的关键字参数：例如 BuildPart(clean=False) 会抛 TypeError
+       （BuildPart.__init__() got an unexpected keyword argument 'clean'）。只用本小抄里出现过的参数。
 - 圆弧/晶格：RectangleRounded(L, W, r) 画带圆角矩形；Circle / Ellipse / SlotOverall 可用；
   旋转体可用 Revolve(axis=Axis.Z) 或直接 Cylinder。
-- 孔要挖穿实际板厚：z 轴孔从 z=0 到 z=T 用 Cylinder(d/2, T, mode=Mode.SUBTRACT) 或 Extrude 负方向；
-  侧面（y 轴）孔用 Rotation(90, 0, 0) 旋转 Cylinder 或 Cylinder(..., rotation=(90,0,0))。
+- 侧面（y 轴）孔用 Rotation(90, 0, 0) 旋转 Cylinder 或 Cylinder(..., rotation=(90,0,0))。
 - 数值全部来自 params，不要写死尺寸（PARAMS 里的默认值与 PartSpec 一致即可）。
 """
 

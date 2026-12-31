@@ -1,7 +1,7 @@
-"""W1: m3-v2 prompt/schema offline audit, hash lock and historical failure replay.
+"""W1: m3-v3 prompt/schema offline audit, hash lock and historical failure replay.
 
 Covers:
-  1. ``verify_prompt_lock`` positive PASS on the committed lock file and
+  1. ``verify_prompt_lock`` positive PASS on the committed current lock file and
      structured FAIL on lock tamper / prompt drift / schema single-byte drift.
   2. R1-R3 positive & negative self-check through unmodified v1 validate_spec
      (9 cases: 4 pass, 5 reject).
@@ -9,7 +9,9 @@ Covers:
      raw counts (first_pass 0/10, post_repair 1/10, param_edits 20/20) match
      the report, classification sum == failed parts total, P05 old
      false-positive risk flagged.
-  4. CLI ``--verify-lock`` exits 0 with structured JSON.
+  4. CLI ``--verify-lock`` exits 0 with structured JSON; ``--lock-path`` can
+     point at the frozen historical ``prompt_lock.m3_v2.json`` snapshot (which
+     stays byte-for-byte untouched and now reports drift against live m3-v3).
 
 Pure offline checks: zero LLM/API calls, no benchmark score is produced.
 """
@@ -37,9 +39,12 @@ from ais.llm.prompt_lock import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "scripts" / "audit_m3_v2_prompts.py"
+SCRIPT = ROOT / "scripts" / "audit_m3_v3_prompts.py"
+LEGACY_SCRIPT = ROOT / "scripts" / "audit_m3_v2_prompts.py"
 SCHEMA_PATH = ROOT / "docs" / "schema" / "part_spec.v1.schema.json"
 LOCK_PATH = DEFAULT_LOCK_PATH
+HISTORICAL_M3_V2_LOCK_PATH = ROOT / "docs" / "schema" / "prompt_lock.m3_v2.json"
+HISTORICAL_M3_V2_LOCK_SHA256 = "8f8ce280d3494957ce47a4675dd6eabf9fd59f339294b8a14bd0b5f6f9f8d19b"
 HISTORICAL_REPORT = Path("/workspace/downloads/megaseek-benchmark-2026-12-30.json")
 
 
@@ -57,7 +62,8 @@ def _load_audit_module():
 def test_lock_file_is_complete_and_marked_not_a_benchmark_score():
     lock = json.loads(LOCK_PATH.read_text(encoding="utf-8"))
     assert lock["not_a_benchmark_score"] is True
-    assert lock["prompt_version"] == "m3-v2"
+    assert lock["prompt_version"] == "m3-v3"
+    assert lock["lock_id"] == "m3-v3-prompt-lock"
     assert lock["hash_algorithm"] == "sha256"
     assert "generation_basis" in lock and lock["generation_basis"]["not_a_benchmark_score"] is True
     assert set(lock["targets"]) == set(LOCK_TARGETS)
@@ -78,7 +84,7 @@ def test_verify_prompt_lock_positive_pass():
     assert res["ok"] is True, res["mismatches"]
     assert res["mismatches"] == []
     assert res["not_a_benchmark_score"] is True
-    assert res["prompt_version"] == "m3-v2"
+    assert res["prompt_version"] == "m3-v3"
     assert res["lock_sha256"] == sha256_file(LOCK_PATH)
     for target in ("prompt_version", *LOCK_TARGETS, "prompt_hashes", "schema"):
         assert target in res["checked"], target
@@ -141,7 +147,7 @@ def test_verify_prompt_lock_detects_prompt_constant_drift(monkeypatch):
 
 def test_verify_prompt_lock_detects_prompt_version_drift(monkeypatch):
     with monkeypatch.context() as mp:
-        mp.setattr(prompts_mod, "PROMPT_VERSION", "m3-v3")
+        mp.setattr(prompts_mod, "PROMPT_VERSION", "m3-v4")
         res = verify_prompt_lock(LOCK_PATH)
     assert res["ok"] is False
     reasons = {(m["target"], m["reason"]) for m in res["mismatches"]}
@@ -273,7 +279,47 @@ def test_cli_verify_lock_returns_0_and_structured_json():
     assert payload["ok"] is True
     assert payload["verify_lock"]["ok"] is True
     assert payload["verify_lock"]["mismatches"] == []
-    assert payload["verify_lock"]["prompt_version"] == "m3-v2"
+    assert payload["verify_lock"]["prompt_version"] == "m3-v3"
+
+
+def test_historical_m3_v2_lock_snapshot_is_preserved_byte_for_byte():
+    assert HISTORICAL_M3_V2_LOCK_PATH.is_file()
+    assert sha256_file(HISTORICAL_M3_V2_LOCK_PATH) == HISTORICAL_M3_V2_LOCK_SHA256
+    lock = json.loads(HISTORICAL_M3_V2_LOCK_PATH.read_text(encoding="utf-8"))
+    assert lock["lock_id"] == "m3-v2-prompt-lock"
+    assert lock["prompt_version"] == "m3-v2"
+
+
+def test_cli_verify_lock_lock_path_inspects_frozen_m3_v2_snapshot():
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "--verify-lock", "--lock-path", str(HISTORICAL_M3_V2_LOCK_PATH)],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 1, proc.stderr + proc.stdout
+    payload = json.loads(proc.stdout)
+    verify = payload["verify_lock"]
+    assert verify["prompt_version"] == "m3-v2"
+    assert verify["lock_sha256"] == HISTORICAL_M3_V2_LOCK_SHA256
+    assert verify["ok"] is False
+    assert verify["mismatches"]
+
+
+def test_legacy_audit_script_name_delegates_to_current_audit():
+    proc = subprocess.run(
+        [sys.executable, str(LEGACY_SCRIPT), "--verify-lock"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["verify_lock"]["prompt_version"] == "m3-v3"
+    assert payload["verify_lock"]["mismatches"] == []
 
 
 def test_cli_self_check_returns_0():

@@ -160,7 +160,7 @@ def test_invalid_spec_repaired_once_then_preview_ready(tmp_path, sandbox_config,
     assert SECRET not in caplog.text
 
     # no ad-hoc prompt turn ever went into prompts.py / prompt hashes are stable per call
-    assert r.prompt_version == "m3-v2"
+    assert r.prompt_version == "m3-v3"
 
     # ---- persisted metadata ----
     vdir = store.version_dir(pid, 1)
@@ -304,7 +304,7 @@ def test_repair_feedback_builder_redacts_and_bounds_echo():
 
 def test_prompts_module_not_used_for_repair_builder():
     # The feedback builder is a private agent.py helper; ais/llm/prompts.py has no
-    # spec-repair builder and the m3-v2 prompt surface stays untouched.
+    # spec-repair builder and the prompt surface stays untouched.
     import ais.llm.prompts as prompts_mod
     from ais.pipeline import agent as agent_mod
 
