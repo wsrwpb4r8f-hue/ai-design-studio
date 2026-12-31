@@ -88,6 +88,7 @@ __all__ = [
     "DEFAULT_OPENAI_BASE_URL",
     "DEFAULT_OPENAI_MODEL",
     "GEMINI_RESPONSE_SCHEMA",
+    "GEMINI_RESPONSE_SCHEMA_EXPERIMENTAL",
     "GeminiVLMClient",
     "MAX_IMAGE_BYTES",
     "MAX_MODEL_CHAIN_LENGTH",
@@ -111,12 +112,16 @@ __all__ = [
     "VLMNotConfiguredError",
     "VLMOutputCheck",
     "VLMProvider",
+    "VLMRepairResult",
     "VLMResponseError",
     "VLMResult",
     "VLMTransportError",
+    "VLMAttemptRecord",
     "build_vlm_client",
+    "build_vlm_repair_messages",
     "check_vlm_output",
     "classify_http_status",
+    "run_vlm_with_one_repair",
     "sniff_image_magic",
     "validate_vlm_image",
 ]
@@ -410,10 +415,21 @@ VLM_SYSTEM_INSTRUCTION_V2_V3 = """你是工程图/产品照片转 CAD 规格的�
 
 只返回一个合法 JSON 对象，不要任何多余文字。"""
 
-#: Gemini 精简 OpenAPI-subset responseSchema（Pachat #383 草案 / #384 批准）：
+#: ⚠️ EXPERIMENTAL / 默认不使用（Pachat #394 修正 1，2027-01-01）：
+#: 常量保留不删，但**主线不走 responseSchema**。
+#: 2027-01-01 真 Gemini 实测结论：
+#:   * 原始精简 schema 会让模型输出空 `{}` 的 params（parameters/features 结构被压扁）；
+#:   * 扩成 union 的完整 schema 又会伤害语义（把正确读数改错、R-V1~R-V4 规则被 schema 干扰）。
+#: 因此主线固定为：**prompt-only `vlm-part-spec-v2-v3` + 严格校验 `check_vlm_output` +
+#: 最多 1 轮错误回喂修复 `run_vlm_with_one_repair`**。
+#: `GEMINI_RESPONSE_SCHEMA_EXPERIMENTAL = True` 显式标记本 schema 仅作实验保留。
+GEMINI_RESPONSE_SCHEMA_EXPERIMENTAL = True
+
+#: Gemini 精简 OpenAPI-subset responseSchema（Pachat #383 草案 / #384 批准；#394 起标 experimental）：
 #: 无 oneOf / $ref / pattern / additionalProperties（Gemini API 不接受），
 #: 锁死顶层 11 必填字段、criticality 键名（绝无 critical 键）、枚举与 features[].positions 顶层结构；
 #: features[].params / positions 故意保持宽松 OBJECT，多分支结构细节交给 R-V2/R-V3 与 check_vlm_output 兜底。
+#: ⚠️ 实验性保留：默认不随请求发送（见上）。
 GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {'type': 'OBJECT',
  'required': ['schema_version',
               'input_mode',
@@ -1554,6 +1570,420 @@ class VLMResult:
             "raw_text_chars": len(self.raw_text or ""),
             "output_check": self.output_check.to_dict(),
         }
+
+
+# ---------------------------------------------------------------------------
+# 1-round VLM error-feedback repair loop（Pachat #394，2027-01-01）
+# ---------------------------------------------------------------------------
+#: 只允许 0 或 1 轮修复（Correction 3）；绝不允许静默跑第 2 轮修复。
+VLM_ALLOWED_MAX_REPAIRS: tuple[int, ...] = (0, 1)
+
+#: 修复轮必须携带的三条约束（Correction 1：逐字进 user turn）。
+_REPAIR_CONSTRAINTS: tuple[str, ...] = (
+    "1) 只修上面列出的 contract_violations / errors（only fix listed violations）："
+    "严禁改动已经正确的尺寸数值、参数名与证据读数（never alter already-correct dimensions, "
+    "param names, or evidence readings）。",
+    "2) 必须输出完整、合法的 PartSpec v2 JSON：来自图片的参数/约束一律 source=\"image_estimate\"，"
+    "confirmed=false（only the user can confirm），且保留全部已有 evidence/parameters/features。",
+    "3) 枚举越界值（例如 view_type=\"side\"）必须替换为最接近的合法枚举值（如 view_type=\"front\"），"
+    "并保留原始 note 不变（replace out-of-enum values with the closest valid enum, keep original note）。",
+)
+
+
+def _validate_max_repairs(max_repairs: Any) -> int:
+    if (
+        isinstance(max_repairs, bool)
+        or not isinstance(max_repairs, int)
+        or max_repairs not in VLM_ALLOWED_MAX_REPAIRS
+    ):
+        raise ValueError(
+            f"max_repairs must be exactly 0 or 1 (bool/non-int rejected); got {max_repairs!r}"
+        )
+    return max_repairs
+
+
+def _image_reference_payload(
+    image_id: str,
+    image_payload: Any = None,
+    image_bytes: bytes | None = None,
+    image_url: str | None = None,
+) -> dict[str, Any]:
+    ref: dict[str, Any] = {"image_id": image_id}
+    if image_payload is not None:
+        ref["image_payload"] = image_payload
+    if image_bytes is not None:
+        ref["image_bytes"] = image_bytes
+    if image_url is not None:
+        ref["image_url"] = image_url
+    return ref
+
+
+def build_vlm_repair_messages(
+    prev_output: str,
+    contract_violations: Sequence[str] | None = None,
+    errors: Sequence[str] | None = None,
+    *,
+    image_id: str,
+    image_payload: Any = None,
+    image_bytes: bytes | None = None,
+    image_url: str | None = None,
+) -> dict[str, Any]:
+    """构建唯一一轮修复回喂的 messages payload（Correction 1）。
+
+    - ``system`` / ``messages[0].content`` 逐字使用 ``VLM_SYSTEM_INSTRUCTION_V2_V3``；
+    - user turn 逐字包含上一轮原始输出 ``prev_output``、``contract_violations``、``errors``
+      与三条修复约束；
+    - 同样的图片引用（``image_id`` + ``image_payload``/``image_bytes``/``image_url``）
+      放进返回 payload，live caller 必须把同一张图重新发给模型（缺参数/缺图无法诚实修复）。
+    """
+    if not isinstance(image_id, str) or not image_id.strip():
+        raise ValueError("build_vlm_repair_messages requires a non-empty image_id")
+    prev_text = prev_output if isinstance(prev_output, str) else str(prev_output)
+    violations = [str(v) for v in (contract_violations or ())]
+    errs = [str(e) for e in (errors or ())]
+
+    def _bullets(items: Sequence[str]) -> str:
+        if not items:
+            return "(none)"
+        return "\n".join(f"- {it}" for it in items)
+
+    user_text = (
+        f"【上一轮原始输出 prev_output（原样回喂，image_id={image_id}）】\n"
+        f"{prev_text}\n\n"
+        "【上一轮合同违规 contract_violations】\n"
+        f"{_bullets(violations)}\n\n"
+        "【上一轮校验错误 errors】\n"
+        f"{_bullets(errs)}\n\n"
+        "【三条修复约束（必须全部照做）】\n"
+        + "\n".join(_REPAIR_CONSTRAINTS)
+        + "\n\n"
+        "请重新查看随本消息附带的**同一张图片**（同一 image_id、同一图像内容），"
+        "只修正上面列出的违规/错误后输出一个完整、合法的 PartSpec v2 JSON 对象；"
+        "只返回 JSON，不要 Markdown 代码围栏或任何解释文字。"
+    )
+    image_ref = _image_reference_payload(image_id, image_payload, image_bytes, image_url)
+    return {
+        "system": VLM_SYSTEM_INSTRUCTION_V2_V3,
+        "image_id": image_id,
+        "image": image_ref,
+        "image_payload": image_payload,
+        "image_bytes": image_bytes,
+        "image_url": image_url,
+        "prev_output": prev_text,
+        "contract_violations": violations,
+        "errors": errs,
+        "constraints": list(_REPAIR_CONSTRAINTS),
+        "messages": [
+            {"role": "system", "content": VLM_SYSTEM_INSTRUCTION_V2_V3},
+            {"role": "user", "content": user_text},
+        ],
+    }
+
+
+@dataclass
+class VLMAttemptRecord:
+    """一轮 VLM 输出的留痕（Correction 4：两轮都保留 raw output + SHA-256 + check，绝不覆盖）。"""
+
+    round_index: int
+    raw_output: str
+    sha256: str
+    check: VLMOutputCheck
+    parse_ok: bool = True
+    parse_error: str | None = None
+    json_repair_attempts: int = 0
+    repairs_applied: list[str] = field(default_factory=list)
+
+    @property
+    def raw_text(self) -> str:
+        return self.raw_output
+
+    @property
+    def valid_clean(self) -> bool:
+        c = self.check
+        return bool(
+            c.ok and not c.ambiguity_refusal and not c.errors and not c.contract_violations
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "round_index": self.round_index,
+            "raw_output": self.raw_output,
+            "raw_text": self.raw_output,
+            "raw_output_chars": len(self.raw_output),
+            "sha256": self.sha256,
+            "parse_ok": self.parse_ok,
+            "parse_error": self.parse_error,
+            "json_repair_attempts": self.json_repair_attempts,
+            "repairs_applied": list(self.repairs_applied),
+            "check": self.check.to_dict(),
+        }
+
+
+@dataclass
+class VLMRepairResult:
+    """1 轮修复回喂结果。
+
+    最终 ``status`` 完全归 ``drawing_intake`` 的 safe_gate 映射所有；这里只暴露
+    ``repaired_ok`` / ``valid_clean`` / ``final_check`` 等事实，不另造竞争状态词表。
+    """
+
+    image_id: str
+    max_repairs: int
+    repair_rounds: int
+    repaired_ok: bool
+    final_check: VLMOutputCheck
+    final_raw_output: str
+    attempts: tuple[VLMAttemptRecord, ...]
+    call_count: int = 0
+
+    @property
+    def valid_clean(self) -> bool:
+        c = self.final_check
+        return bool(
+            c.ok and not c.ambiguity_refusal and not c.errors and not c.contract_violations
+        )
+
+    @property
+    def final_spec(self) -> dict[str, Any] | None:
+        return self.final_check.spec
+
+    @property
+    def final_attempt(self) -> VLMAttemptRecord:
+        return self.attempts[-1]
+
+    @property
+    def ambiguity_refusal(self) -> bool:
+        return bool(self.final_check.ambiguity_refusal)
+
+    @property
+    def repair_call_count(self) -> int:
+        return self.repair_rounds
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "image_id": self.image_id,
+            "max_repairs": self.max_repairs,
+            "repair_rounds": self.repair_rounds,
+            "repaired_ok": self.repaired_ok,
+            "valid_clean": self.valid_clean,
+            "ambiguity_refusal": self.ambiguity_refusal,
+            "call_count": self.call_count,
+            "repair_call_count": self.repair_call_count,
+            "final_raw_output": self.final_raw_output,
+            "final_attempt_sha256": self.final_attempt.sha256 if self.attempts else "",
+            "final_check": self.final_check.to_dict(),
+            "attempts": [a.to_dict() for a in self.attempts],
+        }
+
+
+def _coerce_vlm_raw_output(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, Mapping):
+        for key in ("raw_output", "raw_text", "text", "output"):
+            v = value.get(key)
+            if isinstance(v, str):
+                return v
+    raw_attr = getattr(value, "raw_text", None)
+    if isinstance(raw_attr, str):
+        return raw_attr
+    return str(value)
+
+
+def _failed_json_check(message: str, confidence_threshold: float) -> VLMOutputCheck:
+    return VLMOutputCheck(
+        spec=None,
+        ok=False,
+        status="invalid_output",
+        blocks_codegen=True,
+        contract_violations=[],
+        normalizations=[],
+        errors=[message],
+        validation=None,
+        downgrade=None,
+        clarification_questions=[],
+        confidence_threshold=float(confidence_threshold),
+        ambiguity_refusal=False,
+    )
+
+
+def _make_vlm_attempt(
+    *,
+    round_index: int,
+    raw_output: str,
+    confidence_threshold: float,
+    expected_image_ids: Sequence[str],
+) -> VLMAttemptRecord:
+    sha = hashlib.sha256(raw_output.encode("utf-8")).hexdigest()
+    if not raw_output.strip():
+        return VLMAttemptRecord(
+            round_index=round_index,
+            raw_output=raw_output,
+            sha256=sha,
+            check=_failed_json_check("invalid_json: empty VLM output", confidence_threshold),
+            parse_ok=False,
+            parse_error="empty VLM output",
+        )
+    try:
+        value, repair_attempts, repairs = parse_json_strict(raw_output)
+    except JSONParseError as exc:
+        msg = f"invalid_json: {exc}"
+        return VLMAttemptRecord(
+            round_index=round_index,
+            raw_output=raw_output,
+            sha256=sha,
+            check=_failed_json_check(msg, confidence_threshold),
+            parse_ok=False,
+            parse_error=str(exc),
+            json_repair_attempts=int(getattr(exc, "json_repair_attempts", 0) or 0),
+            repairs_applied=list(getattr(exc, "repairs", []) or []),
+        )
+    check = check_vlm_output(
+        value,
+        confidence_threshold=confidence_threshold,
+        expected_image_ids=list(expected_image_ids),
+    )
+    return VLMAttemptRecord(
+        round_index=round_index,
+        raw_output=raw_output,
+        sha256=sha,
+        check=check,
+        parse_ok=True,
+        parse_error=None,
+        json_repair_attempts=int(repair_attempts),
+        repairs_applied=list(repairs),
+    )
+
+
+def run_vlm_with_one_repair(
+    call_vlm: Callable[..., Any],
+    *,
+    image_id: str,
+    image_payload: Any = None,
+    image_bytes: bytes | None = None,
+    image_url: str | None = None,
+    max_repairs: int = 1,
+    confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
+    expected_image_ids: Sequence[str] | None = None,
+    extra_user_text: str = "",
+) -> VLMRepairResult:
+    """跑 1 轮 VLM 识别 + 最多 1 轮错误回喂修复（Pachat #394 全部 4 条修正）。
+
+    ``call_vlm`` 由调用方注入（测试用 fake，零外部调用）；以关键字收到 ``system``
+    （恒为 ``VLM_SYSTEM_INSTRUCTION_V2_V3``）、``messages``、``image_id``、
+    ``image_payload``/``image_bytes``/``image_url`` 与 ``round_index``（1 或 2）。
+    两轮调用始终携带**同一张图片与同一 image_id**。返回 raw 文本（或含 ``raw_text`` 的对象）。
+
+    - ``max_repairs`` 只允许 0 或 1，其余（含 bool/non-int）立即 ``ValueError``；
+    - 第 1 轮 ``ambiguity_refusal=True`` → 短路，绝不修（``repair_rounds=0``）；
+    - 第 1 轮干净通过（``ok`` 且无 errors/contract_violations）→ 0 轮修复直通；
+    - 第 1 轮失败且 ``max_repairs==1`` → 恰好 1 轮修复回喂；
+    - ``repaired_ok`` 必须排除 ``ambiguity_refusal``；第 2 轮仍失败绝不跑第 3 轮。
+    """
+    max_repairs = _validate_max_repairs(max_repairs)
+    if not callable(call_vlm):
+        raise TypeError("call_vlm must be callable")
+    if not isinstance(image_id, str) or not image_id.strip():
+        raise ValueError("run_vlm_with_one_repair requires a non-empty image_id")
+
+    exp_ids = (
+        [str(x) for x in expected_image_ids]
+        if expected_image_ids is not None
+        else [image_id]
+    )
+    if image_id not in exp_ids:
+        exp_ids.append(image_id)
+
+    round1_user = (
+        f"请识别随本消息提供的工程图/产品照片（image_id={image_id}），"
+        "严格按照系统提示词 vlm-part-spec-v2-v3 输出一个完整的 PartSpec v2 JSON 对象。"
+        "只返回 JSON，不要 Markdown 代码围栏或解释文字。"
+    )
+    extra = str(extra_user_text or "").strip()
+    if extra:
+        round1_user = f"{round1_user}\n用户补充文字（仅作参考）：{extra}"
+
+    round1_payload: dict[str, Any] = {
+        "system": VLM_SYSTEM_INSTRUCTION_V2_V3,
+        "image_id": image_id,
+        "image": _image_reference_payload(image_id, image_payload, image_bytes, image_url),
+        "image_payload": image_payload,
+        "image_bytes": image_bytes,
+        "image_url": image_url,
+        "messages": [
+            {"role": "system", "content": VLM_SYSTEM_INSTRUCTION_V2_V3},
+            {"role": "user", "content": round1_user},
+        ],
+        "round_index": 1,
+    }
+    raw1 = _coerce_vlm_raw_output(call_vlm(**round1_payload))
+    attempt1 = _make_vlm_attempt(
+        round_index=1,
+        raw_output=raw1,
+        confidence_threshold=confidence_threshold,
+        expected_image_ids=exp_ids,
+    )
+    attempts: list[VLMAttemptRecord] = [attempt1]
+    check1 = attempt1.check
+    calls = 1
+
+    def _finish(rounds: int, ok: bool, final_attempt: VLMAttemptRecord) -> VLMRepairResult:
+        return VLMRepairResult(
+            image_id=image_id,
+            max_repairs=max_repairs,
+            repair_rounds=rounds,
+            repaired_ok=bool(ok),
+            final_check=final_attempt.check,
+            final_raw_output=final_attempt.raw_output,
+            attempts=tuple(attempts),
+            call_count=calls,
+        )
+
+    # 短路 1：第 1 轮诚实拒猜（ambiguity_refusal=True）→ 绝不触发修复。
+    if check1.ambiguity_refusal:
+        return _finish(0, False, attempt1)
+
+    # 短路 2：第 1 轮干净通过（ok 且无 errors / contract_violations）→ 0 轮修复直通。
+    if check1.ok and not check1.errors and not check1.contract_violations:
+        return _finish(0, False, attempt1)
+
+    # 第 1 轮失败但 max_repairs=0 → 不修，原样返回失败事实。
+    if max_repairs == 0:
+        return _finish(0, False, attempt1)
+
+    # 唯一允许的 1 轮修复回喂：携带同一张图片与同一 image_id。
+    repair_payload = build_vlm_repair_messages(
+        raw1,
+        list(check1.contract_violations),
+        list(check1.errors),
+        image_id=image_id,
+        image_payload=image_payload,
+        image_bytes=image_bytes,
+        image_url=image_url,
+    )
+    repair_payload["round_index"] = 2
+    raw2 = _coerce_vlm_raw_output(call_vlm(**repair_payload))
+    attempt2 = _make_vlm_attempt(
+        round_index=2,
+        raw_output=raw2,
+        confidence_threshold=confidence_threshold,
+        expected_image_ids=exp_ids,
+    )
+    attempts.append(attempt2)
+    calls = 2
+    check2 = attempt2.check
+    # Correction 2：repaired_ok 必须排除 ambiguity_refusal。
+    repaired_ok = bool(
+        check2.ok
+        and not check2.ambiguity_refusal
+        and not check2.errors
+        and not check2.contract_violations
+    )
+    return _finish(1, repaired_ok, attempt2)
 
 
 # ---------------------------------------------------------------------------

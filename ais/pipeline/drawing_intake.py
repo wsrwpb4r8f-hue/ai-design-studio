@@ -56,6 +56,7 @@ from ais.llm.vlm_client import (
     VLMImage,
     build_vlm_client,
     check_vlm_output,
+    run_vlm_with_one_repair,
     validate_vlm_image,
 )
 from ais.pipeline.drawing_to_spec import (
@@ -202,6 +203,8 @@ class IntakeResult:
     model_used: str = ""
     fixture: dict[str, Any] | None = None
     notes: list[str] = field(default_factory=list)
+    #: 1 轮修复回喂的留痕（仅 mock+repair_raw_prediction 路径填充；其余模式为 None）。
+    repair: dict[str, Any] | None = None
 
     def summary(self) -> dict[str, Any]:
         """Small JSON-safe summary (never includes image bytes)."""
@@ -216,6 +219,7 @@ class IntakeResult:
             "real_vlm_connected": self.real_vlm_connected,
             "model_used": self.model_used,
             "fixture": copy.deepcopy(self.fixture),
+            "repair": copy.deepcopy(self.repair),
             "prediction_flags": {
                 "needs_clarification": bool(pred.get("needs_clarification")),
                 "blocks_codegen": bool(pred.get("blocks_codegen")),
@@ -773,6 +777,55 @@ def _env_truthy(value: Any) -> bool:
     return str(value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _raw_output_text(value: Any) -> str:
+    """Exact raw-output text for mock repair rounds (strings pass through verbatim)."""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _maybe_mapping(value: Any) -> Mapping[str, Any] | None:
+    if isinstance(value, Mapping):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, Mapping) else None
+    return None
+
+
+def _image_id_from_mapping(value: Any) -> str | None:
+    """Best-effort image_id from a record/spec/raw JSON for mock repair wiring."""
+    obj = _maybe_mapping(value)
+    if obj is None:
+        return None
+    candidates: list[Mapping[str, Any]] = [obj]
+    pred = obj.get("prediction")
+    if isinstance(pred, Mapping):
+        candidates.append(pred)
+    for cand in candidates:
+        iid = cand.get("image_id")
+        if isinstance(iid, str) and iid.strip() and iid.strip() != "unknown":
+            return iid.strip()
+    for cand in candidates:
+        spec = cand.get("spec") if isinstance(cand.get("spec"), Mapping) else None
+        if spec is None and isinstance(cand.get("evidence"), list):
+            spec = cand
+        if isinstance(spec, Mapping):
+            ev = spec.get("evidence")
+            if isinstance(ev, Sequence) and not isinstance(ev, (str, bytes)):
+                for item in ev:
+                    if isinstance(item, Mapping):
+                        iid = item.get("image_id")
+                        if isinstance(iid, str) and iid.strip() and iid.strip() != "unknown":
+                            return iid.strip()
+    return None
+
+
 class DrawingIntakeAdapter:
     """Drawing -> prediction adapter with explicit, fail-closed live opt-in."""
 
@@ -892,6 +945,7 @@ class DrawingIntakeAdapter:
         content_type: str = "image/png",
         mode: str | None = None,
         mock_prediction: Mapping[str, Any] | str | None = None,
+        repair_raw_prediction: Mapping[str, Any] | str | None = None,
         image_meta: Mapping[str, Any] | None = None,
     ) -> IntakeResult:
         m = str(mode or self.default_mode or DEFAULT_DRAWING_MODE).strip().lower()
@@ -913,7 +967,7 @@ class DrawingIntakeAdapter:
         if m == "replay":
             return self._extract_replay(data, meta)
         if m == "mock":
-            return self._extract_mock(data, meta, mock_prediction)
+            return self._extract_mock(data, meta, mock_prediction, repair_raw_prediction)
         return self._extract_live(data, meta, filename, content_type)
 
     def _extract_replay(self, data: bytes, meta: dict[str, Any]) -> IntakeResult:
@@ -946,9 +1000,14 @@ class DrawingIntakeAdapter:
         data: bytes,
         meta: dict[str, Any],
         mock_prediction: Mapping[str, Any] | str | None,
+        repair_raw_prediction: Mapping[str, Any] | str | None = None,
     ) -> IntakeResult:
         if mock_prediction is None:
             raise MockPredictionRequiredError()
+        if repair_raw_prediction is not None:
+            return self._extract_mock_with_repair(
+                data, meta, mock_prediction, repair_raw_prediction
+            )
         payload: Any = mock_prediction
         if isinstance(payload, str):
             text = payload.strip()
@@ -978,6 +1037,109 @@ class DrawingIntakeAdapter:
             model_used="mock",
             fixture=None,
             notes=["mock mode: caller-supplied mock_prediction; zero LLM/VLM calls"],
+        )
+
+    def _extract_mock_with_repair(
+        self,
+        data: bytes,
+        meta: dict[str, Any],
+        round1_prediction: Mapping[str, Any] | str,
+        round2_prediction: Mapping[str, Any] | str,
+    ) -> IntakeResult:
+        """Zero-LLM mock mode wired through ``run_vlm_with_one_repair``.
+
+        ``round1_prediction`` / ``round2_prediction`` are the raw model outputs for
+        round 1 and the single repair round (PartSpec v2 dicts or raw JSON strings).
+        The injected fake ``call_vlm`` serves them in order and records both calls so
+        tests can assert the repair round carried the same image / image_id.
+        """
+        image_id = (
+            _image_id_from_mapping(round1_prediction)
+            or _image_id_from_mapping(round2_prediction)
+            or f"mock-{str(meta.get('sha256') or _sha256(data))[:12]}"
+        )
+        round1_raw = _raw_output_text(round1_prediction)
+        round2_raw = _raw_output_text(round2_prediction)
+        calls: list[dict[str, Any]] = []
+
+        def _mock_call_vlm(**kwargs: Any) -> str:
+            calls.append(dict(kwargs))
+            idx = int(kwargs.get("round_index") or len(calls))
+            if idx == 1:
+                return round1_raw
+            if idx == 2:
+                return round2_raw
+            raise AssertionError("mock repair loop must never run a round beyond 2")
+
+        image_payload = {
+            "filename": meta.get("filename"),
+            "mime_type": meta.get("mime_type") or meta.get("content_type"),
+            "sha256": str(meta.get("sha256") or _sha256(data)),
+            "size_bytes": int(meta.get("size_bytes") or len(data)),
+        }
+        repair_result = run_vlm_with_one_repair(
+            _mock_call_vlm,
+            image_id=image_id,
+            image_payload=image_payload,
+            image_bytes=data,
+            max_repairs=1,
+        )
+        final_check = repair_result.final_check
+        final_spec = final_check.spec
+        failed = not repair_result.valid_clean
+        if isinstance(final_spec, Mapping):
+            spec_obj: dict[str, Any] = copy.deepcopy(dict(final_spec))
+        else:
+            spec_obj = {
+                "schema_version": "2.0",
+                "input_mode": "image",
+                "evidence": [],
+                "parameters": [],
+                "constraints": [],
+                "features": [],
+                "assumptions": [],
+                "open_questions": [],
+            }
+        # Correction 2: never invent a competing status here. Failed/refused repair
+        # results set fail-closed flags only; drawing_intake's safe_gate owns ``status``.
+        pred_obj: dict[str, Any] = {
+            "image_id": image_id,
+            "spec": spec_obj,
+            "claimed_dims": [],
+            "dimensions": [],
+            "needs_clarification": bool(failed),
+            "blocks_codegen": bool(failed),
+            "open_questions": [],
+            "notes": (
+                f"mock repair loop: repair_rounds={repair_result.repair_rounds} "
+                f"repaired_ok={repair_result.repaired_ok} "
+                f"ambiguity_refusal={repair_result.ambiguity_refusal}"
+            ),
+            "model_used": "mock",
+        }
+        prediction = normalize_prediction(pred_obj)
+        prediction["mock"] = True
+        notes = [
+            "mock mode: caller-supplied mock_prediction + repair_raw_prediction; "
+            "zero LLM/VLM calls; run_vlm_with_one_repair wired with injected fake call_vlm"
+        ]
+        if failed:
+            notes.append(
+                "repair loop did not produce a clean valid PartSpec v2 output → fail-closed flags set; "
+                "final status is owned solely by drawing_intake's safe_gate mapping"
+            )
+        return IntakeResult(
+            mode="mock",
+            source="mock",
+            image_id=image_id,
+            image_meta=meta,
+            prediction=prediction,
+            live_vlm_call=False,
+            real_vlm_connected=False,
+            model_used="mock",
+            fixture=None,
+            notes=notes,
+            repair=repair_result.to_dict(),
         )
 
     def _extract_live(
@@ -1073,6 +1235,7 @@ def run_drawing_pipeline(
 ) -> dict[str, Any]:
     """Run the full pipeline on one adapter result and return a JSON-safe dict."""
     norm = normalize_prediction(intake.prediction)
+    repair_meta = copy.deepcopy(intake.repair) if isinstance(intake.repair, Mapping) else None
     stages: dict[str, str] = {
         "adapter": intake.mode,
         "safe_gate": "not_run",
@@ -1109,6 +1272,9 @@ def run_drawing_pipeline(
         "stl_base64": None,
         "stages": stages,
         "notes": list(intake.notes),
+        "repair": repair_meta,
+        "repair_rounds": int(repair_meta.get("repair_rounds", 0)) if repair_meta else 0,
+        "repaired_ok": bool(repair_meta.get("repaired_ok", False)) if repair_meta else False,
     }
 
     # 1) safe_gate refusal gate (before any validation / mapping / build)
@@ -1315,6 +1481,7 @@ def drawing_intake_contract(*, live_vlm_enabled: bool = False, default_mode: str
                 "file": "PNG/JPEG/WebP engineering drawing (required)",
                 "mode": "replay (default) | mock | live",
                 "mock_prediction": "JSON string of a prediction record (mock mode only)",
+                "repair_raw_prediction": "JSON string/dict of the single repair-round raw output (mock mode only)",
                 "build": "1 (default) | 0 (dry-run: validate_spec only, no sandbox build)",
                 "include_stl": "1 (default) | 0",
             },
@@ -1324,6 +1491,7 @@ def drawing_intake_contract(*, live_vlm_enabled: bool = False, default_mode: str
                 "image_base64": "standard base64 (no data: prefix)",
                 "mode": "replay (default) | mock | live",
                 "mock_prediction": "prediction record object or JSON string (mock mode only)",
+                "repair_raw_prediction": "single repair-round raw output object or JSON string (mock mode only)",
                 "build": "boolean (default true)",
                 "include_stl": "boolean (default true)",
             },

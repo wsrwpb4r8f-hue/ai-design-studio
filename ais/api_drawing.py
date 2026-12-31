@@ -198,6 +198,7 @@ async def _parse_extract_request(
         )
         mode = form.get("mode")
         mock_raw = form.get("mock_prediction")
+        repair_raw = form.get("repair_raw_prediction")
         build = _truthy(form.get("build"), True)
         include_stl = _truthy(form.get("include_stl"), True)
     elif media == JSON_ENCODING:
@@ -218,6 +219,7 @@ async def _parse_extract_request(
         raw = base64.b64decode(str(payload.get("image_base64") or "").strip(), validate=True)
         mode = payload.get("mode")
         mock_raw = payload.get("mock_prediction")
+        repair_raw = payload.get("repair_raw_prediction")
         build = _truthy(payload.get("build") if "build" in payload else None, True)
         include_stl = _truthy(
             payload.get("include_stl") if "include_stl" in payload else None, True
@@ -242,11 +244,23 @@ async def _parse_extract_request(
             raise InvalidMockPredictionError(
                 "mock_prediction must be a JSON object or JSON string"
             )
+    repair_raw_prediction: Any = None
+    if repair_raw is not None and repair_raw != "":
+        if isinstance(repair_raw, str):
+            # Keep raw text verbatim (may intentionally be invalid JSON for repair tests).
+            repair_raw_prediction = repair_raw
+        elif isinstance(repair_raw, Mapping):
+            repair_raw_prediction = dict(repair_raw)
+        else:
+            raise InvalidMockPredictionError(
+                "repair_raw_prediction must be a JSON object or JSON string"
+            )
     return {
         "raw": raw,
         "meta": meta,
         "mode": mode if isinstance(mode, str) and mode.strip() else None,
         "mock_prediction": mock_prediction,
+        "repair_raw_prediction": repair_raw_prediction,
         "build": build,
         "include_stl": include_stl,
     }
@@ -285,6 +299,7 @@ def build_drawing_router() -> APIRouter:
                 content_type=meta["content_type"],
                 mode=parsed["mode"],
                 mock_prediction=parsed["mock_prediction"],
+                repair_raw_prediction=parsed["repair_raw_prediction"],
                 image_meta=meta,
             )
         except DrawingIntakeError as exc:
