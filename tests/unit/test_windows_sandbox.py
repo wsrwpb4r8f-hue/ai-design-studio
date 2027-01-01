@@ -413,8 +413,12 @@ def build(p):
         assert r.result["job_object"]["attached"] is False
         assert "limitations" in r.result
     # SandboxResult contract matches the Linux backend field-for-field
-    linux_res = LinuxSandboxBackend(_cfg(tmp_path)).run(_attack("import os\n"), {})
-    assert set(r.to_dict().keys()) == set(linux_res.to_dict().keys())
+    # (on win32, LinuxSandboxBackend is a fail-closed placeholder that refuses to
+    # run, so only POSIX hosts can run it; the SandboxResult dataclass fields are
+    # still compared on every OS)
+    if os.name != "nt":
+        linux_res = LinuxSandboxBackend(_cfg(tmp_path)).run(_attack("import os\n"), {})
+        assert set(r.to_dict().keys()) == set(linux_res.to_dict().keys())
     assert set(SandboxResult.__dataclass_fields__) == set(r.to_dict().keys())
 
 
