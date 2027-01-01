@@ -16,6 +16,8 @@
   POST /api/v2/drawing/extract                              上传工程图 → 适配器 → v2 校验 → safe_gate → drawing_to_spec → 3D/澄清
   POST /api/v2/drawing/clarify                              澄清答复 → apply_answers → 真 build123d 3D
   GET  /api/v2/drawing/sessions/{session_id}                读取工程图会话最新结果
+  GET  /api/v2/engineering/materials                       材料密度与机械参考库（Phase 2 模块 E MVP）
+  POST /api/v2/engineering/analyze                         真实几何工程计算与制造性检查（质量/质心/包络 + FDM/CNC）
 
 安全约束：
   * 默认只绑 ``127.0.0.1``（``ais serve --host`` 可改，但默认不对外暴露）。
@@ -43,6 +45,7 @@ from pydantic import BaseModel, Field
 
 from ais import __version__
 from ais.api_drawing import DrawingSessionStore, build_drawing_router
+from ais.api_engineering import build_engineering_router
 from ais.config import Settings, load_settings
 from ais.engines.build123d_adapter import ENGINE_AVAILABLE, ENGINE_VERSION
 from ais.llm.client import LLMClient, LLMConfig
@@ -205,6 +208,7 @@ def create_app(
     app.state.drawing_adapter = drawing_adapter_instance
     app.state.drawing_store = DrawingSessionStore()
     app.include_router(build_drawing_router())
+    app.include_router(build_engineering_router())
 
     def make_orchestrator() -> SingleAgentOrchestrator:
         return SingleAgentOrchestrator(
