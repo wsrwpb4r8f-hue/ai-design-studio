@@ -49,6 +49,7 @@ from ais.api_drawing import DrawingSessionStore, build_drawing_router
 from ais.api_engineering import build_engineering_router
 from ais.api_export import build_export_router
 from ais.api_phase3 import build_phase3_router
+from ais.api_render import build_render_router
 from ais.api_templates import build_templates_router
 from ais.api_variants import VariantManager, build_variants_router
 from ais.config import Settings, load_settings
@@ -224,6 +225,8 @@ def create_app(
     app.include_router(build_export_router())
     # 选项 B 第三棒: 常见零件模板库 + 工程规则知识库(只读)
     app.include_router(build_templates_router())
+    # 选项 B 第四棒: 动画 / 渲染 / Blender 导出框架(dry-run)
+    app.include_router(build_render_router())
 
     def make_orchestrator() -> SingleAgentOrchestrator:
         return SingleAgentOrchestrator(
