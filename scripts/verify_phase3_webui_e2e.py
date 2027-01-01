@@ -494,7 +494,7 @@ def main() -> int:
             check("drawing svg dimension values 100/60/8", svg_info["hasDim100"] and svg_info["hasDim60"] and svg_info["hasDim8"], svg_info)
             drw_txt = page.inner_text("#tab-drawing-svg")
             check("drawing meta projection third-angle", "Third-angle (第三角法, ISO-E)" in drw_txt)
-            check("drawing meta scale 1:1 auto", "1:1 (scale=1, source=auto)" in drw_txt)
+            check("drawing meta scale 3:2 auto", "3:2 (scale=1.5, source=auto)" in drw_txt)
             check("drawing meta visible 47 / hidden 29", "visible 47 · hidden 29" in drw_txt)
             check("drawing meta mass 126.694 g", "126.694 g" in drw_txt)
             check("drawing meta HLRBRep projection method", "HLRBRep" in drw_txt)
@@ -522,7 +522,7 @@ def main() -> int:
             page.wait_for_function("() => document.getElementById('drw-meta').innerText.indexOf('Third-angle (第三角法') >= 0 && document.getElementById('drw-status').textContent.indexOf('完成') >= 0", timeout=120000)
             report["key_values"]["drawing_svg"] = {
                 "projection": "Third-angle (第三角法, ISO-E)",
-                "scale": "1:1 (auto)",
+                "scale": "3:2 (auto)",
                 "visible_edges": 47,
                 "hidden_edges": 29,
                 "mass_g": "126.694",

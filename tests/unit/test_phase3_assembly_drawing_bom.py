@@ -272,9 +272,9 @@ def _svg_root(svg: str) -> ET.Element:
 
 def test_drawing_svg_p01_p02_p03_real_projection_and_dimensions(part_runs):
     expected = {
-        "P01": {"length": 100.0, "width": 60.0, "height": 8.0, "views": {"front": [100.0, 8.0], "top": [100.0, 60.0], "right": [60.0, 8.0]}, "scale": 1.0},
-        "P02": {"length": 80.0, "width": 50.0, "height": 60.0, "views": {"front": [80.0, 60.0], "top": [80.0, 50.0], "right": [50.0, 60.0]}, "scale": 1.0},
-        "P03": {"length": 120.0, "width": 120.0, "height": 12.0, "views": {"front": [120.0, 12.0], "top": [120.0, 120.0], "right": [120.0, 12.0]}, "scale": 0.5},
+        "P01": {"length": 100.0, "width": 60.0, "height": 8.0, "views": {"front": [100.0, 8.0], "top": [100.0, 60.0], "right": [60.0, 8.0]}, "scale": 1.5},
+        "P02": {"length": 80.0, "width": 50.0, "height": 60.0, "views": {"front": [80.0, 60.0], "top": [80.0, 50.0], "right": [50.0, 60.0]}, "scale": 1.5},
+        "P03": {"length": 120.0, "width": 120.0, "height": 12.0, "views": {"front": [120.0, 12.0], "top": [120.0, 120.0], "right": [120.0, 12.0]}, "scale": 1.0},
     }
     materials = {"P01": "aluminum_6061_t6", "P02": "steel_304", "P03": "aluminum_6061_t6"}
     for name in ("P01", "P02", "P03"):

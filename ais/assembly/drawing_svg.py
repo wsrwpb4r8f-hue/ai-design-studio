@@ -8,6 +8,9 @@
     尺寸线 / 尺寸界线 / 实心箭头 / 数值全部按实测值绘制。
   * 标题栏写名称、图号、材料、体积、重量（给材料才计算，否则写 N/A 不编数）、
     比例、日期、单位 mm、投影法。
+  * A3 排版（2027-01-01 polish）：自动从 ISO/GB 标准比例序列里选最大可放下者；
+    以「视图 + 标签 + 尺寸」的实际 ink 矩形做碰撞检测，保证零重叠、零越界、
+    避开标题栏（距图框/标题栏 6 mm 净距）；标题栏分级排版，长文字自动缩字号。
   * 文件不存在抛 FileNotFoundError；不可解析 / 无可见边线抛 DrawingSvgError(ValueError)。
 """
 
@@ -50,21 +53,35 @@ VIEW_AXES: dict[str, tuple[tuple[float, float, float], tuple[float, float, float
     "iso": ((1.0, -1.0, 1.0), (0.0, 0.0, 1.0)),
 }
 
-AUTO_SCALES = (5.0, 2.0, 1.0, 0.5, 0.4, 0.25, 0.2, 0.1, 0.05)
+# ISO 5455 / GB/T 14690 preferred drawing scales, largest first. Auto layout picks the
+# largest scale whose complete drawing (views + labels + dimensions) fits the sheet.
+AUTO_SCALES = (
+    5.0, 4.0, 2.5, 2.0, 1.5, 1.0, 2.0 / 3.0, 0.5, 0.4, 1.0 / 3.0, 0.25, 0.2, 0.1, 0.05,
+)
 
 FRAME_OUTER_MARGIN = 5.0
 FRAME_MARGIN = 10.0
 TITLE_W = 180.0
-TITLE_H = 52.0
-TITLE_TITLE_ROW_H = 13.5  # first row: part name / drawing number
-VIEW_GAP = 30.0  # model mm between orthographic view centres at scale 1
-DIM_OFFSET = 14.0  # sheet mm from view edge to dimension line
+TITLE_H = 56.0
+TITLE_TITLE_ROW_H = 16.0  # first row: part name / drawing number
+TITLE_ROW_H = 10.0  # each of the 4 data rows (16 + 4*10 = 56)
+TITLE_PAD = 2.6  # inner cell padding (sheet mm)
+LAYOUT_CLEARANCE = 6.0  # min clearance (sheet mm) to frame and title block
+VIEW_GAP = 12.0  # fixed sheet mm between orthographic views (third-angle)
+VIEW_GAP_FIRST_V = 18.0  # first-angle: gap below front must clear its length dimension band
+VIEW_GAP_FIRST_H = 20.0  # first-angle: gap left of front must clear its height dimension band
+ISO_GAP = 12.0  # sheet mm between orthographic group and isometric view
+ISO_GAP_BELOW = 18.0  # below the group: clears the front length dimension
+DIM_OFFSET = 12.0  # sheet mm from view edge to dimension line
 EXT_GAP = 1.5  # sheet mm gap between part edge and extension line start
 EXT_OVERSHOOT = 2.0  # sheet mm extension past dimension line
 ARROW_LEN = 3.0
 ARROW_HALF_W = 0.55
 LABEL_FONT = 3.6
+LABEL_DROP = 5.0  # sheet mm from view bottom edge to view-label baseline
 DIM_FONT = 3.2
+DIM_TEXT_GAP = 2.0  # sheet mm from horizontal dimension line up to text baseline
+DIM_TEXT_SIDE = 2.2  # sheet mm from vertical dimension line to rotated text baseline
 
 SVG_STYLE = """
   .frame-outer { fill: none; stroke: #555; stroke-width: 0.25; }
@@ -78,9 +95,10 @@ SVG_STYLE = """
   .dim-arrow { fill: #111; stroke: none; }
   .dim-text { font-family: Arial, Helvetica, sans-serif; font-size: 3.2px; fill: #000; text-anchor: middle; }
   .view-label { font-family: Arial, Helvetica, sans-serif; font-size: 3.6px; fill: #000; text-anchor: middle; letter-spacing: 0.2px; }
-  .tb-label { font-family: Arial, Helvetica, sans-serif; font-size: 2.5px; fill: #555; }
-  .tb-value { font-family: Arial, Helvetica, sans-serif; font-size: 3.2px; fill: #000; }
-  .tb-title { font-family: Arial, Helvetica, sans-serif; font-size: 4.6px; font-weight: bold; fill: #000; }
+  .tb-label { font-family: Arial, Helvetica, sans-serif; font-size: 2.4px; fill: #555; letter-spacing: 0.1px; }
+  .tb-value { font-family: Arial, Helvetica, sans-serif; font-size: 3.4px; fill: #000; }
+  .tb-title { font-family: Arial, Helvetica, sans-serif; font-size: 5.2px; font-weight: bold; fill: #000; }
+  .tb-dno { font-family: Arial, Helvetica, sans-serif; font-size: 4.0px; font-weight: bold; fill: #000; }
   .note-text { font-family: Arial, Helvetica, sans-serif; font-size: 2.5px; fill: #555; }
 """.strip()
 
@@ -109,14 +127,15 @@ def _scale_label(scale: float) -> str:
     if abs(scale - 1.0) < 1e-9:
         return "1:1"
     if scale > 1.0:
-        inv = 1.0 / scale
+        if abs(scale - 1.5) < 1e-6:
+            return "3:2"
         if abs(scale - round(scale)) < 1e-6:
             return f"{int(round(scale))}:1"
-        return f"{scale:.2f}:1"
+        return f"{scale:.2f}".rstrip("0").rstrip(".") + ":1"
     denom = 1.0 / scale
     if abs(denom - round(denom)) < 1e-6:
         return f"1:{int(round(denom))}"
-    return f"1:{denom:.2f}"
+    return f"1:{denom:.2f}".rstrip("0").rstrip(".")
 
 
 def _project_view(shape: Any, view: str) -> tuple[list[Any], list[Any]]:
@@ -171,56 +190,227 @@ def _path_d(pts: Sequence[tuple[float, float]], cx: float, cy: float, scale: flo
     return " ".join(parts)
 
 
-def _layout_centers(
-    sizes: Mapping[str, tuple[float, float]], projection: str, gap: float
-) -> dict[str, tuple[float, float]]:
-    """Relative view centres (model mm, y-up) for first-angle or third-angle layout."""
-    pos: dict[str, tuple[float, float]] = {}
-    fw, fh = sizes["front"]
-    tw, th = sizes["top"]
-    rw, rh = sizes["right"]
-    pos["front"] = (0.0, 0.0)
+def _text_width(text: str, font_size: float) -> float:
+    """Conservative text width estimate in sheet mm (CJK = 1 em, Latin/digits = 0.58 em)."""
+    return sum(font_size * (1.0 if ord(ch) > 0x2E80 else 0.58) for ch in str(text))
+
+
+def _rects_overlap(a: Sequence[float], b: Sequence[float], eps: float = 0.05) -> bool:
+    return a[0] < b[2] - eps and a[2] > b[0] + eps and a[1] < b[3] - eps and a[3] > b[1] + eps
+
+
+def _fit_font_size(text: str, base_size: float, max_width: float, min_size: float = 1.8) -> float:
+    """Shrink a title-block text just enough that its estimated width fits its cell."""
+    w = _text_width(text, base_size)
+    if w <= max_width or w <= 0:
+        return base_size
+    size = base_size * max_width / w
+    return round(max(min_size, size), 2)
+
+
+def _ortho_layout(scaled_sizes: Mapping[str, tuple[float, float]], projection: str) -> tuple[dict[str, tuple[float, float, float, float]], tuple[float, float, float, float]]:
+    """Sheet-mm rectangles of front/top/right views relative to the front view centre (0, 0).
+
+    Gaps are fixed sheet millimetres (not model mm scaled), so labels and dimension
+    bands stay readable and never collide regardless of the chosen scale.
+    """
+    fw, fh = scaled_sizes["front"]
+    tw, th = scaled_sizes["top"]
+    rw, rh = scaled_sizes["right"]
+    gv = VIEW_GAP_FIRST_V if projection == "first" else VIEW_GAP
+    gh = VIEW_GAP_FIRST_H if projection == "first" else VIEW_GAP
+    # never let the front/right view labels collide below narrow views
+    lf_half = _text_width(VIEW_LABELS["front"], LABEL_FONT) / 2.0
+    lr_half = _text_width(VIEW_LABELS["right"], LABEL_FONT) / 2.0
+    gh = max(gh, max(0.0, lf_half - fw / 2.0) + max(0.0, lr_half - rw / 2.0) + 4.0)
+
+    views: dict[str, tuple[float, float, float, float]] = {}
+    views["front"] = (-fw / 2.0, -fh / 2.0, fw / 2.0, fh / 2.0)
     if projection == "third":
-        pos["top"] = (0.0, fh / 2.0 + gap + th / 2.0)  # top view above front
-        pos["right"] = (fw / 2.0 + gap + rw / 2.0, 0.0)  # right view to the right
-    else:  # first-angle (GB/T)
-        pos["top"] = (0.0, -(fh / 2.0 + gap + th / 2.0))  # top view below front
-        pos["right"] = (-(fw / 2.0 + gap + rw / 2.0), 0.0)  # right view to the left
-
-    def _bounds(names: Sequence[str]) -> tuple[float, float, float, float]:
-        x0 = min(pos[n][0] - sizes[n][0] / 2.0 for n in names)
-        y0 = min(pos[n][1] - sizes[n][1] / 2.0 for n in names)
-        x1 = max(pos[n][0] + sizes[n][0] / 2.0 for n in names)
-        y1 = max(pos[n][1] + sizes[n][1] / 2.0 for n in names)
-        return x0, y0, x1, y1
-
-    gx0, gy0, gx1, gy1 = _bounds(["front", "top", "right"])
-    if "iso" in sizes:
-        iw, ih = sizes["iso"]
-        ix = gx1 + gap + iw / 2.0
-        iy = gy1 - ih / 2.0  # top-aligned with orthographic group
-        pos["iso"] = (ix, iy)
-    return pos
+        top_c = (0.0, fh / 2.0 + gv + th / 2.0)
+        right_c = (fw / 2.0 + gh + rw / 2.0, 0.0)
+        cell = (fw / 2.0 + gh, fh / 2.0 + gv, fw / 2.0 + gh + rw, fh / 2.0 + gv + th)
+    else:  # first-angle (GB/T): top below front, right left of front
+        top_c = (0.0, -(fh / 2.0 + gv + th / 2.0))
+        right_c = (-(fw / 2.0 + gh + rw / 2.0), 0.0)
+        cell = (-(fw / 2.0 + gh + rw), -(fh / 2.0 + gv + th), -(fw / 2.0 + gh), -(fh / 2.0 + gv))
+    views["top"] = (top_c[0] - tw / 2.0, top_c[1] - th / 2.0, top_c[0] + tw / 2.0, top_c[1] + th / 2.0)
+    views["right"] = (right_c[0] - rw / 2.0, right_c[1] - rh / 2.0, right_c[0] + rw / 2.0, right_c[1] + rh / 2.0)
+    return views, cell
 
 
-def _content_bounds(
-    pos: Mapping[str, tuple[float, float]], sizes: Mapping[str, tuple[float, float]]
-) -> tuple[float, float, float, float]:
-    x0 = min(pos[n][0] - sizes[n][0] / 2.0 for n in pos)
-    y0 = min(pos[n][1] - sizes[n][1] / 2.0 for n in pos)
-    x1 = max(pos[n][0] + sizes[n][0] / 2.0 for n in pos)
-    y1 = max(pos[n][1] + sizes[n][1] / 2.0 for n in pos)
-    return x0, y0, x1, y1
+def _iso_variants(
+    scaled_sizes: Mapping[str, tuple[float, float]],
+    projection: str,
+    ortho: Mapping[str, tuple[float, float, float, float]],
+    cell: tuple[float, float, float, float],
+) -> list[tuple[str, tuple[float, float, float, float]]]:
+    """Candidate isometric-view rectangles around/inside the orthographic group."""
+    gx0 = min(ortho[n][0] for n in ("front", "top", "right"))
+    gy0 = min(ortho[n][1] for n in ("front", "top", "right"))
+    gx1 = max(ortho[n][2] for n in ("front", "top", "right"))
+    gy1 = max(ortho[n][3] for n in ("front", "top", "right"))
+    iw, ih = scaled_sizes["iso"]
+    out: list[tuple[str, tuple[float, float, float, float]]] = []
+
+    def add(name: str, x0: float, y0: float) -> None:
+        out.append((name, (x0, y0, x0 + iw, y0 + ih)))
+
+    # Inside the free corner of the orthographic zone when it fits (e.g. a square
+    # flange: isometric sits above the right view, right of the top view).
+    if iw <= (cell[2] - cell[0]) + 1e-6 and ih <= (cell[3] - cell[1]) + 1e-6:
+        cx = (cell[0] + cell[2]) / 2.0 - iw / 2.0
+        cy = (cell[3] - ih) if projection == "third" else cell[1]
+        add("cell", cx, cy)
+    add("right-top", gx1 + ISO_GAP, gy1 - ih)
+    add("right-bottom", gx1 + ISO_GAP, gy0)
+    add("left-top", gx0 - ISO_GAP - iw, gy1 - ih)
+    add("left-bottom", gx0 - ISO_GAP - iw, gy0)
+    add("above-center", (gx0 + gx1) / 2.0 - iw / 2.0, gy1 + ISO_GAP)
+    add("above-left", gx0, gy1 + ISO_GAP)
+    add("above-right", gx1 - iw, gy1 + ISO_GAP)
+    add("below-center", (gx0 + gx1) / 2.0 - iw / 2.0, gy0 - ISO_GAP_BELOW - ih)
+    add("below-left", gx0, gy0 - ISO_GAP_BELOW - ih)
+    add("below-right", gx1 - iw, gy0 - ISO_GAP_BELOW - ih)
+    return out
 
 
-# Padding around the raw views (model mm at scale 0.5.., treated in "content units"):
-# left: room for vertical dims, bottom: room for horizontal dim + view label,
-# right/top: label room.
-PAD_LEFT = 26.0
-PAD_BOTTOM = 26.0
-PAD_RIGHT = 14.0
-PAD_TOP = 12.0
+def _annotation_rects(
+    views: Mapping[str, tuple[float, float, float, float]],
+    dim_values: Mapping[str, float],
+) -> list[tuple[str, list[tuple[float, float, float, float]]]]:
+    """Conservative ink rectangles of views, view labels and the three dimensions.
 
+    Used only for collision-free layout planning; the SVG geometry itself is drawn
+    from the same constants (DIM_OFFSET, EXT_*, ARROW_*, fonts).
+    """
+    items: list[tuple[str, list[tuple[float, float, float, float]]]] = []
+    for name, r in views.items():
+        items.append(("view:" + name, [r]))
+    for name, r in views.items():
+        w = _text_width(VIEW_LABELS[name], LABEL_FONT)
+        base = r[1] - LABEL_DROP
+        cx = (r[0] + r[2]) / 2.0
+        items.append(("label:" + name, [(cx - w / 2.0, base - 0.25 * LABEL_FONT, cx + w / 2.0, base + 0.80 * LABEL_FONT)]))
+
+    def h_rects(x0: float, x1: float, edge_y: float, tval: str) -> list[tuple[float, float, float, float]]:
+        dy = edge_y - DIM_OFFSET
+        w = _text_width(tval, DIM_FONT)
+        cx = (x0 + x1) / 2.0
+        base = dy + DIM_TEXT_GAP
+        return [
+            (x0 - 0.1, dy - EXT_OVERSHOOT, x0 + 0.1, edge_y - EXT_GAP),
+            (x1 - 0.1, dy - EXT_OVERSHOOT, x1 + 0.1, edge_y - EXT_GAP),
+            (x0, dy - 0.11, x1, dy + 0.11),
+            (x0, dy - ARROW_HALF_W, x0 + ARROW_LEN, dy + ARROW_HALF_W),
+            (x1 - ARROW_LEN, dy - ARROW_HALF_W, x1, dy + ARROW_HALF_W),
+            (cx - w / 2.0, base - 0.25 * DIM_FONT, cx + w / 2.0, base + 0.80 * DIM_FONT),
+        ]
+
+    def v_rects(y0: float, y1: float, edge_x: float, tval: str) -> list[tuple[float, float, float, float]]:
+        dx = edge_x - DIM_OFFSET
+        tx = dx - DIM_TEXT_SIDE
+        cy = (y0 + y1) / 2.0
+        w = _text_width(tval, DIM_FONT)
+        return [
+            (dx - EXT_OVERSHOOT, y0 - 0.1, edge_x - EXT_GAP, y0 + 0.1),
+            (dx - EXT_OVERSHOOT, y1 - 0.1, edge_x - EXT_GAP, y1 + 0.1),
+            (dx - 0.11, y0, dx + 0.11, y1),
+            (dx - ARROW_HALF_W, y0, dx + ARROW_HALF_W, y0 + ARROW_LEN),
+            (dx - ARROW_HALF_W, y1 - ARROW_LEN, dx + ARROW_HALF_W, y1),
+            (tx - 0.80 * DIM_FONT, cy - w / 2.0, tx + 0.25 * DIM_FONT, cy + w / 2.0),
+        ]
+
+    fb = views["front"]
+    tb = views["top"]
+    items.append(("dim:length", h_rects(fb[0], fb[2], fb[1], _fmt_dim(dim_values["length"]))))
+    items.append(("dim:height", v_rects(fb[1], fb[3], fb[0], _fmt_dim(dim_values["height"]))))
+    items.append(("dim:width", v_rects(tb[1], tb[3], tb[0], _fmt_dim(dim_values["width"]))))
+    return items
+
+
+def _try_placement(
+    items: Sequence[tuple[str, list[tuple[float, float, float, float]]]],
+    page_w: float,
+    page_h: float,
+) -> tuple[float, float, float] | None:
+    """Find a collision-free translation for the drawing inside the frame.
+
+    Returns ``(score, tx, ty)`` or ``None``. Constraints: every ink rectangle stays
+    inside the inner frame with LAYOUT_CLEARANCE, never enters the title-block zone
+    (grown by the same clearance), and no two elements overlap (zero view/view, view/
+    label, dim/view, label/label, dim/dim overlaps). The score prefers a composition
+    centred in the free drawing field; the L-shaped area beside/above the title block
+    is usable because collisions are checked per element, not by a bounding box.
+    """
+    safe_x0 = FRAME_MARGIN + LAYOUT_CLEARANCE
+    safe_x1 = page_w - FRAME_MARGIN - LAYOUT_CLEARANCE
+    safe_y0 = FRAME_MARGIN + LAYOUT_CLEARANCE
+    safe_y1 = page_h - FRAME_MARGIN - LAYOUT_CLEARANCE
+    title_x0 = page_w - FRAME_MARGIN - TITLE_W
+    title_y1 = FRAME_MARGIN + TITLE_H
+    forbidden = (title_x0 - LAYOUT_CLEARANCE, FRAME_MARGIN, page_w, title_y1 + LAYOUT_CLEARANCE)
+    all_rects = [r for _, rs in items for r in rs]
+    xs0 = min(r[0] for r in all_rects)
+    ys0 = min(r[1] for r in all_rects)
+    xs1 = max(r[2] for r in all_rects)
+    ys1 = max(r[3] for r in all_rects)
+    if xs1 - xs0 > safe_x1 - safe_x0 + 1e-6 or ys1 - ys0 > safe_y1 - safe_y0 + 1e-6:
+        return None
+    x_offsets = [
+        safe_x0 - xs0,
+        (safe_x0 + safe_x1) / 2.0 - (xs0 + xs1) / 2.0,
+        safe_x1 - xs1,
+        (title_x0 - LAYOUT_CLEARANCE) - xs1,
+    ]
+    y_offsets = [
+        safe_y0 - ys0,
+        (safe_y0 + safe_y1) / 2.0 - (ys0 + ys1) / 2.0,
+        safe_y1 - ys1,
+        (title_y1 + LAYOUT_CLEARANCE) - ys0,
+    ]
+    best: tuple[float, float, float] | None = None
+    base_rects = all_rects
+    for tx in x_offsets:
+        trial_y = list(y_offsets)
+        # If a block sits under the title-block x-range, allow shifting just enough
+        # upward so every such element clears the title-block zone.
+        for r in base_rects:
+            if r[2] + tx > forbidden[0] and r[0] + tx < forbidden[2]:
+                trial_y.append(forbidden[3] - r[1])
+        for ty in trial_y:
+            moved = [(k, [(r[0] + tx, r[1] + ty, r[2] + tx, r[3] + ty) for r in rs]) for k, rs in items]
+            ok = True
+            for _k, rs in moved:
+                for r in rs:
+                    if (
+                        r[0] < safe_x0 - 1e-6 or r[2] > safe_x1 + 1e-6
+                        or r[1] < safe_y0 - 1e-6 or r[3] > safe_y1 + 1e-6
+                        or _rects_overlap(r, forbidden)
+                    ):
+                        ok = False
+                        break
+                if not ok:
+                    break
+            if not ok:
+                continue
+            for i in range(len(moved)):
+                _ki, ri = moved[i]
+                for j in range(i + 1, len(moved)):
+                    _kj, rj = moved[j]
+                    if any(_rects_overlap(a, b) for a in ri for b in rj):
+                        ok = False
+                        break
+                if not ok:
+                    break
+            if not ok:
+                continue
+            cx = (xs0 + xs1) / 2.0 + tx
+            cy = (ys0 + ys1) / 2.0 + ty
+            score = -math.hypot(cx - (safe_x0 + safe_x1) / 2.0, cy - (safe_y0 + safe_y1) / 2.0)
+            if best is None or score > best[0] + 1e-9:
+                best = (score, tx, ty)
+    return best
 
 def generate_drawing_svg(
     step_path: str | Path,
@@ -327,62 +517,95 @@ def generate_drawing_svg(
         raw[name] = {"vis": vis, "hid": hid, "model_bbox": bb}
 
     # ---- layout & scale selection ------------------------------------------
-    pos = _layout_centers(sizes, projection, VIEW_GAP)
-    cx0, cy0, cx1, cy1 = _content_bounds(pos, sizes)
-    content_w = (cx1 - cx0) + PAD_LEFT + PAD_RIGHT
-    content_h = (cy1 - cy0) + PAD_BOTTOM + PAD_TOP
+    dim_values = {
+        "length": float(sizes["front"][0]),
+        "height": float(sizes["front"][1]),
+        "width": float(sizes["top"][1]),
+    }
 
-    # usable area inside frame, above the title block band
-    usable_x0 = FRAME_MARGIN + 6.0
-    usable_x1 = page_w - FRAME_MARGIN - 6.0
-    usable_y0 = FRAME_MARGIN + TITLE_H + 8.0
-    usable_y1 = page_h - FRAME_MARGIN - 6.0
-    avail_w = usable_x1 - usable_x0
-    avail_h = usable_y1 - usable_y0
+    def _plan_at(scale_try: float) -> tuple[dict[str, tuple[float, float, float, float]], float, float] | None:
+        """Try one scale: pick the best collision-free iso placement and sheet translation."""
+        scaled = {n: (sizes[n][0] * scale_try, sizes[n][1] * scale_try) for n in view_names}
+        ortho, cell = _ortho_layout(scaled, projection)
+        if "iso" in scaled:
+            variants = []
+            for _kind, iso_rect in _iso_variants(scaled, projection, ortho, cell):
+                views = dict(ortho)
+                views["iso"] = iso_rect
+                variants.append(views)
+        else:
+            variants = [dict(ortho)]
+        best: tuple[float, dict[str, tuple[float, float, float, float]], float, float] | None = None
+        for views in variants:
+            items = _annotation_rects(views, dim_values)
+            placement = _try_placement(items, page_w, page_h)
+            if placement is None:
+                continue
+            score, tx, ty = placement
+            if best is None or score > best[0] + 1e-9:
+                best = (score, views, tx, ty)
+        if best is None:
+            return None
+        return best[1], best[2], best[3]
 
+    def _fallback_plan(scale_try: float) -> tuple[dict[str, tuple[float, float, float, float]], float, float, float, float]:
+        """Best-effort layout when no collision-free plan exists (centred above the title block)."""
+        scaled = {n: (sizes[n][0] * scale_try, sizes[n][1] * scale_try) for n in view_names}
+        ortho, cell = _ortho_layout(scaled, projection)
+        views = dict(ortho)
+        if "iso" in scaled:
+            iso_variants = _iso_variants(scaled, projection, ortho, cell)
+            views["iso"] = next((rect for kind, rect in iso_variants if kind == "right-top"), iso_variants[0][1])
+        items = _annotation_rects(views, dim_values)
+        all_rects = [r for _, rs in items for r in rs]
+        bx0 = min(r[0] for r in all_rects)
+        by0 = min(r[1] for r in all_rects)
+        bx1 = max(r[2] for r in all_rects)
+        by1 = max(r[3] for r in all_rects)
+        usable_x0 = FRAME_MARGIN + 6.0
+        usable_x1 = page_w - FRAME_MARGIN - 6.0
+        usable_y0 = FRAME_MARGIN + TITLE_H + 8.0
+        usable_y1 = page_h - FRAME_MARGIN - 6.0
+        tx = (usable_x0 + usable_x1) / 2.0 - (bx0 + bx1) / 2.0
+        ty = (usable_y0 + usable_y1) / 2.0 - (by0 + by1) / 2.0
+        return views, tx, ty, bx1 - bx0, by1 - by0
+
+    usable_w = (page_w - FRAME_MARGIN - 6.0) - (FRAME_MARGIN + 6.0)
+    usable_h = (page_h - FRAME_MARGIN - 6.0) - (FRAME_MARGIN + TITLE_H + 8.0)
     scale_source = "explicit"
+    plan: tuple[dict[str, tuple[float, float, float, float]], float, float] | None = None
     if auto_scale:
-        chosen: float | None = None
         for cand in AUTO_SCALES:
-            if content_w * cand <= avail_w and content_h * cand <= avail_h:
-                chosen = cand
+            plan = _plan_at(cand)
+            if plan is not None:
+                scale_val = cand
                 break
-        if chosen is None:
-            fit = min(avail_w / content_w, avail_h / content_h)
-            chosen = max(0.01, math.floor(fit * 100.0) / 100.0)
-        scale_val = chosen
         scale_source = "auto"
+        if plan is None:
+            # No standard scale fits: fall back to a continuous fit scale.
+            _v, _tx, _ty, cw05, ch05 = _fallback_plan(0.05)
+            fit = min(usable_w / cw05, usable_h / ch05) * 0.05
+            scale_val = max(0.01, math.floor(fit * 100.0) / 100.0)
+            plan = _plan_at(scale_val) or _fallback_plan(scale_val)[:3]
     else:
-        if content_w * scale_val > avail_w + 1e-6 or content_h * scale_val > avail_h + 1e-6:
-            warnings.append(
-                f"explicit scale {_scale_label(scale_val)} makes content {content_w * scale_val:.1f}×"
-                f"{content_h * scale_val:.1f} mm exceed usable page area {avail_w:.1f}×{avail_h:.1f} mm"
-            )
+        plan = _plan_at(scale_val)
+        if plan is None:
+            fb_views, fb_tx, fb_ty, content_w, content_h = _fallback_plan(scale_val)
+            plan = (fb_views, fb_tx, fb_ty)
+            if content_w > usable_w + 1e-6 or content_h > usable_h + 1e-6:
+                warnings.append(
+                    f"explicit scale {_scale_label(scale_val)} makes content {content_w:.1f}×"
+                    f"{content_h:.1f} mm exceed usable page area {usable_w:.1f}×{usable_h:.1f} mm"
+                )
 
-    # centre expanded content bbox inside usable area (sheet mm, y-up)
-    exp_w = content_w * scale_val
-    exp_h = content_h * scale_val
-    target_cx = (usable_x0 + usable_x1) / 2.0
-    target_cy = (usable_y0 + usable_y1) / 2.0
-    # expanded bbox centre in relative units:
-    rel_exp_cx = ((cx0 - PAD_LEFT) + (cx1 + PAD_RIGHT)) / 2.0
-    rel_exp_cy = ((cy0 - PAD_BOTTOM) + (cy1 + PAD_TOP)) / 2.0
-    shift_x = target_cx - rel_exp_cx * scale_val
-    shift_y = target_cy - rel_exp_cy * scale_val
-
+    views_rel, tx, ty = plan
     placed: dict[str, dict[str, Any]] = {}
     for name in view_names:
-        rcx, rcy = pos[name]
-        scx = shift_x + rcx * scale_val
-        scy = shift_y + rcy * scale_val
+        r = views_rel[name]
+        sb = (r[0] + tx, r[1] + ty, r[2] + tx, r[3] + ty)
+        scx = (sb[0] + sb[2]) / 2.0
+        scy = (sb[1] + sb[3]) / 2.0
         bb = raw[name]["model_bbox"]
-        # sheet-space bbox (y-up)
-        sb = (
-            scx + (bb[0] - (bb[0] + bb[2]) / 2.0) * scale_val,
-            scy + (bb[1] - (bb[1] + bb[3]) / 2.0) * scale_val,
-            scx + (bb[2] - (bb[0] + bb[2]) / 2.0) * scale_val,
-            scy + (bb[3] - (bb[1] + bb[3]) / 2.0) * scale_val,
-        )
         placed[name] = {"cx": scx, "cy": scy, "sheet_bbox": sb, "rel_cx": (bb[0] + bb[2]) / 2.0, "rel_cy": (bb[1] + bb[3]) / 2.0}
 
     # ---- SVG assembly -------------------------------------------------------
@@ -460,7 +683,7 @@ def generate_drawing_svg(
 
         label = VIEW_LABELS[name]
         sb = info["sheet_bbox"]
-        label_y = sb[1] - 6.0  # below each view
+        label_y = sb[1] - LABEL_DROP  # below each view
         svg_parts.append(f'<g id="view-{name}" data-view="{name}" class="view">')
         svg_parts.append(f'<g class="edges-visible">' + "".join(vis_svg) + "</g>")
         if hid_svg and name != "iso":
@@ -512,20 +735,21 @@ def generate_drawing_svg(
 
     def add_h_dim(dim_id: str, label: str, view: str, x0: float, x1: float, edge_y: float, value_mm: float) -> None:
         dim_y = edge_y - DIM_OFFSET
+        al = min(ARROW_LEN, max(1.0, abs(x1 - x0) * 0.35))
         ext1 = line(x0, edge_y - EXT_GAP, x0, dim_y - EXT_OVERSHOOT, "dim-ext")
         ext2 = line(x1, edge_y - EXT_GAP, x1, dim_y - EXT_OVERSHOOT, "dim-ext")
         dl = line(x0, dim_y, x1, dim_y, "dim-line")
         a1 = (
-            f'<polygon class="dim-arrow" points="{X(x0)},{Y(dim_y)} {X(x0 + ARROW_LEN)},{Y(dim_y + ARROW_HALF_W)} '
-            f'{X(x0 + ARROW_LEN)},{Y(dim_y - ARROW_HALF_W)}"/>'
+            f'<polygon class="dim-arrow" points="{X(x0)},{Y(dim_y)} {X(x0 + al)},{Y(dim_y + ARROW_HALF_W)} '
+            f'{X(x0 + al)},{Y(dim_y - ARROW_HALF_W)}"/>'
         )
         a2 = (
-            f'<polygon class="dim-arrow" points="{X(x1)},{Y(dim_y)} {X(x1 - ARROW_LEN)},{Y(dim_y + ARROW_HALF_W)} '
-            f'{X(x1 - ARROW_LEN)},{Y(dim_y - ARROW_HALF_W)}"/>'
+            f'<polygon class="dim-arrow" points="{X(x1)},{Y(dim_y)} {X(x1 - al)},{Y(dim_y + ARROW_HALF_W)} '
+            f'{X(x1 - al)},{Y(dim_y - ARROW_HALF_W)}"/>'
         )
         tval = _fmt_dim(value_mm)
         txt = (
-            f'<text class="dim-text" x="{X((x0 + x1) / 2.0)}" y="{Y(dim_y)}" dy="-1" '
+            f'<text class="dim-text" x="{X((x0 + x1) / 2.0)}" y="{Y(dim_y + DIM_TEXT_GAP)}" '
             f'data-dim-id="{dim_id}">{_esc(tval)}</text>'
         )
         dims_svg.append(f'<g class="dimension" data-dim-id="{dim_id}" data-value-mm="{_n(value_mm)}">' + ext1 + ext2 + dl + a1 + a2 + txt + "</g>")
@@ -545,19 +769,20 @@ def generate_drawing_svg(
 
     def add_v_dim(dim_id: str, label: str, view: str, y0: float, y1: float, edge_x: float, value_mm: float) -> None:
         dim_x = edge_x - DIM_OFFSET
+        al = min(ARROW_LEN, max(1.0, abs(y1 - y0) * 0.35))
         ext1 = line(edge_x - EXT_GAP, y0, dim_x - EXT_OVERSHOOT, y0, "dim-ext")
         ext2 = line(edge_x - EXT_GAP, y1, dim_x - EXT_OVERSHOOT, y1, "dim-ext")
         dl = line(dim_x, y0, dim_x, y1, "dim-line")
         a1 = (
-            f'<polygon class="dim-arrow" points="{X(dim_x)},{Y(y0)} {X(dim_x + ARROW_HALF_W)},{Y(y0 + ARROW_LEN)} '
-            f'{X(dim_x - ARROW_HALF_W)},{Y(y0 + ARROW_LEN)}"/>'
+            f'<polygon class="dim-arrow" points="{X(dim_x)},{Y(y0)} {X(dim_x + ARROW_HALF_W)},{Y(y0 + al)} '
+            f'{X(dim_x - ARROW_HALF_W)},{Y(y0 + al)}"/>'
         )
         a2 = (
-            f'<polygon class="dim-arrow" points="{X(dim_x)},{Y(y1)} {X(dim_x + ARROW_HALF_W)},{Y(y1 - ARROW_LEN)} '
-            f'{X(dim_x - ARROW_HALF_W)},{Y(y1 - ARROW_LEN)}"/>'
+            f'<polygon class="dim-arrow" points="{X(dim_x)},{Y(y1)} {X(dim_x + ARROW_HALF_W)},{Y(y1 - al)} '
+            f'{X(dim_x - ARROW_HALF_W)},{Y(y1 - al)}"/>'
         )
         tval = _fmt_dim(value_mm)
-        tx, ty = dim_x - 1.6, (y0 + y1) / 2.0
+        tx, ty = dim_x - DIM_TEXT_SIDE, (y0 + y1) / 2.0
         txt = (
             f'<text class="dim-text" x="{X(tx)}" y="{Y(ty)}" text-anchor="middle" '
             f'transform="rotate(-90 {X(tx)} {Y(ty)})" data-dim-id="{dim_id}">{_esc(tval)}</text>'
@@ -589,41 +814,69 @@ def generate_drawing_svg(
     svg_parts.append('<g id="dimensions">' + "".join(dims_svg) + "</g>")
 
     # ---- title block --------------------------------------------------------
-    tx1 = page_w - FRAME_MARGIN
-    tx0 = tx1 - TITLE_W
-    ty0 = FRAME_MARGIN
-    ty1 = FRAME_MARGIN + TITLE_H
+    tb_x1 = page_w - FRAME_MARGIN
+    tb_x0 = tb_x1 - TITLE_W
+    tb_y0 = FRAME_MARGIN
+    tb_y1 = FRAME_MARGIN + TITLE_H
+    tb_col0_w = TITLE_W * 0.56
+    tb_col1_w = TITLE_W - tb_col0_w
     svg_parts.append('<g id="title-block">')
     svg_parts.append(
-        f'<rect class="title-block" x="{X(tx0)}" y="{Y(ty1)}" width="{X(TITLE_W)}" height="{X(TITLE_H)}"/>'
+        f'<rect class="title-block" x="{X(tb_x0)}" y="{Y(tb_y1)}" width="{X(TITLE_W)}" height="{X(TITLE_H)}"/>'
     )
-    row_h = (TITLE_H - TITLE_TITLE_ROW_H) / 4.0
-    for r in range(4):
-        yy = ty1 - TITLE_TITLE_ROW_H - r * row_h
-        svg_parts.append(line(tx0, yy, tx1, yy, "title-divider"))
-    svg_parts.append(line(tx0 + TITLE_W * 0.55, ty1 - TITLE_TITLE_ROW_H, tx0 + TITLE_W * 0.55, ty0, "title-divider"))
+    # title band [tb_y1 - TITLE_TITLE_ROW_H, tb_y1] + 4 data rows of TITLE_ROW_H
+    for r in range(1, 5):
+        yy = tb_y0 + r * TITLE_ROW_H
+        svg_parts.append(line(tb_x0, yy, tb_x1, yy, "title-divider"))
+    svg_parts.append(line(tb_x0 + tb_col0_w, tb_y0, tb_x0 + tb_col0_w, tb_y1, "title-divider"))
 
     volume_cm3 = volume / 1000.0
 
-    def tb_text(x: float, baseline_y: float, cls: str, text: str, anchor: str = "start") -> str:
-        """Place text with its baseline at y (y-up drawing coordinates)."""
+    def tb_text(
+        x: float,
+        baseline_y: float,
+        cls: str,
+        text: str,
+        max_width: float | None = None,
+        base_size: float | None = None,
+        anchor: str = "start",
+    ) -> str:
+        """Place title-block text with its baseline at y (y-up); shrink font to fit its cell."""
+        style = ""
+        if max_width is not None and base_size is not None:
+            fitted = _fit_font_size(text, base_size, max_width)
+            if fitted < base_size - 1e-6:
+                style = f' style="font-size:{_n(fitted)}px"'
         return (
             f'<text class="{cls}" x="{X(x)}" y="{Y(baseline_y)}"'
             + (f' text-anchor="{anchor}"' if anchor != "start" else "")
-            + f">{_esc(text)}</text>"
+            + style
+            + f'>{_esc(text)}</text>'
         )
 
-    # Row 1: title + drawing number (title band: [ty1 - TITLE_TITLE_ROW_H, ty1])
-    svg_parts.append(tb_text(tx0 + 2.0, ty1 - 9.4, "tb-label", "PART NAME / 名称"))
-    svg_parts.append(tb_text(tx0 + 2.0, ty1 - 4.0, "tb-title", title_name))
-    svg_parts.append(tb_text(tx0 + TITLE_W * 0.55 + 2.0, ty1 - 9.4, "tb-label", "DRAWING NO. / 图号"))
-    svg_parts.append(tb_text(tx0 + TITLE_W * 0.55 + 2.0, ty1 - 4.4, "tb-value", drawing_no))
+    # Row 1 (title band): part name (left) + drawing number (right)
+    band1_bottom = tb_y1 - TITLE_TITLE_ROW_H
+    svg_parts.append(
+        tb_text(tb_x0 + TITLE_PAD, band1_bottom + 10.4, "tb-title", title_name,
+                max_width=tb_col0_w - 2 * TITLE_PAD, base_size=5.2)
+    )
+    svg_parts.append(tb_text(tb_x0 + TITLE_PAD, band1_bottom + 4.5, "tb-label", "PART NAME / 名称"))
+    svg_parts.append(
+        tb_text(tb_x0 + tb_col0_w + TITLE_PAD, band1_bottom + 11.2, "tb-dno", drawing_no,
+                max_width=tb_col1_w - 2 * TITLE_PAD, base_size=4.0)
+    )
+    svg_parts.append(tb_text(tb_x0 + tb_col0_w + TITLE_PAD, band1_bottom + 4.5, "tb-label", "DRAWING NO. / 图号"))
 
     def cell(row: int, col: int, label: str, value: str) -> None:
-        cx = tx0 + (0.0 if col == 0 else TITLE_W * 0.55) + 2.0
-        band_bottom = ty1 - TITLE_TITLE_ROW_H - row * row_h
-        svg_parts.append(tb_text(cx, band_bottom + row_h * 0.32, "tb-label", label))
-        svg_parts.append(tb_text(cx, band_bottom + row_h * 0.72, "tb-value", value))
+        """Data row 1..4 top→bottom: value on the upper line, caption below."""
+        cx = tb_x0 + (0.0 if col == 0 else tb_col0_w) + TITLE_PAD
+        cell_w = (tb_col0_w if col == 0 else tb_col1_w) - 2 * TITLE_PAD
+        band_bottom = tb_y1 - TITLE_TITLE_ROW_H - row * TITLE_ROW_H
+        svg_parts.append(
+            tb_text(cx, band_bottom + TITLE_ROW_H * 0.70, "tb-value", value,
+                    max_width=cell_w, base_size=3.4)
+        )
+        svg_parts.append(tb_text(cx, band_bottom + TITLE_ROW_H * 0.29, "tb-label", label))
 
     mass_text = f"{mass_g:.2f} g" if mass_g is not None else "N/A (no material_id)"
     cell(1, 0, "MATERIAL / 材料", str(material_name))
