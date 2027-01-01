@@ -118,7 +118,7 @@ jobs:
   windows-appcontainer-spike:
     name: Windows AppContainer + Job Object spike (CI Windows runner ONLY)
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -144,3 +144,62 @@ jobs:
           name: windows-appcontainer-spike-report
           path: spike_windows_report.json
           if-no-files-found: warn
+
+      - name: "Install repo + pinned build123d 0.15.0 / nanocct 8.0.2.2 (pyproject pins build123d==0.15.* / nanocct==8.0.*)"
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "build123d==0.15.0" "nanocct==8.0.2.2"
+          python -m pip install -e ".[dev]"
+          python -c "import build123d, nanocct; print('build123d', build123d.__version__, '| nanocct', getattr(nanocct, '__version__', 'unknown'))"
+
+      - name: Windows sandbox unit tests — real Job Object + audit hook + native win32 tests (pytest -v)
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python -m pytest -v --durations=0 tests/unit/test_windows_sandbox.py
+
+      - name: Public 10 parts per-part report on Windows runner (honest raw count, real elapsed time)
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          @'
+          import json, sys, tempfile, time
+          sys.path.insert(0, "tests")
+          from conftest import load_part
+          from ais.pipeline import run_part
+          from ais.sandbox import SandboxConfig
+          root = tempfile.mkdtemp(prefix="ais-win-public10-")
+          cfg = SandboxConfig(wall_seconds=90, cpu_seconds=60, workdir_root=root)
+          passed = 0
+          for pid in [f"P{i:02d}" for i in range(1, 11)]:
+              spec, script = load_part(pid)
+              t0 = time.time()
+              try:
+                  res = run_part(spec, script, artifact_dir=root + "/" + pid, sandbox_config=cfg)
+                  ok = bool(res.passed)
+                  m = res.measurement or {}
+                  detail = json.dumps({"gates_failed": res.gate_fail_ids(), "error_code": res.build.get("error_code"), "message": res.build.get("message"), "bbox": m.get("bbox_size")})
+              except Exception as exc:
+                  ok, detail = False, f"{type(exc).__name__}: {exc}"
+              passed += int(ok)
+              print(f"WIN_PUBLIC_10_PART {pid}: {'PASS' if ok else 'FAIL'} elapsed={time.time() - t0:.2f}s {detail}", flush=True)
+          print(f"WIN_PUBLIC_10_RAW_COUNT: {passed}/10 passed (deterministic pipeline fixtures, 0 LLM calls; NOT an LLM benchmark score)", flush=True)
+          sys.exit(0 if passed == 10 else 1)
+          '@ | python -
+
+      - name: Public 10 parts deterministic regression on Windows runner (existing benchmark test, honest raw count)
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python -m pytest -v --durations=0 tests/unit/test_public_10_parts.py
+
+      - name: Public 10 parts 20 parameter edits on Windows runner (existing benchmark test, honest raw count)
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python -m pytest -v --durations=0 tests/unit/test_param_edit_suite.py
