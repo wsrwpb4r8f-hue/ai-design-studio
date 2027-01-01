@@ -988,7 +988,12 @@ def _normalize_details(details: Any) -> tuple[tuple[str, str], ...]:
     seen: set[str] = set()
     for key, raw in raw_items:
         if not isinstance(key, str) or not _DETAIL_KEY_RE.match(key):
-            raise InvariantViolation("INVALID_DETAILS", f"details 键 {key!r} 必须匹配 {DETAIL_KEY_PATTERN}")
+            # 不回显非法键原文：键位置可能被塞入密钥/令牌明文体
+            raise InvariantViolation(
+                "INVALID_DETAILS", f"details 键必须匹配 {DETAIL_KEY_PATTERN}（键原文不回显）"
+            )
+        # 键位置同样做明文密钥扫描（防 ais_xxx 形态密钥藏在 details 键名里被当成合法键）
+        assert_no_plaintext_secret(key, field_name="details 键")
         if key in seen:
             raise InvariantViolation("INVALID_DETAILS", f"details 键重复：{key!r}")
         seen.add(key)
@@ -1250,10 +1255,15 @@ class AuditSink:
         """复核审计链：序号连续、prev_event_id 链、哈希链、event_id 唯一、无明文密钥。"""
         with self._lock:
             rows = list(self._events)
+            by_id = dict(self._by_id)
         violations: list[str] = []
         seen_ids: set[str] = set()
         prev_id: str | None = None
+        if len(by_id) != len(rows):
+            violations.append(f"AUDIT_INDEX_COUNT_MISMATCH:{len(by_id)}!={len(rows)}")
         for expected_seq, event in enumerate(rows, start=1):
+            if by_id.get(event.event_id) is not event:
+                violations.append(f"AUDIT_INDEX_MISMATCH:{event.event_id}")
             if event.event_id in seen_ids:
                 violations.append(f"DUPLICATE_EVENT_ID:{event.event_id}")
             seen_ids.add(event.event_id)
@@ -1277,7 +1287,13 @@ class AuditSink:
                 if key in SECRET_FIELD_NAMES:
                     violations.append(f"AUDIT_SECRET_FIELD_FOUND:{event.event_id}")
                     break
+                if detect_plaintext_secret(key) is not None:
+                    violations.append(f"AUDIT_SECRET_FOUND:{event.event_id}")
+                    break
             prev_id = event.event_id
+        for event_id in by_id:
+            if event_id not in seen_ids:
+                violations.append(f"AUDIT_ORPHAN_INDEX:{event_id}")
         return tuple(violations)
 
     def __len__(self) -> int:
