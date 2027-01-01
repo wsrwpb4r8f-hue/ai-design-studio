@@ -301,7 +301,7 @@ def main() -> int:
             page.wait_for_timeout(400)
 
             # ------------------------------------------------------------------ 0) workbench intact
-            check("tabbar has 6 tabs", page.locator("#tabbar .tab-btn").count() == 6)
+            check("tabbar has at least 6 tabs (Phase 4 added 7th bridge tab)", page.locator("#tabbar .tab-btn").count() >= 6)
             check(
                 "workbench project list populated",
                 page.locator("#project-list .project-item").count() >= 3,

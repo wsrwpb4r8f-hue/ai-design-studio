@@ -28,6 +28,7 @@
     <button class="tab-btn" type="button" role="tab" data-tab="interference" aria-selected="false">④ 装配干涉检查</button>
     <button class="tab-btn" type="button" role="tab" data-tab="drawing-svg" aria-selected="false">⑤ 二维工程图 SVG</button>
     <button class="tab-btn" type="button" role="tab" data-tab="bom" aria-selected="false">⑥ BOM 物料清单</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="bridge" aria-selected="false">⑦ CAD 桥接</button>
   </nav>
 
   <main class="workbench tab-page" id="tab-workbench" data-tab-page="workbench">
@@ -294,6 +295,74 @@
       <div id="bom-status" class="status-line"></div>
     </div>
     <div id="bom-result" class="result-area"><div class="placeholder muted">填入零件行（已存项目版本或 STEP 路径 + 材料 + 数量）后点击「生成 BOM」。</div></div>
+  </section>
+
+
+  <!-- ===================== ⑦ CAD 桥接（Phase 4） ===================== -->
+  <section class="tab-page phase-page hidden" id="tab-bridge" data-tab-page="bridge">
+    <div class="page-head">
+      <h1>CAD 桥接 <span class="muted small">Phase 4 · GET /api/v2/bridge/status · POST /api/v2/bridge/plan · POST /api/v2/bridge/export-bundle</span></h1>
+      <p class="muted small">SolidWorks / AutoCAD Local Agent 桥接的诚实探测与 dry-run 计划 / 脚本包导出；执行默认关闭（BRIDGE_DISABLED），本面板不会启动或驱动任何 CAD。</p>
+    </div>
+
+    <!-- 常驻诚实横幅：明确标注未连接本机 CAD（红色警示） -->
+    <div class="bridge-honest-banner" id="bridge-honest-banner" role="alert">
+      <div class="bh-title">⚠ 未连接本机 CAD（仅 dry-run 计划与脚本导出）· SolidWorks / AutoCAD 需 Windows 真机验证</div>
+      <div class="bh-sub">本机探测结果实时来自 GET /api/v2/bridge/status，每张目标卡片独立显示「不可用 / 未连接」红色/琥珀色徽章；执行默认关闭（BRIDGE_DISABLED），本面板不会驱动任何 CAD，也不显示绿灯。</div>
+    </div>
+
+    <!-- 本机探测状态：SolidWorks / AutoCAD 两张探测卡片 -->
+    <div class="card wide" id="bridge-status-card">
+      <div class="row between wrap gap6">
+        <h2>本机环境诚实探测 <span id="bridge-status-summary" class="bridge-badge-off">探测中…</span></h2>
+        <button id="bridge-refresh" class="tool" type="button">重新探测</button>
+      </div>
+      <div id="bridge-status-meta" class="bridge-meta"></div>
+      <div id="bridge-targets" class="bridge-targets"></div>
+      <div id="bridge-status-note" class="muted small"></div>
+    </div>
+
+    <div class="phase-grid bridge-grid">
+      <aside class="card controls-card">
+        <h2>dry-run 计划 / 脚本包</h2>
+        <label class="field"><span>目标软件 target（均未连接 / 不可用）</span>
+          <select id="bridge-target">
+            <option value="solidworks">solidworks · SolidWorks（未连接 / 不可用）</option>
+            <option value="autocad">autocad · AutoCAD（未连接 / 不可用）</option>
+          </select>
+        </label>
+        <label class="field"><span>操作 action</span>
+          <select id="bridge-action">
+            <option value="import_step">import_step（导入 STEP）</option>
+            <option value="export_pdf">export_pdf（导出 PDF）</option>
+            <option value="open_drawing">open_drawing（打开工程图）</option>
+          </select>
+        </label>
+        <label class="field"><span>源来源 source</span>
+          <select id="bridge-source">
+            <option value="version">已存项目版本（STEP）</option>
+            <option value="step">STEP 文件路径 step_path</option>
+          </select>
+        </label>
+        <label class="field" id="bridge-project-field"><span>项目版本</span><select id="bridge-project"></select></label>
+        <label class="field hidden" id="bridge-path-field"><span id="bridge-path-label">STEP 文件绝对路径 step_path</span><input id="bridge-path" type="text" placeholder="/absolute/path/to/part.step" autocomplete="off" /></label>
+        <div class="row gap6 wrap">
+          <button id="bridge-plan-btn" class="primary" type="button">生成 dry-run 计划</button>
+          <button id="bridge-bundle-btn" class="tool" type="button" disabled>一键导出 dry-run 脚本包 (.zip)</button>
+        </div>
+        <div class="row gap6 wrap bridge-exec-row">
+          <span class="bridge-exec-wrap" title="BRIDGE_DISABLED：执行默认关闭（仅 dry-run）；本机未连接 CAD，绝不伪造成功">
+            <button id="bridge-exec-btn" class="tool bridge-exec-disabled" type="button" disabled aria-disabled="true" title="BRIDGE_DISABLED：执行默认关闭（仅 dry-run）；本机未连接 CAD，绝不伪造成功">尝试执行（默认禁用 · BRIDGE_DISABLED）</button>
+          </span>
+          <span class="muted small">执行默认关闭：POST /api/v2/bridge/execute 返回 403 BRIDGE_DISABLED（非 Windows 即使打开开关也 503 BRIDGE_UNAVAILABLE），绝不伪造成功。</span>
+        </div>
+        <div id="bridge-status-line" class="status-line"></div>
+        <div id="bridge-notice"></div>
+      </aside>
+      <div class="result-col">
+        <div id="bridge-result" class="result-area"><div class="placeholder muted">选择目标软件 / 操作 / 源后点击「生成 dry-run 计划」；本机未连接 CAD 也可生成 dry-run 计划与脚本包（executed=false）。</div></div>
+      </div>
+    </div>
   </section>
 
   <script src="/static/viewer.js"></script>

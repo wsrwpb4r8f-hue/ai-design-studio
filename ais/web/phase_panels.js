@@ -1,11 +1,18 @@
-/* AI Design Studio — Phase 2 / Phase 3 可切换面板（零依赖、纯 DOM、零外部 CDN）
+/* AI Design Studio — Phase 2 / Phase 3 / Phase 4 可切换面板（零依赖、纯 DOM、零外部 CDN）
  *
- * 在原有三栏建模工作台（app.js）之上挂载 5 个已验收后端面板：
+ * 在原有三栏建模工作台（app.js）之上挂载 6 个已验收后端面板：
  *   ② 工程顾问      GET  /api/v2/engineering/materials · POST /api/v2/engineering/analyze
  *   ③ 多方案对比     GET  /api/v2/variants/families     · POST /api/v2/variants/compare
  *   ④ 装配干涉检查   POST /api/v2/assembly/interference
  *   ⑤ 二维工程图SVG  POST /api/v2/drawing/svg
  *   ⑥ BOM 物料清单   POST /api/v2/assembly/bom（JSON + CSV UTF-8 BOM 下载）
+ *   ⑦ CAD 桥接       GET  /api/v2/bridge/status · POST /api/v2/bridge/plan ·
+ *                    POST /api/v2/bridge/export-bundle（dry-run 脚本包 .zip 下载）
+ *
+ * ⑦ CAD 桥接诚实口径（绝不暗示本机 SolidWorks / AutoCAD 可用）：
+ *   - 顶部常驻红色横幅「未连接本机 CAD（仅 dry-run 计划与脚本导出）」；
+ *   - 每张目标卡片显式显示 available=false 与「不可用 / 未连接」徽章 + reasons[]；
+ *   - 执行按钮永远禁用（BRIDGE_DISABLED 默认关闭），从不伪造成功、不显示绿灯。
  *
  * 透明口径：
  *   - advisor 未实现项（fea_stress / interference_check / cost_estimate）诚实显示
@@ -32,6 +39,7 @@
     adv: { result: null, busy: false },
     cmp: { result: null, busy: false },
     drw: { result: null, busy: false },
+    bridge: { status: null, plan: null, planKey: "", busy: false },
   };
 
   function $(id) {
@@ -329,6 +337,11 @@
     // drawing controls
     projectVersionOptions($("drw-project"));
     fillMaterialSelect($("drw-material"), "— 不指定材料（mass = N/A）—", "aluminum_6061_t6");
+
+    // bridge controls (Phase 4) + honest status probe
+    projectVersionOptions($("bridge-project"));
+    bridgeSyncControls(true);
+    await loadBridgeStatus();
 
     // default part rows
     var firstKey = null;
@@ -1561,6 +1574,344 @@
     }
   }
 
+  // ================================================================== ⑦ CAD BRIDGE (Phase 4)
+  // 诚实口径：绝不暗示本机 SolidWorks / AutoCAD 可用；无绿灯样式；执行按钮永远禁用。
+  function bridgeTargetName(target) {
+    return target === "solidworks" ? "SolidWorks" : (target === "autocad" ? "AutoCAD" : String(target || "—"));
+  }
+
+  function bridgeActionOptions(target) {
+    if (target === "autocad") {
+      return [
+        ["open_drawing", "open_drawing（打开 DXF/DWG 图纸）"],
+        ["export_pdf", "export_pdf（导出 PDF）"],
+      ];
+    }
+    return [
+      ["import_step", "import_step（导入 STEP）"],
+      ["export_pdf", "export_pdf（导出 PDF）"],
+      ["open_drawing", "open_drawing（打开工程图）"],
+    ];
+  }
+
+  function bridgeSourceOptions(target) {
+    if (target === "autocad") {
+      return [["drawing", "DXF / DWG 图纸路径 source_path"]];
+    }
+    return [
+      ["version", "已存项目版本（STEP）"],
+      ["step", "STEP 文件路径 step_path"],
+    ];
+  }
+
+  function bridgeSyncSourceField() {
+    var source = $("bridge-source").value;
+    var isVersion = source === "version";
+    $("bridge-project-field").classList.toggle("hidden", !isVersion);
+    $("bridge-path-field").classList.toggle("hidden", isVersion);
+    var target = $("bridge-target").value;
+    $("bridge-path-label").textContent = target === "autocad"
+      ? "DXF / DWG 文件绝对路径 source_path"
+      : "STEP 文件绝对路径 step_path";
+    $("bridge-path").placeholder = target === "autocad"
+      ? "/absolute/path/to/drawing.dxf（或 .dwg）"
+      : "/absolute/path/to/part.step";
+  }
+
+  function bridgeSyncControls(reset) {
+    if (!$("bridge-target")) return;
+    var target = $("bridge-target").value;
+
+    var actSel = $("bridge-action");
+    var prevAct = reset ? null : actSel.value;
+    var acts = bridgeActionOptions(target);
+    wipe(actSel);
+    acts.forEach(function (o) { actSel.appendChild(option(o[0], o[1])); });
+    if (prevAct && acts.some(function (o) { return o[0] === prevAct; })) actSel.value = prevAct;
+
+    var srcSel = $("bridge-source");
+    var prevSrc = reset ? null : srcSel.value;
+    var srcs = bridgeSourceOptions(target);
+    wipe(srcSel);
+    srcs.forEach(function (o) { srcSel.appendChild(option(o[0], o[1])); });
+    if (prevSrc && srcs.some(function (o) { return o[0] === prevSrc; })) srcSel.value = prevSrc;
+
+    bridgeSyncSourceField();
+    bridgeMarkDirty();
+  }
+
+  function collectBridgePayload() {
+    var target = $("bridge-target").value;
+    var action = $("bridge-action").value;
+    var source = $("bridge-source").value;
+    var body = { target: target, action: action };
+    if (source === "version") {
+      var key = $("bridge-project").value;
+      if (!key || key.indexOf("::") < 0) {
+        var e1 = new Error("请选择已存项目版本（需要已生成 STEP 的版本）");
+        e1.code = "NO_PROJECT_VERSION";
+        throw e1;
+      }
+      var pp = key.split("::");
+      body.project_id = pp[0];
+      body.version = parseInt(pp[1], 10);
+    } else {
+      var path = ($("bridge-path").value || "").trim();
+      if (!path) {
+        var e2 = new Error(source === "step" ? "请填写 STEP 文件的绝对路径" : "请填写 DXF / DWG 图纸文件的绝对路径");
+        e2.code = "NO_PATH";
+        throw e2;
+      }
+      if (source === "step") body.step_path = path;
+      else body.source_path = path;
+    }
+    return body;
+  }
+
+  function bridgeMarkDirty() {
+    var btn = $("bridge-bundle-btn");
+    if (!btn) return;
+    var key = "";
+    try { key = JSON.stringify(collectBridgePayload()); } catch (e) { key = ""; }
+    var same = !!P.bridge.plan && !!key && key === P.bridge.planKey;
+    btn.disabled = !same;
+    if (P.bridge.plan && !same) {
+      setStatus("bridge-status-line", "输入已变更：请重新点击「生成 dry-run 计划」后再导出脚本包。", false);
+    }
+  }
+
+  function renderBridgeTargetCard(target, cap, st) {
+    var available = !!(cap && cap.available);
+    var card = mk("div", "bridge-target-card" + (available ? " probe-only" : ""));
+    var head = mk("div", "bridge-target-head");
+    head.appendChild(mk("span", "bridge-target-name", bridgeTargetName(target) + " · " + ((cap && cap.prog_id) || "—")));
+    head.appendChild(mk("span", available ? "bridge-badge-warn" : "bridge-badge-off",
+      available ? "探测到 COM 环境（尚未验证连接 · 执行默认关闭）" : "不可用 / 未连接"));
+    card.appendChild(head);
+    card.appendChild(kvGrid([
+      ["available", String(available)],
+      ["连接状态", available ? "未验证连接（执行默认关闭）" : "不可用 / 未连接"],
+      ["reasons[]", (cap && cap.reasons && cap.reasons.length) ? cap.reasons.join(", ") : "(none)"],
+      ["execution_enabled", String(!!(st && st.execution_enabled))],
+      ["agent_enabled", String(!!(st && st.agent_enabled))],
+      ["pywin32_available", String(!!(cap && cap.pywin32_available))],
+      ["installed", String(!!(cap && cap.installed))],
+      ["registry_progid_found", cap ? String(cap.registry_progid_found) : "—"],
+      ["process_running", cap ? String(cap.process_running) : "—"],
+      ["requires_real_machine_verification", String(!!(cap && cap.requires_real_machine_verification))],
+    ]));
+    var chips = mk("div", "reason-chips");
+    var reasons = (cap && cap.reasons) || [];
+    reasons.forEach(function (r) { chips.appendChild(mk("span", "reason-chip", r)); });
+    card.appendChild(chips);
+    if (cap && cap.honesty_note) card.appendChild(mk("div", "muted small bridge-honesty-note", cap.honesty_note));
+    return card;
+  }
+
+  function renderBridgeStatus(st) {
+    var anyAvail = !!(st && st.any_target_available);
+    var summary = $("bridge-status-summary");
+    if (summary) {
+      summary.textContent = anyAvail ? "探测到 COM 环境（尚未验证连接 · 执行默认关闭）" : "未连接 / 不可用";
+      summary.className = anyAvail ? "bridge-badge-warn" : "bridge-badge-off";
+    }
+    var meta = $("bridge-status-meta");
+    if (meta) {
+      wipe(meta);
+      var plat = (st && st.platform) || {};
+      var rows = [
+        ["platform", String(plat.platform || "—") + (plat.is_windows ? "（Windows）" : "（非 Windows）")],
+        ["execution_enabled", String(!!(st && st.execution_enabled))],
+        ["agent_enabled", String(!!(st && st.agent_enabled))],
+        ["any_target_available", String(anyAvail)],
+        ["requires_real_machine_verification", String(!!(st && st.requires_real_machine_verification))],
+        ["probe_mode", String((st && st.probe_mode) || "—")],
+      ];
+      var agent = (st && st.agent) || null;
+      if (agent) {
+        rows.push(["agent.bind_host", String(agent.bind_host)]);
+        rows.push(["agent.auto_start", String(!!agent.auto_start)]);
+        rows.push(["agent.listens_on_network", String(!!agent.listens_on_network)]);
+      }
+      rows.forEach(function (pair) {
+        var sp = mk("span", "bridge-meta-item");
+        sp.appendChild(mk("span", null, pair[0] + ": "));
+        sp.appendChild(mk("b", null, pair[1]));
+        meta.appendChild(sp);
+      });
+    }
+    var host = $("bridge-targets");
+    if (host) {
+      wipe(host);
+      ["solidworks", "autocad"].forEach(function (t) {
+        var cap = (st && st.targets && st.targets[t]) || null;
+        host.appendChild(renderBridgeTargetCard(t, cap, st));
+      });
+    }
+    var note = $("bridge-status-note");
+    if (note) note.textContent = (st && st.honesty_note) || "";
+  }
+
+  async function loadBridgeStatus() {
+    if (!$("bridge-status-summary")) return;
+    $("bridge-status-summary").textContent = "探测中…";
+    $("bridge-status-summary").className = "bridge-badge-off";
+    try {
+      var st = await callJson("/api/v2/bridge/status");
+      P.bridge.status = st;
+      renderBridgeStatus(st);
+      setStatus("bridge-status-line", "本机探测完成：未连接 / 不可用（execution_enabled=" + String(!!st.execution_enabled) + " · agent_enabled=" + String(!!st.agent_enabled) + "）；仅可生成 dry-run 计划与脚本包。", false);
+    } catch (err) {
+      P.bridge.status = null;
+      $("bridge-status-summary").textContent = "探测失败";
+      setStatus("bridge-status-line", "读取桥接状态失败：" + err.message, true);
+    }
+  }
+
+  function renderBridgePlan(res) {
+    var host = $("bridge-result");
+    wipe(host);
+    var src = res.source || {};
+    host.appendChild(banner("warn", "dry-run 计划（executed=false · 未执行任何 CAD · 需真机验证）", [
+      "target=" + res.target + " · 源 " + (src.filename || "—") + " · 签名 " + (src.signature_checked || "—") + " · geometry_verified=false",
+      "machine_can_execute=" + String(!!res.machine_can_execute) + " · blocked_reasons: " + ((res.blocked_reasons && res.blocked_reasons.length) ? res.blocked_reasons.join(", ") : "(none)"),
+      res.honesty_note || "",
+    ]));
+    host.appendChild(kpiStrip([
+      ["target", res.target, "dry_run=true", ""],
+      ["executed", String(!!res.executed), "零假成功", res.executed ? "bad" : "warnv"],
+      ["operations", String((res.operations || []).length), "dry-run 步骤", ""],
+      ["machine_can_execute", String(!!res.machine_can_execute), "未连接本机 CAD", res.machine_can_execute ? "warnv" : "bad"],
+    ]));
+    var opsBox = mk("div", "bridge-ops");
+    (res.operations || []).forEach(function (op, idx) {
+      var card = mk("div", "bridge-op-card");
+      var h = mk("div", "bridge-op-head");
+      h.appendChild(mk("span", "bridge-op-title", "Operation " + (idx + 1) + "/" + res.operations.length + ": " + op.action));
+      h.appendChild(mk("span", "badge warn", "dry_run · 未执行"));
+      h.appendChild(mk("span", "muted small", "language=" + (op.language || "—")));
+      card.appendChild(h);
+      card.appendChild(mk("div", "muted small", op.verification_note || "需真机验证"));
+      var ol = mk("ol", "bridge-steps");
+      (op.steps || []).forEach(function (s) { ol.appendChild(mk("li", "small", s)); });
+      card.appendChild(ol);
+      var bits = [];
+      if (op.api_calls && op.api_calls.length) bits.push("api_calls: " + op.api_calls.join(", "));
+      if (op.commands && op.commands.length) bits.push("commands: " + op.commands.join(", "));
+      if (op.output_path) bits.push("output_path: " + op.output_path);
+      if (bits.length) card.appendChild(mk("div", "muted small mono bridge-op-meta", bits.join(" · ")));
+      card.appendChild(mk("div", "transform-label", "脚本代码预览（dry-run 草案，未执行）"));
+      var pre = mk("pre", "code-preview");
+      if (idx === 0) pre.id = "bridge-script-preview";
+      pre.textContent = op.primary_script || "";
+      card.appendChild(pre);
+      var scripts = op.scripts || {};
+      Object.keys(scripts).forEach(function (lang) {
+        if (scripts[lang] === op.primary_script) return;
+        var det = document.createElement("details");
+        det.appendChild(mk("summary", null, "其他脚本草案：" + lang));
+        var p2 = mk("pre", "code-preview");
+        p2.textContent = scripts[lang];
+        det.appendChild(p2);
+        card.appendChild(det);
+      });
+      opsBox.appendChild(card);
+    });
+    host.appendChild(opsBox);
+    var note = mk("div", "banner info");
+    note.appendChild(mk("div", "banner-title", "脚本包说明"));
+    note.appendChild(mk("div", "small", "点击「一键导出 dry-run 脚本包 (.zip)」调用 POST /api/v2/bridge/export-bundle：包内脚本用 <SOURCE_PATH> / <OUTPUT_PATH> 占位符，不含 token / 密钥 / 本机绝对路径；需在真机替换占位符后再验证。"));
+    host.appendChild(note);
+  }
+
+  async function onBridgePlan() {
+    if (P.bridge.busy) return;
+    var body;
+    try {
+      body = collectBridgePayload();
+    } catch (err) {
+      setStatus("bridge-status-line", err.message, true);
+      return;
+    }
+    P.bridge.busy = true;
+    $("bridge-plan-btn").disabled = true;
+    $("bridge-bundle-btn").disabled = true;
+    wipe($("bridge-notice"));
+    setStatus("bridge-status-line", "生成 dry-run 计划中（POST /api/v2/bridge/plan，不执行任何 CAD）…", false);
+    try {
+      var res = await callJson("/api/v2/bridge/plan", postEnts(body));
+      P.bridge.plan = res;
+      P.bridge.planKey = JSON.stringify(body);
+      renderBridgePlan(res);
+      $("bridge-bundle-btn").disabled = false;
+      var acts = (res.operations || []).map(function (o) { return o.action; }).join(", ");
+      setStatus("bridge-status-line", "完成：target=" + res.target + " · actions=" + acts + " · executed=false · dry_run=true（未执行任何 CAD）", false);
+    } catch (err) {
+      P.bridge.plan = null;
+      P.bridge.planKey = "";
+      $("bridge-bundle-btn").disabled = true;
+      setStatus("bridge-status-line", "生成失败：" + err.message + (err.code ? " (" + err.code + ")" : ""), true);
+      var host = $("bridge-result");
+      wipe(host);
+      host.appendChild(banner("fail", "dry-run 计划生成失败（诚实报错，未执行任何 CAD）", [
+        "错误码 " + (err.code || "—") + " · HTTP " + (err.status || "—"),
+        err.message,
+      ]));
+    } finally {
+      P.bridge.busy = false;
+      $("bridge-plan-btn").disabled = false;
+    }
+  }
+
+  function renderBridgeBundleNotice(fname, size, entries) {
+    var host = $("bridge-notice");
+    if (!host) return;
+    wipe(host);
+    host.appendChild(banner("info", "已导出 dry-run 脚本包：" + fname, [
+      "大小 " + size + " bytes · 条目：" + entries.join(", "),
+      "包内只有 dry-run 草案文本 / 脚本，不含 token、密钥或本机绝对路径；<SOURCE_PATH> / <OUTPUT_PATH> 需在真机替换后再核对。",
+    ]));
+  }
+
+  async function onBridgeBundle() {
+    if (P.bridge.busy) return;
+    var body;
+    try {
+      body = collectBridgePayload();
+    } catch (err) {
+      setStatus("bridge-status-line", err.message, true);
+      return;
+    }
+    P.bridge.busy = true;
+    $("bridge-bundle-btn").disabled = true;
+    setStatus("bridge-status-line", "打包 dry-run 脚本包中（POST /api/v2/bridge/export-bundle，零执行）…", false);
+    try {
+      var res = await fetch("/api/v2/bridge/export-bundle", postEnts(body));
+      if (!res.ok) {
+        var j = await res.json().catch(function () { return null; });
+        var em = (j && j.error && j.error.message) || ("HTTP " + res.status);
+        var ec = (j && j.error && j.error.code) || "";
+        var err = new Error(em);
+        err.code = ec;
+        err.status = res.status;
+        throw err;
+      }
+      var blob = await res.blob();
+      var cd = res.headers.get("Content-Disposition") || "";
+      var m = /filename="([^"]+)"/.exec(cd);
+      var fname = m ? m[1] : ("bridge_bundle_" + body.target + ".zip");
+      var entries = (res.headers.get("X-Bridge-Bundle-Entries") || "").split(",").filter(function (x) { return !!x; });
+      downloadBlob(blob, fname);
+      renderBridgeBundleNotice(fname, blob.size, entries);
+      setStatus("bridge-status-line", "已导出 dry-run 脚本包：" + fname + "（" + blob.size + " bytes · " + entries.length + " 个文件：" + entries.join(", ") + " · executed=false）", false);
+    } catch (err2) {
+      setStatus("bridge-status-line", "导出失败：" + err2.message + (err2.code ? " (" + err2.code + ")" : ""), true);
+    } finally {
+      P.bridge.busy = false;
+      bridgeMarkDirty();
+    }
+  }
+
   // ================================================================== bind & init
   function bindControls() {
     $("adv-run").addEventListener("click", onAdvisorRun);
@@ -1604,6 +1955,19 @@
     });
     $("bom-run").addEventListener("click", onBomRun);
     $("bom-csv").addEventListener("click", onBomCsv);
+
+    // ⑦ CAD 桥接（Phase 4）：执行按钮永远禁用（BRIDGE_DISABLED），仅 dry-run 计划 + 脚本包
+    $("bridge-target").addEventListener("change", function () { bridgeSyncControls(false); });
+    $("bridge-source").addEventListener("change", function () { bridgeSyncSourceField(); bridgeMarkDirty(); });
+    $("bridge-action").addEventListener("change", bridgeMarkDirty);
+    $("bridge-project").addEventListener("change", bridgeMarkDirty);
+    $("bridge-path").addEventListener("input", bridgeMarkDirty);
+    $("bridge-plan-btn").addEventListener("click", onBridgePlan);
+    $("bridge-bundle-btn").addEventListener("click", onBridgeBundle);
+    $("bridge-refresh").addEventListener("click", loadBridgeStatus);
+    $("bridge-exec-btn").addEventListener("click", function () {
+      setStatus("bridge-status-line", "执行默认关闭（403 BRIDGE_DISABLED）：本面板不会执行任何 CAD 操作，仅提供 dry-run 计划与脚本包。", true);
+    });
   }
 
   async function init() {
