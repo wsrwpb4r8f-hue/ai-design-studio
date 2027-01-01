@@ -1378,7 +1378,16 @@ FORBIDDEN_IMPORT_TOKENS = (
 
 def test_cloud_package_has_no_network_db_or_runtime_wiring():
     py_files = sorted(CLOUD_PKG.glob("*.py"))
-    assert {p.name for p in py_files} == {"__init__.py", "models.py", "rbac.py", "metering.py"}
+    # 第一棒 4 个模块必须在；第二棒按 brief 增补 ledger.py 与 queue_contract.py（纯 stdlib）
+    assert {"__init__.py", "models.py", "rbac.py", "metering.py"} <= {p.name for p in py_files}
+    assert {p.name for p in py_files} == {
+        "__init__.py",
+        "models.py",
+        "rbac.py",
+        "metering.py",
+        "ledger.py",
+        "queue_contract.py",
+    }
     for path in py_files:
         src = path.read_text(encoding="utf-8")
         for token in FORBIDDEN_IMPORT_TOKENS:

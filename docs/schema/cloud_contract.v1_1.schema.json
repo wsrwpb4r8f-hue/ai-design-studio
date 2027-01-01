@@ -1,0 +1,700 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-design-studio:schema:cloud-contract:v1.1",
+  "title": "AI Design Studio Cloud Contract v1.1（Phase 5 第二棒增补：配额账本 + 队列深化契约）",
+  "description": "Phase 5 第二棒的纯契约增补 Schema（JSON Schema Draft 2020-12 风格，全层级 additionalProperties:false）。只描述结构：所有对象都是信封 {schema_version:'cloud-contract.v1.1', kind, payload}，kind ∈ {ledger_entry, queue_policy, dead_letter_entry, cancel_transition, idempotency_record}，分别绑定 $defs 中的 LedgerEntry / QueuePolicy / DeadLetterEntry / CancelTransition / IdempotencyRecord。v1 文件（cloud_contract.v1.schema.json）保持零改动、向后兼容。结构层查不了的语义规则由 ais/cloud/ledger.py 与 ais/cloud/queue_contract.py 的纯函数与机器码强制执行（流水重放余额、并发不扣负、多退少补、防二次冲正、指数退避 + 抖动、DLQ 处置、幂等键 TTL、取消语义等）。本 Schema 只是纯本地契约草案：零外部服务、零域名、零付款、零真实密钥。",
+  "$comment": "结构层查不了、必须由 ais/cloud/ledger.py 与 ais/cloud/queue_contract.py 强制执行的规则：1) 账本流水重放已用余额 == 汇总余额、永不为负、永不超过上限；2) reserve 幂等重放/409 冲突/429 QUOTA_EXCEEDED/80% 软告警/overage_billing 恒 false；3) settle 实际 ≤ 预占自动退差额，实际 > 预占默认 OVERDRAFT_NOT_ALLOWED，仅显式 allow_delta_from_available=True 且可用余额足够才补扣；4) release 幂等、不重复返还；5) reverse 只对 settle 分录追加反向分录、防二次冲正；6) 不可重试错误码（VALIDATION_ERROR / QUOTA_EXCEEDED 等）与超 max_attempts 直接进 DLQ；7) 同键异参 409 IDEMPOTENCY_CONFLICT、TTL 过期后新 generation 并保留历史；8) 终态不可逆取消返回 409 CANCEL_CONFLICT。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "kind",
+    "payload"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "cloud-contract.v1.1",
+      "description": "契约版本号，本文件固定为 cloud-contract.v1.1。"
+    },
+    "kind": {
+      "enum": [
+        "ledger_entry",
+        "queue_policy",
+        "dead_letter_entry",
+        "cancel_transition",
+        "idempotency_record"
+      ],
+      "description": "文档类型；决定 payload 对应的 $defs 定义。"
+    },
+    "payload": {
+      "type": "object",
+      "description": "具体契约对象，由 allOf 的 if/then 按 kind 绑定到 $defs。"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "ledger_entry"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/LedgerEntry"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "queue_policy"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/QueuePolicy"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "dead_letter_entry"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/DeadLetterEntry"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "cancel_transition"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/CancelTransition"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "idempotency_record"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/IdempotencyRecord"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "Id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63,
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+      "description": "安全标识符：小写字母/数字开头，仅小写字母、数字、下划线、连字符，163 字符；不含斜杠/点/空白，杜绝对象存储前缀穿越。"
+    },
+    "IdempotencyKey": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]{1,128}$",
+      "description": "幂等键：1–128 个非控制字符（禁换行与控制字符）。"
+    },
+    "Timestamp": {
+      "type": "string",
+      "minLength": 10,
+      "description": "ISO-8601 时间字符串（如 2027-01-01T09:00:00Z）。"
+    },
+    "Fingerprint": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "请求参数规范化 JSON 的 SHA-256 十六进制指纹（64 位小写）。"
+    },
+    "ErrorCode": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{0,63}$",
+      "description": "稳定机器错误码（大写蛇形，如 VALIDATION_ERROR / MAX_ATTEMPTS_EXCEEDED）。"
+    },
+    "LedgerEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "entry_id",
+        "tenant_id",
+        "kind",
+        "dimension",
+        "amount",
+        "balance_delta",
+        "timestamp",
+        "idempotency_key",
+        "sequence",
+        "reason",
+        "entry_hash"
+      ],
+      "properties": {
+        "entry_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "reserve",
+            "settle",
+            "release",
+            "reverse"
+          ],
+          "description": "四类流水：reserve 预占 / settle 结算 / release 失败释放 / reverse 审计冲正。"
+        },
+        "dimension": {
+          "type": "string",
+          "enum": [
+            "sandbox_cpu_seconds",
+            "model_tokens",
+            "storage_gb_month",
+            "concurrent_jobs",
+            "exports"
+          ]
+        },
+        "amount": {
+          "type": "number",
+          "minimum": 0,
+          "description": "语义数量：reserve=预占额，settle=实际消耗，release=释放额，reverse=被冲正的结算额。"
+        },
+        "balance_delta": {
+          "type": "number",
+          "description": "对已用量的带符号增量：reserve=+amount；settle=实际-预占；release=-预占；reverse=-settle.amount。"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "idempotency_key": {
+          "$ref": "#/$defs/IdempotencyKey"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "租户账本内从 1 单调递增的流水序号。"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "entry_hash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "SHA-256 审计哈希链：覆盖本条全部字段 + prev_entry_id。"
+        },
+        "related_entry_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "prev_entry_id": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "settle",
+                  "release",
+                  "reverse"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "related_entry_id"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "reverse"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "minLength": 1
+              }
+            }
+          }
+        }
+      ],
+      "description": "不可变配额账本分录（append-only）：reserve / settle / release / reverse；带租户、维度、数量、幂等键、关联分录与哈希审计链。流水重放已用余额必须等于汇总余额且永不为负。"
+    },
+    "QueuePolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_attempts",
+        "base_delay_s",
+        "backoff_factor",
+        "max_delay_s",
+        "jitter_ratio",
+        "lease_ttl_s",
+        "idempotency_ttl_s",
+        "dlq_retention_days",
+        "non_retryable_errors"
+      ],
+      "properties": {
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "base_delay_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "backoff_factor": {
+          "type": "number",
+          "minimum": 1
+        },
+        "max_delay_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "jitter_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "lease_ttl_s": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "idempotency_ttl_s": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "dlq_retention_days": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "non_retryable_errors": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/ErrorCode"
+          },
+          "description": "不可重试错误码集合（如 VALIDATION_ERROR / QUOTA_EXCEEDED）：遇到即直接进 DLQ。"
+        }
+      },
+      "description": "队列策略：重试上限、指数退避 + 抖动、租约 TTL、幂等键 TTL、DLQ 保留天数、不可重试错误码集合。"
+    },
+    "DlqAuditRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at",
+        "action",
+        "actor",
+        "reason",
+        "detail"
+      ],
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "enqueued",
+            "requeued",
+            "discarded"
+          ]
+        },
+        "actor": {
+          "$ref": "#/$defs/Id"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 1024
+        }
+      },
+      "description": "DLQ 审计轨迹单条记录（入队 / 人工重放 / 丢弃）。"
+    },
+    "DeadLetterEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dlq_id",
+        "tenant_id",
+        "job_id",
+        "project_id",
+        "error_code",
+        "last_error_code",
+        "source_reason",
+        "attempts",
+        "max_attempts",
+        "last_error",
+        "enqueued_at",
+        "status",
+        "audit_trail"
+      ],
+      "properties": {
+        "dlq_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "job_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "project_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "error_code": {
+          "$ref": "#/$defs/ErrorCode",
+          "description": "进入 DLQ 的终态错误码（MAX_ATTEMPTS_EXCEEDED 或不可重试错误码本身）。"
+        },
+        "last_error_code": {
+          "$ref": "#/$defs/ErrorCode",
+          "description": "最后一次 worker 上报的错误码（保留来源原因）。"
+        },
+        "source_reason": {
+          "type": "string",
+          "enum": [
+            "MAX_ATTEMPTS_EXCEEDED",
+            "NON_RETRYABLE_ERROR"
+          ]
+        },
+        "attempts": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "last_error": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "enqueued_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "requeued",
+            "discarded"
+          ]
+        },
+        "audit_trail": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/DlqAuditRecord"
+          }
+        },
+        "requeued_job_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "discard_reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "resolved_at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "requeued"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "required": [
+              "requeued_job_id",
+              "resolved_at"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "discarded"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "required": [
+              "discard_reason",
+              "resolved_at"
+            ]
+          }
+        }
+      ],
+      "description": "死信队列条目：超 max_attempts 或不可重试错误自动入队；dlq_requeue 重置租约并保留来源原因与审计字段；dlq_discard 强制带原因。"
+    },
+    "CancelTransition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "transition_id",
+        "tenant_id",
+        "job_id",
+        "from_status",
+        "to_status",
+        "outcome",
+        "cancel_requested",
+        "actor",
+        "reason",
+        "occurred_at",
+        "release_triggered"
+      ],
+      "properties": {
+        "transition_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "job_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "from_status": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "leased",
+            "running",
+            "succeeded",
+            "failed",
+            "canceled",
+            "timed_out"
+          ]
+        },
+        "to_status": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "leased",
+            "running",
+            "succeeded",
+            "failed",
+            "canceled",
+            "timed_out"
+          ]
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "canceled",
+            "cancel_requested",
+            "conflict"
+          ]
+        },
+        "cancel_requested": {
+          "type": "boolean"
+        },
+        "actor": {
+          "$ref": "#/$defs/Id"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "occurred_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "release_triggered": {
+          "type": "boolean"
+        },
+        "release_entry_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "conflict_code": {
+          "$ref": "#/$defs/ErrorCode"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "canceled"
+              }
+            },
+            "required": [
+              "outcome"
+            ]
+          },
+          "then": {
+            "properties": {
+              "to_status": {
+                "const": "canceled"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "cancel_requested"
+              }
+            },
+            "required": [
+              "outcome"
+            ]
+          },
+          "then": {
+            "properties": {
+              "cancel_requested": {
+                "const": true
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "conflict"
+              }
+            },
+            "required": [
+              "outcome"
+            ]
+          },
+          "then": {
+            "required": [
+              "conflict_code"
+            ]
+          }
+        }
+      ],
+      "description": "取消语义审计：queued 立即 canceled 并释放预占；leased/running 先置 cancel_requested=True 等 worker 确认；终态不可逆取消返回 409 CANCEL_CONFLICT。"
+    },
+    "IdempotencyRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tenant_id",
+        "idempotency_key",
+        "fingerprint",
+        "job_id",
+        "created_at",
+        "expires_at",
+        "generation"
+      ],
+      "properties": {
+        "tenant_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "idempotency_key": {
+          "$ref": "#/$defs/IdempotencyKey"
+        },
+        "fingerprint": {
+          "$ref": "#/$defs/Fingerprint"
+        },
+        "job_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "created_at": {
+          "type": "number",
+          "minimum": 0,
+          "description": "写入时刻（epoch 秒）。"
+        },
+        "expires_at": {
+          "type": "number",
+          "minimum": 0,
+          "description": "过期时刻（epoch 秒）；到期后允许重新入队并保留历史代次。"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "同键第几代记录（过期重入队后递增）。"
+        }
+      },
+      "description": "幂等键记录：未过期同键同参重放原 job；同键异参 409 IDEMPOTENCY_CONFLICT；过期后允许重新入队并记录历史。"
+    }
+  }
+}
