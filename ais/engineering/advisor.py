@@ -18,8 +18,19 @@
     风险（有 STL 网格面法向分析则实测，否则诚实 ``not_checked_yet``）、小孔缩孔提示。
   * CNC 加工适配检查：包络、深孔径比（depth/diameter > 4 提示排屑/钻头偏斜）、
     内角圆角提醒（无圆角则提醒立铣刀半径限制）、多面装夹提示。
-  * 未实现项：``fea_stress`` / ``interference_check`` / ``cost_estimate`` 统一
-    ``status="unavailable"`` + 诚实说明「待后续阶段接入真实 …数据源」，绝不伪造数字。
+  * 选项 B 第五棒补齐的 3 项（默认单件调用保持旧行为与旧文案，100% 向后兼容）：
+      - ``interference_check``：传入 ``mating_parts`` 时真实联动
+        ``ais.assembly.interference``（AABB + OCCT B-rep 求交/最小距离）；未提供配对
+        几何/STL-only/坏文件时诚实 ``unavailable`` + 机器可读 ``reason``。
+      - ``cost_estimate``：``include_estimates=True`` 时调用
+        ``ais.engineering.cost_estimator`` 公开经验参考参数化估算（is_estimate=true，
+        非实时报价）；默认不计算（``reason=cost_estimate_not_requested``）。
+      - ``fea_stress``：只读探测本机 FEA 求解器（``shutil.which``）；显式提供
+        ``load_case`` 时用一阶材料力学闭式公式给出 ``status="analytical_estimate"``、
+        ``solver="analytical_beam_theory"`` 的解析参考（绝不伪装 3D 有限元）；否则
+        诚实 ``unavailable`` + ``fea_solver_not_installed`` / ``no_load_case_provided``。
+  * 默认（未传 mating_parts / include_estimates / load_case）下三项统一保持
+    ``status="unavailable"`` + 原诚实说明文案（向后兼容），仍附机器可读 ``reason``。
 
 每个报告项（item）统一结构::
 
@@ -43,7 +54,16 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from ais.engines.cylinders import axis_name as _axis_name
+from ais.engineering.cost_estimator import COST_BASIS, COST_DISCLAIMER, estimate_cost
+from ais.engineering.errors import EngineeringInputError
 from ais.engineering.materials import PROCESS_LABELS, get_material
+from ais.engineering.stress import (
+    ANALYTICAL_DISCLAIMER,
+    ANALYTICAL_SOLVER,
+    ANALYTICAL_STATUS,
+    compute_analytical_stress,
+    probe_fea_solvers,
+)
 
 # ---------------------------------------------------------------------------
 # 可配置阈值 / 参考基准（全部是「显式写明的假设」，不是标准门限）
@@ -92,6 +112,7 @@ _HOLE_D_NAME_RE = re.compile(r"^(hole|bore|bolt)(_?(d|diameter|dia))$", re.IGNOR
 _FILLET_NAME_RE = re.compile(r"(corner_r|fillet|corner_radius|fillet_r)", re.IGNORECASE)
 
 _STATUSES = ("pass", "warn", "info", "unavailable")
+_ALL_STATUSES = _STATUSES + (ANALYTICAL_STATUS,)
 
 
 # ---------------------------------------------------------------------------
@@ -123,8 +144,9 @@ def _item(
     uncertainty: str = "",
     message: str = "",
     details: Mapping[str, Any] | None = None,
+    extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    if status not in _STATUSES:  # pragma: no cover - programming guard
+    if status not in _ALL_STATUSES:  # pragma: no cover - programming guard
         raise ValueError(f"invalid item status {status!r}")
     out: dict[str, Any] = {
         "id": item_id,
@@ -139,6 +161,9 @@ def _item(
     }
     if details is not None:
         out["details"] = dict(details)
+    if extra:
+        for k, v in extra.items():
+            out[k] = v
     return out
 
 
@@ -1377,6 +1402,461 @@ def _cnc_multi_setup_item(part_spec: Mapping[str, Any] | None, geometry: Mapping
 
 
 # ---------------------------------------------------------------------------
+# 选项 B 第五棒：3 项原 unavailable 能力的诚实补齐
+# ---------------------------------------------------------------------------
+def _normalize_mating_entries(mating_parts: Any) -> list[dict[str, Any]]:
+    """Normalize mating_parts entries (dicts or path/name strings) for check_interference."""
+    if mating_parts is None:
+        return []
+    if isinstance(mating_parts, (str, bytes, Mapping)):
+        raise EngineeringInputError("INVALID_MATING_PART", "mating_parts must be a list of part objects or strings")
+    if not isinstance(mating_parts, Sequence):
+        raise EngineeringInputError("INVALID_MATING_PART", f"mating_parts must be a list, got {type(mating_parts).__name__}")
+    out: list[dict[str, Any]] = []
+    for idx, entry in enumerate(mating_parts):
+        if isinstance(entry, str):
+            text = entry.strip()
+            if not text:
+                raise EngineeringInputError("INVALID_MATING_PART", f"mating_parts[{idx}] must not be an empty string")
+            lower = text.lower()
+            if lower.endswith((".step", ".stp")):
+                out.append({"part_id": f"mate_{idx + 1}", "step_path": text})
+            elif lower.endswith(".stl"):
+                out.append({"part_id": f"mate_{idx + 1}", "stl_path": text})
+            else:
+                out.append({"part_id": f"mate_{idx + 1}", "name": text})
+            continue
+        if isinstance(entry, Mapping):
+            item = dict(entry)
+            item.pop("project_id", None)
+            item.pop("version", None)
+            item.setdefault("part_id", f"mate_{idx + 1}")
+            if str(item.get("part_id")) == "main":
+                raise EngineeringInputError("INVALID_MATING_PART", "mating_parts[].part_id must not be 'main' (reserved for the analyzed part)")
+            out.append(item)
+            continue
+        raise EngineeringInputError(
+            "INVALID_MATING_PART", f"mating_parts[{idx}] must be an object or string, got {type(entry).__name__}"
+        )
+    return out
+
+
+def _classify_interference_reason(pairs: Sequence[Mapping[str, Any]], *, main_has_step: bool) -> tuple[str, list[str]]:
+    reasons: list[str] = []
+    texts: list[str] = []
+    for p in pairs:
+        if p.get("status") != "unavailable":
+            continue
+        text = str(p.get("reason") or "").lower()
+        texts.append(text)
+    if not texts:
+        return "mating_geometry_unavailable", ["mating_geometry_unavailable"]
+    if not main_has_step:
+        reasons.append("missing_step_for_exact_brep")
+    for t in texts:
+        if "intersection/distance failed" in t or "failed during occt" in t:
+            code = "brep_narrow_phase_failed"
+        elif "stl mesh only" in t or "no step b-rep" in t or "step b-rep not provided" in t:
+            code = "missing_step_for_exact_brep"
+        elif "import failed" in t or "step file not found" in t or "no step or stl" in t or "contains no" in t:
+            code = "invalid_mating_geometry"
+        else:
+            code = "mating_geometry_unavailable"
+        if code not in reasons:
+            reasons.append(code)
+    if not reasons:
+        reasons.append("mating_geometry_unavailable")
+    return reasons[0], reasons
+
+
+def _interference_pair_summary(pair: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "part_a": pair.get("part_a"),
+        "part_b": pair.get("part_b"),
+        "part_a_name": pair.get("part_a_name"),
+        "part_b_name": pair.get("part_b_name"),
+        "broad_phase": pair.get("broad_phase"),
+        "narrow_phase_executed": bool(pair.get("narrow_phase_executed")),
+        "status": pair.get("status"),
+        "overlap_volume_mm3": pair.get("overlap_volume_mm3"),
+        "penetration_depth_mm": pair.get("penetration_depth_mm"),
+        "min_clearance_mm": pair.get("min_clearance_mm"),
+        "aabb_min_gap_mm": pair.get("aabb_min_gap_mm"),
+        "reason": pair.get("reason"),
+    }
+
+
+def _interference_item(*, step_path: str | None, stl_path: str | None, mating_parts: Any) -> dict[str, Any]:
+    """Real assembly interference check linked to ais.assembly.interference (honest unavailable otherwise)."""
+    title = "装配干涉检查（真实 B-rep 联动）"
+    entries = _normalize_mating_entries(mating_parts)
+    if not entries:
+        reason = "single_part_no_mating_geometry"
+        return _item(
+            "interference_check",
+            title,
+            status="unavailable",
+            value=None,
+            unit=None,
+            basis="装配干涉检查需要配对零件几何（mating_parts）；单件分析未提供配对几何，未执行干涉判定",
+            assumptions=[],
+            uncertainty="不适用（未计算）",
+            message=(
+                "单件分析未提供配对零件几何（mating_parts），无法做装配干涉检查；"
+                "不给出任何干涉结论（reason=single_part_no_mating_geometry）。"
+            ),
+            details={
+                "implemented": True,
+                "integrated": True,
+                "reason": reason,
+                "reasons": [reason],
+                "mating_part_count": 0,
+                "required_input": "mating_parts（配对 STEP 几何）",
+            },
+            extra={"reason": reason},
+        )
+    from ais.assembly.interference import CONTACT_TOLERANCE_MM, OVERLAP_VOLUME_THRESHOLD_MM3, check_interference
+
+    main_part: dict[str, Any] = {"part_id": "main", "name": "main"}
+    if step_path is not None:
+        main_part["step_path"] = step_path
+    if stl_path is not None:
+        main_part["stl_path"] = stl_path
+    try:
+        report = check_interference([main_part, *entries])
+    except ValueError as exc:
+        raise EngineeringInputError("INVALID_MATING_PART", f"invalid mating_parts: {exc}") from exc
+
+    s = report["summary"]
+    counts = s["counts"]
+    pairs = report["pairs"]
+    interference_count = int(counts.get("interference", 0))
+    contact_count = int(counts.get("contact", 0))
+    clear_count = int(counts.get("clear", 0))
+    unavailable_count = int(counts.get("unavailable", 0))
+    interference_pairs = [p for p in pairs if p.get("status") == "interference"]
+    penetration_vals = [
+        float(p["penetration_depth_mm"]) for p in interference_pairs if p.get("penetration_depth_mm") is not None
+    ]
+    clearance_vals = [float(p["min_clearance_mm"]) for p in pairs if p.get("min_clearance_mm") is not None]
+    max_penetration = round(max(penetration_vals), 4) if penetration_vals else None
+    min_clearance = round(min(clearance_vals), 4) if clearance_vals else None
+    overlap_total = round(sum(float(p.get("overlap_volume_mm3") or 0.0) for p in interference_pairs), 4)
+
+    details: dict[str, Any] = {
+        "implemented": True,
+        "integrated": True,
+        "status": "ok" if unavailable_count == 0 else "incomplete",
+        "check_status": "ok" if unavailable_count == 0 else "incomplete",
+        "result": s.get("result"),
+        "interference_count": interference_count,
+        "contact_count": contact_count,
+        "clear_count": clear_count,
+        "unavailable_count": unavailable_count,
+        "max_penetration_mm": max_penetration,
+        "min_clearance_mm": min_clearance,
+        "overlap_volume_mm3": overlap_total,
+        "mating_part_count": len(entries),
+        "pair_count": int(s.get("pair_count", len(pairs))),
+        "contact_tolerance_mm": float(CONTACT_TOLERANCE_MM),
+        "overlap_volume_threshold_mm3": float(OVERLAP_VOLUME_THRESHOLD_MM3),
+        "tolerances": report.get("tolerances"),
+        "pairs": [_interference_pair_summary(p) for p in pairs],
+        "reason": None,
+    }
+    assumptions = [
+        "配对件为刚体，按 transform（先绕全局 X/Y/Z 旋转再平移，p_world = Rz@Ry@Rx@p + t）装配",
+        f"AABB 预筛（候选容差 {CONTACT_TOLERANCE_MM:g} mm）+ OCCT B-rep 布尔求交（体积 > {OVERLAP_VOLUME_THRESHOLD_MM3:g} mm³ 判干涉）与 BRepExtrema 最小距离",
+        f"最小间隙 ≤ {CONTACT_TOLERANCE_MM:g} mm 记 contact（贴合/容差内微间隙，保留原始真值不钳 0），不判为干涉",
+        "未计入公差带、过盈配合与热变形；未检查运动包络/扫掠干涉",
+    ]
+    uncertainty = (
+        "B-rep 布尔求交与最小距离为 OCCT 解析计算（数值精度高）；穿透深度=交集包围盒最小轴向跨度（估计值）；"
+        "配对件坐标系与建模/导出文件一致"
+    )
+    basis = (
+        "ais.assembly.interference.check_interference：AABB 预筛 + OCCT B-rep 布尔求交（build123d A & B）"
+        "+ BRepExtrema 最小距离；CONTACT_TOLERANCE_MM=0.05，OVERLAP_VOLUME_THRESHOLD_MM3=0.001"
+    )
+
+    if unavailable_count > 0:
+        primary_reason, reasons = _classify_interference_reason(pairs, main_has_step=step_path is not None)
+        details["reason"] = primary_reason
+        details["reasons"] = reasons
+        if interference_count > 0:
+            return _item(
+                "interference_check",
+                title,
+                status="warn",
+                value=interference_count,
+                unit="count",
+                basis=basis,
+                assumptions=assumptions,
+                uncertainty=uncertainty + f"；另有 {unavailable_count} 对零件无法精确判定（{', '.join(reasons)}），结论不完整",
+                message=(
+                    f"检测到 {interference_count} 对干涉（合计重叠 {overlap_total:g} mm³，最大穿透 {max_penetration} mm），"
+                    f"但另有 {unavailable_count} 对无法精确判定（{primary_reason}）：结论不完整，请补齐 STEP 几何。"
+                ),
+                details=details,
+                extra={"reason": primary_reason},
+            )
+        return _item(
+            "interference_check",
+            title,
+            status="unavailable",
+            value=None,
+            unit=None,
+            basis=basis,
+            assumptions=assumptions,
+            uncertainty="不适用（零件对无法完成精确 B-rep 求交）",
+            message=(
+                f"配对几何无法完成精确 B-rep 干涉判定（reason={primary_reason}）："
+                f"{unavailable_count} 对零件不可用，未给出通过/干涉结论。"
+            ),
+            details=details,
+            extra={"reason": primary_reason},
+        )
+
+    if interference_count > 0:
+        worst = max(interference_pairs, key=lambda p: float(p.get("overlap_volume_mm3") or 0.0))
+        return _item(
+            "interference_check",
+            title,
+            status="warn",
+            value=interference_count,
+            unit="count",
+            basis=basis,
+            assumptions=assumptions,
+            uncertainty=uncertainty,
+            message=(
+                f"检测到 {interference_count} 对零件干涉：最大重叠体积 {float(worst.get('overlap_volume_mm3') or 0.0):g} mm³"
+                f"（合计 {overlap_total:g} mm³），最大穿透 {max_penetration} mm；"
+                f"{contact_count} 对接触、{clear_count} 对分离。"
+            ),
+            details=details,
+        )
+    contact_note = (
+        f"，其中 {contact_count} 对为接触/微间隙（最小间隙 {min_clearance} mm，容差 {CONTACT_TOLERANCE_MM:g} mm）"
+        if contact_count
+        else ""
+    )
+    return _item(
+        "interference_check",
+        title,
+        status="pass",
+        value=0,
+        unit="count",
+        basis=basis,
+        assumptions=assumptions,
+        uncertainty=uncertainty,
+        message=f"未检测到干涉（0 对干涉，{contact_count} 对接触，{clear_count} 对分离{contact_note}）。",
+        details=details,
+    )
+
+
+def _derive_setup_count(part_spec: Mapping[str, Any] | None, geometry: Mapping[str, Any]) -> int:
+    axes = _axes_from_measurement(geometry)
+    if not axes:
+        axes = _axes_from_spec_features(part_spec)
+    return max(1, len(axes))
+
+
+def _cost_item(
+    geometry: Mapping[str, Any],
+    material: Mapping[str, Any] | None,
+    resolved_process: str | None,
+    *,
+    part_spec: Mapping[str, Any] | None,
+    infill_fraction: float,
+    shell_thickness_mm: float,
+    quantity: int,
+    requested: bool,
+) -> dict[str, Any]:
+    """Parametric reference cost estimate item (explicit opt-in; never a real quote)."""
+    title = "成本/工时报价估算（参数化参考）"
+    if not requested:
+        reason = "cost_estimate_not_requested"
+        return _item(
+            "cost_estimate",
+            title,
+            status="unavailable",
+            value=None,
+            unit=None,
+            basis="参数化成本参考估算需要调用方显式请求（include_estimates=True）",
+            assumptions=[],
+            uncertainty="不适用（未计算）",
+            message=(
+                "未请求成本估算（reason=cost_estimate_not_requested）：默认单件分析不输出任何成本数字；"
+                "显式传 include_estimates=True 或调用 POST /api/v2/engineering/cost-estimate 可获透明参数化参考估算（非实时报价）。"
+            ),
+            details={
+                "implemented": True,
+                "integrated": True,
+                "reason": reason,
+                "reasons": [reason],
+                "required_input": "include_estimates=True（或 POST /api/v2/engineering/cost-estimate）",
+            },
+            extra={"reason": reason},
+        )
+
+    def _skip(reason: str, message: str) -> dict[str, Any]:
+        return _item(
+            "cost_estimate",
+            title,
+            status="unavailable",
+            value=None,
+            unit=None,
+            basis=f"{COST_BASIS}（参数化参考估算）",
+            assumptions=[],
+            uncertainty="不适用（输入不足/不匹配，未计算）",
+            message=f"未能生成成本参考估算（reason={reason}）：{message}",
+            details={"implemented": True, "integrated": True, "reason": reason, "reasons": [reason]},
+            extra={"reason": reason},
+        )
+
+    if resolved_process is None:
+        return _skip("process_not_resolved", "未能判定工艺（process=auto 且无材料），无法选择 FDM 或 CNC 估算模型。")
+    if material is None:
+        return _skip("material_required_for_cost", "未提供有效 material_id，无法选择材料参考单价与密度。")
+    vol = geometry.get("volume_mm3") if geometry.get("status") == "ok" else None
+    if vol is None or float(vol) <= 0:
+        return _skip("insufficient_geometry_for_cost", "缺少有效体积（需要 STEP/STL 或含 volume 的 measurement）。")
+    bbox = geometry.get("bbox_size_mm")
+    surface = geometry.get("surface_area_mm2")
+    setup_count = _derive_setup_count(part_spec, geometry) if resolved_process == "cnc_milling" else 1
+    try:
+        est = estimate_cost(
+            process=resolved_process,
+            material_id=material["id"],
+            volume_mm3=float(vol),
+            bbox_size_mm=bbox,
+            surface_area_mm2=surface,
+            infill_fraction=infill_fraction,
+            shell_thickness_mm=shell_thickness_mm,
+            quantity=quantity,
+            setup_count=setup_count,
+        )
+    except EngineeringInputError as exc:
+        return _skip(exc.code, exc.message)
+
+    u = est["unit_cost"]
+    t = est["total_cost"]
+    basis = (
+        f"{COST_BASIS}：{est['breakdown']['formula']}；单价/费率为公开经验参考区间（离线整理），"
+        "非实时商业报价，实际价格以加工厂核价为准"
+    )
+    return _item(
+        "cost_estimate",
+        title,
+        status="info",
+        value=u["mid"],
+        unit=est["currency"],
+        basis=basis,
+        assumptions=est["assumptions"],
+        uncertainty=est["uncertainty"],
+        message=(
+            f"参数化参考估算（{est['process_label']}，{est['material_id']}，q={quantity}）："
+            f"单价约 {u['mid']:.2f} 元（区间 {u['min']:.2f}–{u['max']:.2f} 元），"
+            f"总价约 {t['mid']:.2f} 元（区间 {t['min']:.2f}–{t['max']:.2f} 元）。"
+            f"{COST_DISCLAIMER}。"
+        ),
+        details={
+            "implemented": True,
+            "integrated": True,
+            "is_estimate": True,
+            "basis": COST_BASIS,
+            "currency": est["currency"],
+            "disclaimer": COST_DISCLAIMER,
+            "formula": est["breakdown"]["formula"],
+            "unit_cost": u,
+            "total_cost": t,
+            "breakdown": est["breakdown"],
+            "estimate": est,
+        },
+    )
+
+
+def _fea_stress_item(
+    material: Mapping[str, Any] | None,
+    *,
+    load_case: Mapping[str, Any] | None,
+    probe: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Honest FEA probe + first-order analytical beam theory reference when load_case is explicit."""
+    title = "应力/变形 FEA 分析"
+    if load_case is not None:
+        if not isinstance(load_case, Mapping):
+            raise EngineeringInputError("INVALID_LOAD_CASE", "load_case must be an object")
+        mid = load_case.get("material_id")
+        mat_id = mid if isinstance(mid, str) and mid.strip() else (material["id"] if material else None)
+        report = compute_analytical_stress(load_case, material_id=mat_id, fea_probe=probe)
+        r = report["results"]
+        return _item(
+            "fea_stress",
+            "应力/变形 FEA 分析（一阶解析参考，非 3D 有限元）",
+            status=ANALYTICAL_STATUS,
+            value=float(r["max_stress_mpa"]),
+            unit="MPa",
+            basis=(
+                f"{ANALYTICAL_SOLVER}：{report['formulas']}（一阶材料力学闭式公式；未执行 3D 有限元网格求解）"
+            ),
+            assumptions=report["assumptions"],
+            uncertainty=report["uncertainty"],
+            message=report["message"],
+            details=report,
+            extra={
+                "is_estimate": True,
+                "solver": ANALYTICAL_SOLVER,
+                "disclaimer": ANALYTICAL_DISCLAIMER,
+                "fea_solver_available": bool(probe.get("available")),
+                "fea_executed": False,
+            },
+        )
+    reasons: list[str] = []
+    if not probe.get("available"):
+        reasons.append("fea_solver_not_installed")
+    reasons.append("no_load_case_provided")
+    primary = reasons[0]
+    probe_summary = {
+        "available": bool(probe.get("available")),
+        "solvers": list(probe.get("solvers") or []),
+        "checked_candidates": list(probe.get("checked_candidates") or []),
+        "reasons": list(probe.get("reasons") or []),
+        "execution_note": probe.get("execution_note"),
+    }
+    message = (
+        "未执行任何应力/变形分析："
+        + ("本机未探测到 FEA 求解器（ccx/ElmerSolver 等），" if not probe.get("available") else "")
+        + f"且未提供显式解析载荷工况 load_case；不给出任何应力、安全系数或变形数字（reason={'/'.join(reasons)}）。"
+    )
+    return _item(
+        "fea_stress",
+        title,
+        status="unavailable",
+        value=None,
+        unit=None,
+        basis="FEA 求解器诚实探测（shutil.which）+ 显式解析载荷工况 load_case 才可给一阶解析参考",
+        assumptions=[],
+        uncertainty="不适用（未计算）",
+        message=message,
+        details={
+            "implemented": True,
+            "integrated": True,
+            "reason": primary,
+            "reasons": reasons,
+            "fea_probe": probe_summary,
+            "required_input": "load_case（cantilever_end_load / simply_supported_center_load / uniaxial_tension）",
+        },
+        extra={
+            "reason": primary,
+            "reasons": reasons,
+            "fea_solver_available": bool(probe.get("available")),
+            "is_estimate": False,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
 # 主入口
 # ---------------------------------------------------------------------------
 def analyze(
@@ -1392,6 +1872,10 @@ def analyze(
     fdm_shell_thickness_mm: float = FDM_SHELL_THICKNESS_MM,
     fdm_build_volume_mm: Sequence[float] = FDM_DESKTOP_BUILD_VOLUME_MM,
     cnc_reference_envelope_mm: Sequence[float] = CNC_REFERENCE_ENVELOPE_MM,
+    mating_parts: Sequence[Any] | None = None,
+    include_estimates: bool = False,
+    load_case: Mapping[str, Any] | None = None,
+    cost_quantity: int = 1,
 ) -> dict[str, Any]:
     """Run the Phase 2 Module E engineering advisor MVP and return a structured report.
 
@@ -1411,6 +1895,18 @@ def analyze(
         overhang/watertight analysis.
     sandbox_config : optional
         Passed to ``Build123dAdapter`` (only needed for non-default env).
+    mating_parts : sequence, optional
+        配对零件对象/路径列表（传给 ``ais.assembly.interference`` 做真实 B-rep 干涉
+        检查）。提供后 ``interference_check`` 变成真实结果；None 时保持旧 unavailable。
+    include_estimates : bool
+        True 时用 ``ais.engineering.cost_estimator`` 给出参数化成本参考估算
+        （is_estimate=true，非实时报价）；默认 False 保持旧 unavailable。
+    load_case : dict, optional
+        显式一阶材料力学解析载荷工况（cantilever_end_load /
+        simply_supported_center_load / uniaxial_tension）；提供后 ``fea_stress`` 变成
+        ``status="analytical_estimate"``（非 3D 有限元）；默认 None 保持旧 unavailable。
+    cost_quantity : int
+        成本估算批量（≥1，默认 1），起步/编程费按数量摊薄。
 
     Raises
     ------
@@ -1436,6 +1932,12 @@ def analyze(
         and all(_is_num(x) and float(x) > 0 for x in cnc_reference_envelope_mm)
     ):
         raise ValueError("cnc_reference_envelope_mm must be 3 positive numbers")
+    if isinstance(cost_quantity, bool) or not isinstance(cost_quantity, int) or cost_quantity < 1:
+        raise ValueError(f"cost_quantity must be a positive integer >= 1, got {cost_quantity!r}")
+    if mating_parts is not None and isinstance(mating_parts, (str, bytes, Mapping)):
+        raise EngineeringInputError("INVALID_MATING_PART", "mating_parts must be a list of part objects or strings")
+    if load_case is not None and not isinstance(load_case, Mapping):
+        raise EngineeringInputError("INVALID_LOAD_CASE", "load_case must be an object")
 
     resolved_process, process_basis = resolve_process(process, material)
 
@@ -1474,23 +1976,71 @@ def analyze(
         items["cnc_internal_corner_fillet"] = _cnc_internal_corner_item(part_spec, geometry)
         items["cnc_multi_setup"] = _cnc_multi_setup_item(part_spec, geometry)
 
-    for nid, meta in NOT_IMPLEMENTED_ITEMS.items():
-        items[nid] = _item(
-            nid,
-            meta["title"],
-            status="unavailable",
-            value=None,
-            unit=None,
-            basis="未实现：待后续阶段接入真实数据源",
-            assumptions=[],
-            uncertainty="不适用（未计算）",
-            message=meta["message"],
-            details={"implemented": False},
-        )
+    extended_mode = bool(include_estimates) or (mating_parts is not None) or (load_case is not None)
+    fea_probe = probe_fea_solvers()
 
-    counts = {s: 0 for s in _STATUSES}
+    if extended_mode:
+        items["interference_check"] = _interference_item(
+            step_path=step_path, stl_path=stl_path, mating_parts=mating_parts
+        )
+        items["cost_estimate"] = _cost_item(
+            geometry,
+            material,
+            resolved_process,
+            part_spec=part_spec,
+            infill_fraction=float(infill_fraction),
+            shell_thickness_mm=float(fdm_shell_thickness_mm),
+            quantity=int(cost_quantity),
+            requested=bool(include_estimates),
+        )
+        items["fea_stress"] = _fea_stress_item(material, load_case=load_case, probe=fea_probe)
+    else:
+        for nid, meta in NOT_IMPLEMENTED_ITEMS.items():
+            if nid == "interference_check":
+                reason = "single_part_no_mating_geometry"
+                extra: dict[str, Any] = {"reason": reason}
+                details: dict[str, Any] = {
+                    "implemented": False,
+                    "reason": reason,
+                    "how_to_enable": "analyze(mating_parts=[...]) 或 POST /api/v2/engineering/analyze 传入 mating_parts",
+                }
+            elif nid == "cost_estimate":
+                reason = "cost_estimate_not_requested"
+                extra = {"reason": reason}
+                details = {
+                    "implemented": False,
+                    "reason": reason,
+                    "how_to_enable": "analyze(include_estimates=True) 或 POST /api/v2/engineering/cost-estimate",
+                }
+            else:  # fea_stress
+                reasons = ([] if fea_probe.get("available") else ["fea_solver_not_installed"]) + [
+                    "no_load_case_provided"
+                ]
+                extra = {"reason": reasons[0], "reasons": reasons}
+                details = {
+                    "implemented": False,
+                    "reason": reasons[0],
+                    "reasons": reasons,
+                    "required_input": "load_case（标准解析载荷工况）或真实 FEA 求解器接入",
+                    "fea_probe_available": bool(fea_probe.get("available")),
+                }
+            items[nid] = _item(
+                nid,
+                meta["title"],
+                status="unavailable",
+                value=None,
+                unit=None,
+                basis="未实现：待后续阶段接入真实数据源",
+                assumptions=[],
+                uncertainty="不适用（未计算）",
+                message=meta["message"],
+                details=details,
+                extra=extra,
+            )
+
+    counts: dict[str, int] = {s: 0 for s in _STATUSES}
     for it in items.values():
-        counts[it["status"]] += 1
+        counts[it["status"]] = counts.get(it["status"], 0) + 1
     warnings = [k for k, v in items.items() if v["status"] == "warn"]
     unavailable = [k for k, v in items.items() if v["status"] == "unavailable"]
 
@@ -1521,6 +2071,11 @@ def analyze(
             "has_step": step_path is not None,
             "has_stl": stl_path is not None,
             "infill_fraction": float(infill_fraction) if resolved_process == "fdm_3d_print" else None,
+            "include_estimates": bool(include_estimates),
+            "has_mating_parts": mating_parts is not None,
+            "mating_part_count": len(mating_parts) if isinstance(mating_parts, (list, tuple)) else None,
+            "has_load_case": load_case is not None,
+            "cost_quantity": int(cost_quantity),
         },
         "geometry": geometry,
         "material": material,
