@@ -1,0 +1,479 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-design-studio:schema:cloud-contract:v1.2",
+  "title": "AI Design Studio Cloud Contract v1.2（Phase 5 第三棒增补：端到端集成 + 审计与可观测契约）",
+  "description": "Phase 5 第三棒的纯契约增补 Schema（JSON Schema Draft 2020-12 风格，全层级 additionalProperties:false）。只描述结构：所有对象都是信封 {schema_version:'cloud-contract.v1.2', kind, payload}，kind ∈ {trace_context, metric_sample, observability_audit_event, service_call_result}，分别绑定 $defs 中的 TraceContext / MetricSample / ObservabilityAuditEvent / ServiceCallResult。v1（cloud_contract.v1.schema.json）与 v1.1（cloud_contract.v1_1.schema.json）文件保持零改动、向后兼容。结构层查不了的语义规则由 ais/cloud/observability.py 与 ais/cloud/service_contract.py 强制执行（见 $comment）。本 Schema 只是纯本地契约草案：零外部服务、零域名、零付款、零真实密钥。",
+  "$comment": "结构层查不了、必须由 ais/cloud/observability.py 与 ais/cloud/service_contract.py 强制执行的规则：1) trace_id/span_id/parent_span_id 不得全零、parent_span_id ≠ span_id、traceparent 仅接受 version 00 且必须小写十六进制；2) trace 绑定租户不得跨租户续接/污染（TraceContext.assert_tenant / assert_trace_continuation，服务层 CROSS_TENANT_DENIED + TRACE_TENANT_MISMATCH）；3) MetricSample.name 必须在 METRICS_CATALOG 登记，labels 键只能是该指标 allowed_labels 的子集，高基数标签（user_id/job_id/request_id/trace_id/raw_prompt 等）与未授权标签一律拒绝（METRIC_HIGH_CARDINALITY_LABEL / METRIC_LABEL_NOT_ALLOWED），counter/histogram ≥ 0、ratio ∈ [0,1]；4) ObservabilityAuditEvent.details 键必须匹配 ^[a-z][a-z0-9_]{0,31}$、最多 16 项、仅字符串/数值，拒收凭据类字段名（password/token/secret/api_key 等）与明文密钥/令牌（sk-/AIza/ghp_/AKIA/Bearer/JWT/PEM/ais_ 完整 Key/password=...），entry_hash 为 SHA-256 哈希链；5) ServiceCallResult ok=true ⇔ code=OK，http_status 与 code 唯一对应（OK=200、CROSS_TENANT_DENIED/PERMISSION_DENIED=403、QUOTA_EXCEEDED=429、IDEMPOTENCY_CONFLICT/STATE_CONFLICT/ALREADY_REVERSED/LEDGER_REJECTED=409、NOT_FOUND=404、REASON_REQUIRED/INVALID_ARGUMENT=400），audit_event_ids 非空且指向真实落盘的审计事件；6) 全体调用零外部服务、零网络、零 DB。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "kind",
+    "payload"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "cloud-contract.v1.2"
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "trace_context",
+        "metric_sample",
+        "observability_audit_event",
+        "service_call_result"
+      ]
+    },
+    "payload": {
+      "type": "object"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "trace_context"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/TraceContext"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "metric_sample"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/MetricSample"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "observability_audit_event"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ObservabilityAuditEvent"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "service_call_result"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ServiceCallResult"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "Id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+      "description": "安全标识符（型号与 models.ID_PATTERN 一致）"
+    },
+    "Timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?(?:Z|[+-]\\d{2}:\\d{2})$",
+      "description": "ISO-8601 时间戳（UTC Z 或带时区偏移）"
+    },
+    "ErrorCode": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{0,63}$",
+      "description": "稳定机器码（大写蛇形）"
+    },
+    "HexTraceId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$",
+      "description": "W3C trace-id：32 位小写十六进制（语义层禁止全零）"
+    },
+    "HexSpanId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$",
+      "description": "W3C span-id / parent-id：16 位小写十六进制（语义层禁止全零）"
+    },
+    "TraceFlags": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{2}$",
+      "description": "W3C trace-flags：2 位小写十六进制（最低位为 sampled）"
+    },
+    "Traceparent": {
+      "type": "string",
+      "pattern": "^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$",
+      "description": "W3C traceparent 头（仅 version 00）"
+    },
+    "TraceContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "trace_id",
+        "span_id",
+        "tenant_id",
+        "request_id",
+        "flags",
+        "version",
+        "traceparent"
+      ],
+      "properties": {
+        "trace_id": {
+          "$ref": "#/$defs/HexTraceId"
+        },
+        "span_id": {
+          "$ref": "#/$defs/HexSpanId"
+        },
+        "parent_span_id": {
+          "$ref": "#/$defs/HexSpanId"
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "request_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "flags": {
+          "$ref": "#/$defs/TraceFlags"
+        },
+        "version": {
+          "const": "00"
+        },
+        "traceparent": {
+          "$ref": "#/$defs/Traceparent"
+        }
+      },
+      "description": "租户绑定的 trace 上下文；parent_span_id 可选（语义层：不得全零、不得等于 span_id；跨租户续接一律拒绝）"
+    },
+    "MetricSample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "kind",
+        "unit",
+        "value",
+        "timestamp",
+        "labels"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "enum": [
+            "ais_cloud_service_requests_total",
+            "ais_cloud_auth_decisions_total",
+            "ais_cloud_quota_operations_total",
+            "ais_cloud_jobs_submitted_total",
+            "ais_cloud_jobs_completed_total",
+            "ais_cloud_jobs_dead_lettered_total",
+            "ais_cloud_queue_cancel_total",
+            "ais_cloud_job_execution_seconds",
+            "ais_cloud_quota_used_units",
+            "ais_cloud_quota_utilization_ratio",
+            "ais_cloud_audit_events_total",
+            "ais_cloud_ledger_invariant_violations"
+          ]
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "counter",
+            "gauge",
+            "histogram"
+          ]
+        },
+        "unit": {
+          "type": "string",
+          "enum": [
+            "1",
+            "s",
+            "ratio",
+            "units"
+          ]
+        },
+        "value": {
+          "type": "number"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "labels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$",
+            "maxLength": 64
+          }
+        }
+      },
+      "description": "一条不可变指标样本；labels 键必须是 METRICS_CATALOG 对应指标的 allowed_labels 子集（语义层拒绝高基数标签 user_id/job_id/request_id/trace_id/raw_prompt 等与未授权标签；counter/histogram 值 ≥ 0，ratio ∈ [0,1]）"
+    },
+    "ObservabilityAuditEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event_id",
+        "sequence",
+        "tenant_id",
+        "trace_id",
+        "span_id",
+        "actor_id",
+        "action",
+        "decision",
+        "reason_code",
+        "occurred_at",
+        "request_id",
+        "resource_type",
+        "resource_id",
+        "details",
+        "entry_hash"
+      ],
+      "properties": {
+        "event_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "trace_id": {
+          "$ref": "#/$defs/HexTraceId"
+        },
+        "span_id": {
+          "$ref": "#/$defs/HexSpanId"
+        },
+        "actor_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "action": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*:[a-z][a-z0-9_]*$"
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "allow",
+            "deny"
+          ]
+        },
+        "reason_code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "occurred_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "request_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "resource_type": {
+          "type": "string",
+          "enum": [
+            "tenant",
+            "project",
+            "job",
+            "artifact",
+            "member",
+            "api_key",
+            "billing",
+            "quota",
+            "auth"
+          ]
+        },
+        "resource_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "details": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 256
+          }
+        },
+        "prev_event_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "entry_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "description": "不可变结构化审计事件（append-only 哈希链）；details 键只允许小写蛇形（语义层校验，且拒收凭据类键名与明文密钥/令牌）"
+    },
+    "ServiceCallResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ok",
+        "code",
+        "http_status",
+        "operation",
+        "tenant_id",
+        "trace_id",
+        "span_id",
+        "reason_code",
+        "message",
+        "replayed",
+        "audit_event_ids"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "code": {
+          "type": "string",
+          "enum": [
+            "OK",
+            "CROSS_TENANT_DENIED",
+            "PERMISSION_DENIED",
+            "QUOTA_EXCEEDED",
+            "IDEMPOTENCY_CONFLICT",
+            "NOT_FOUND",
+            "STATE_CONFLICT",
+            "ALREADY_REVERSED",
+            "REASON_REQUIRED",
+            "INVALID_ARGUMENT",
+            "LEDGER_REJECTED"
+          ]
+        },
+        "http_status": {
+          "type": "integer",
+          "enum": [
+            200,
+            400,
+            403,
+            404,
+            409,
+            429
+          ]
+        },
+        "operation": {
+          "type": "string",
+          "enum": [
+            "submit_job",
+            "lease_job",
+            "start_job",
+            "complete_job",
+            "fail_job",
+            "cancel_job",
+            "confirm_cancel_job",
+            "reverse_settlement"
+          ]
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "trace_id": {
+          "$ref": "#/$defs/HexTraceId"
+        },
+        "span_id": {
+          "$ref": "#/$defs/HexSpanId"
+        },
+        "reason_code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "replayed": {
+          "type": "boolean"
+        },
+        "job_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "job_status": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "leased",
+            "running",
+            "succeeded",
+            "failed",
+            "canceled",
+            "timed_out"
+          ]
+        },
+        "reserve_entry_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "settle_entry_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "release_entry_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "reverse_entry_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "dlq_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "queue_code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "ledger_code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "cancel_outcome": {
+          "type": "string",
+          "enum": [
+            "canceled",
+            "cancel_requested",
+            "conflict"
+          ]
+        },
+        "retry_delay_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "audit_event_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          }
+        }
+      },
+      "description": "CloudServiceContract 一次编排调用的统一结果（ok=true ⇔ code=OK；http_status 由 code 唯一决定，语义层复核）"
+    }
+  }
+}

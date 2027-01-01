@@ -1763,6 +1763,7 @@ DISALLOWED_TOP_IMPORTS = {
 
 def test_cloud_package_new_modules_stdlib_only_and_no_server_references():
     py_files = sorted(CLOUD_PKG.glob("*.py"))
+    # 第三棒增补 observability.py 与 service_contract.py（仅文件名集合断言更新，其余不动）
     assert {p.name for p in py_files} == {
         "__init__.py",
         "models.py",
@@ -1770,6 +1771,8 @@ def test_cloud_package_new_modules_stdlib_only_and_no_server_references():
         "metering.py",
         "ledger.py",
         "queue_contract.py",
+        "observability.py",
+        "service_contract.py",
     }
     for path in py_files:
         src = path.read_text(encoding="utf-8")
