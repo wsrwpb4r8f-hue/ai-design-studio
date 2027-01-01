@@ -47,6 +47,7 @@ from ais import __version__
 from ais.api_bridge import build_bridge_router
 from ais.api_drawing import DrawingSessionStore, build_drawing_router
 from ais.api_engineering import build_engineering_router
+from ais.api_export import build_export_router
 from ais.api_phase3 import build_phase3_router
 from ais.api_variants import VariantManager, build_variants_router
 from ais.config import Settings, load_settings
@@ -218,6 +219,8 @@ def create_app(
     app.include_router(build_phase3_router())
     # Phase 4 第一棒: SolidWorks / AutoCAD bridge (probe + dry-run plan; execute fail-closed)
     app.include_router(build_bridge_router())
+    # 选项 B 第二棒: GLB (glTF 2.0 binary) export
+    app.include_router(build_export_router())
 
     def make_orchestrator() -> SingleAgentOrchestrator:
         return SingleAgentOrchestrator(
