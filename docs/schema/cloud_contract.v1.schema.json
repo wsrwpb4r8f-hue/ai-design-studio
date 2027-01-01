@@ -1,0 +1,521 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-design-studio:schema:cloud-contract:v1",
+  "title": "AI Design Studio Cloud Contract v1（Phase 5 蓝图纯契约草案）",
+  "description": "Phase 5 第一棒（多用户云端架构蓝图）的纯契约 / 数据模型草案 Schema（JSON Schema Draft 2020-12 风格，全层级 additionalProperties: false）。本文件只描述结构：所有对象都是「信封」{schema_version:'cloud-contract.v1', kind, payload}，kind 决定 payload 对应 $defs 中的哪个定义（Tenant / Principal / ApiKey / QuotaPlan / QuotaLedgerEntry / CloudJob / AuthDecision / QuotaDecision / QuotaErrorEnvelope / AuditEvent）。结构层查不了的语义规则由 ais/cloud/models.py、rbac.py、metering.py 的纯函数与大写机器码强制执行（例如 ALLOWED_JOB_TRANSITIONS 状态机、跨租户 CROSS_TENANT_DENIED、幂等重放、80% 软告警与 429 QUOTA_EXCEEDED、不允许负余额、result_ref 必须位于 tenants/{tenant_id}/projects/{project_id}/ 前缀之下）。本 Schema 只是蓝图草案：不代表已上线任何云服务，不涉及任何真实域名、账号、付款或密钥。",
+  "$comment": "结构层查不了、必须由 ais/cloud 的纯函数校验的规则：1) 跨租户一律 CROSS_TENANT_DENIED（authorize / assert_same_tenant）；2) CloudJob 状态转换只能走 ALLOWED_JOB_TRANSITIONS（queued -> leased -> running -> succeeded|failed|canceled|timed_out；leased 可回收回 queued；终态不可再转换）；3) queued->leased 时 attempts 递增且不得超过 max_attempts；4) 进入 leased/running 须有 lease_owner，进入 failed/timed_out 须有 error_code，succeeded 不得带 error_code；5) result_ref 必须位于 tenants/{tenant_id}/projects/{project_id}/ 之下；6) 配额 used + requested 超过上限严格拒绝（429 QUOTA_EXCEEDED），余额永不为负；7) 同一 idempotency_key 重放不重扣（IDEMPOTENCY_REPLAY），同 key 不同维度/金额拒绝 IDEMPOTENCY_CONFLICT（409）；8) overage_billing 永远为 false（绝不默认超额扣费）；9) service_agent 主体必须显式声明 scopes 且 role 与 kind 一致；10) revoked=true 的 ApiKey 必须记录 revoked_at。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "kind", "payload"],
+  "properties": {
+    "schema_version": {
+      "const": "cloud-contract.v1",
+      "description": "契约版本号，本文件固定为 cloud-contract.v1。"
+    },
+    "kind": {
+      "enum": [
+        "tenant",
+        "principal",
+        "api_key",
+        "quota_plan",
+        "quota_ledger_entry",
+        "cloud_job",
+        "auth_decision",
+        "quota_decision",
+        "quota_error_envelope",
+        "audit_event"
+      ],
+      "description": "文档类型；决定 payload 对应的 $defs 定义。"
+    },
+    "payload": {
+      "type": "object",
+      "description": "具体契约对象，由 allOf 的 if/then 按 kind 绑定到 $defs。"
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"kind": {"const": "tenant"}}, "required": ["kind"]},
+      "then": {"properties": {"payload": {"$ref": "#/$defs/Tenant"}}}
+    },
+    {
+      "if": {"properties": {"kind": {"const": "principal"}}, "required": ["kind"]},
+      "then": {"properties": {"payload": {"$ref": "#/$defs/Principal"}}}
+    },
+    {
+      "if": {"properties": {"kind": {"const": "api_key"}}, "required": ["kind"]},
+      "then": {"properties": {"payload": {"$ref": "#/$defs/ApiKey"}}}
+    },
+    {
+      "if": {"properties": {"kind": {"const": "quota_plan"}}, "required": ["kind"]},
+      "then": {"properties": {"payload": {"$ref": "#/$defs/QuotaPlan"}}}
+    },
+    {
+      "if": {"properties": {"kind": {"const": "quota_ledger_entry"}}, "required": ["kind"]},
+      "then": {"properties": {"payload": {"$ref": "#/$defs/QuotaLedgerEntry"}}}
+    },
+    {
+      "if": {"properties": {"kind": {"const": "cloud_job"}}, "required": ["kind"]},
+      "then": {"properties": {"payload": {"$ref": "#/$defs/CloudJob"}}}
+    },
+    {
+      "if": {"properties": {"kind": {"const": "auth_decision"}}, "required": ["kind"]},
+      "then": {"properties": {"payload": {"$ref": "#/$defs/AuthDecision"}}}
+    },
+    {
+      "if": {"properties": {"kind": {"const": "quota_decision"}}, "required": ["kind"]},
+      "then": {"properties": {"payload": {"$ref": "#/$defs/QuotaDecision"}}}
+    },
+    {
+      "if": {"properties": {"kind": {"const": "quota_error_envelope"}}, "required": ["kind"]},
+      "then": {"properties": {"payload": {"$ref": "#/$defs/QuotaErrorEnvelope"}}}
+    },
+    {
+      "if": {"properties": {"kind": {"const": "audit_event"}}, "required": ["kind"]},
+      "then": {"properties": {"payload": {"$ref": "#/$defs/AuditEvent"}}}
+    }
+  ],
+  "$defs": {
+    "Id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63,
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+      "description": "安全标识符：小写字母/数字开头，仅小写字母、数字、下划线、连字符，1–63 字符；不含斜杠/点/空白，杜绝对象存储前缀穿越。"
+    },
+    "IdempotencyKey": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]{1,128}$",
+      "description": "幂等键：1–128 个非控制字符（禁换行与控制字符）。"
+    },
+    "Timestamp": {
+      "type": "string",
+      "minLength": 10,
+      "description": "ISO-8601 UTC 时间字符串（如 2027-01-01T09:00:00Z）。"
+    },
+    "Tenant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tenant_id", "name", "plan_tier", "status"],
+      "properties": {
+        "tenant_id": {"$ref": "#/$defs/Id"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 120},
+        "plan_tier": {"enum": ["free", "pro", "team", "enterprise"]},
+        "status": {"enum": ["active", "suspended", "deleted"]},
+        "created_at": {"$ref": "#/$defs/Timestamp"}
+      },
+      "description": "租户（隔离边界的所有者）。"
+    },
+    "Principal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["principal_id", "tenant_id", "role", "kind", "revoked"],
+      "properties": {
+        "principal_id": {"$ref": "#/$defs/Id"},
+        "tenant_id": {"$ref": "#/$defs/Id"},
+        "role": {"enum": ["owner", "admin", "editor", "viewer", "service_agent"]},
+        "kind": {"enum": ["user", "service_agent"]},
+        "project_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/Id"},
+          "description": "项目级 ACL 白名单；缺省表示租户内全项目，空数组表示没有任何项目权限（fail-closed）。"
+        },
+        "scopes": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "tenant:read",
+              "tenant:manage",
+              "member:invite",
+              "member:manage",
+              "project:create",
+              "project:read",
+              "project:write",
+              "project:delete",
+              "job:submit",
+              "job:read",
+              "job:cancel",
+              "artifact:read",
+              "artifact:export",
+              "apikey:manage",
+              "audit:read",
+              "billing:read",
+              "billing:manage"
+            ]
+          },
+          "description": "API Key 作用域交集；给出时动作必须落在其中。service_agent 必填。"
+        },
+        "revoked": {"type": "boolean"},
+        "api_key_id": {"$ref": "#/$defs/Id"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"role": {"const": "service_agent"}}, "required": ["role"]},
+          "then": {
+            "properties": {"kind": {"const": "service_agent"}},
+            "required": ["scopes"]
+          }
+        },
+        {
+          "if": {"properties": {"kind": {"const": "service_agent"}}, "required": ["kind"]},
+          "then": {"properties": {"role": {"const": "service_agent"}}}
+        }
+      ],
+      "description": "调用主体（用户或服务代理）；吊销、作用域、项目级 ACL 均在授权层 fail-closed 执行。"
+    },
+    "ApiKey": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key_id", "tenant_id", "principal_id", "scopes", "revoked", "key_prefix"],
+      "properties": {
+        "key_id": {"$ref": "#/$defs/Id"},
+        "tenant_id": {"$ref": "#/$defs/Id"},
+        "principal_id": {"$ref": "#/$defs/Id"},
+        "scopes": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "tenant:read",
+              "tenant:manage",
+              "member:invite",
+              "member:manage",
+              "project:create",
+              "project:read",
+              "project:write",
+              "project:delete",
+              "job:submit",
+              "job:read",
+              "job:cancel",
+              "artifact:read",
+              "artifact:export",
+              "apikey:manage",
+              "audit:read",
+              "billing:read",
+              "billing:manage"
+            ]
+          }
+        },
+        "revoked": {"type": "boolean"},
+        "key_prefix": {"type": "string", "pattern": "^ais_[a-z0-9]{0,8}$"},
+        "created_at": {"$ref": "#/$defs/Timestamp"},
+        "revoked_at": {"$ref": "#/$defs/Timestamp"}
+      },
+      "if": {"properties": {"revoked": {"const": true}}, "required": ["revoked"]},
+      "then": {"required": ["revoked_at"]},
+      "description": "API Key 元数据（绝不含明文密钥；服务端只存哈希与不可逆前缀 key_prefix）。"
+    },
+    "QuotaPlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tier", "limits", "description"],
+      "properties": {
+        "tier": {"enum": ["free", "pro", "team", "enterprise"]},
+        "description": {"type": "string"},
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "sandbox_cpu_seconds",
+            "model_tokens",
+            "storage_gb_month",
+            "concurrent_jobs",
+            "exports"
+          ],
+          "properties": {
+            "sandbox_cpu_seconds": {"type": "number", "exclusiveMinimum": 0},
+            "model_tokens": {"type": "number", "exclusiveMinimum": 0},
+            "storage_gb_month": {"type": "number", "exclusiveMinimum": 0},
+            "concurrent_jobs": {"type": "number", "exclusiveMinimum": 0},
+            "exports": {"type": "number", "exclusiveMinimum": 0}
+          }
+        }
+      },
+      "description": "四档配额套餐草案（Free/Pro/Team/Enterprise）；缺任何维度即非法（缺省不得视为无限）。"
+    },
+    "QuotaLedgerEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "entry_id",
+        "tenant_id",
+        "plan_tier",
+        "dimension",
+        "amount",
+        "used_before",
+        "used_after",
+        "outcome",
+        "code",
+        "idempotency_key"
+      ],
+      "properties": {
+        "entry_id": {"$ref": "#/$defs/Id"},
+        "tenant_id": {"$ref": "#/$defs/Id"},
+        "plan_tier": {"enum": ["free", "pro", "team", "enterprise"]},
+        "dimension": {
+          "enum": [
+            "sandbox_cpu_seconds",
+            "model_tokens",
+            "storage_gb_month",
+            "concurrent_jobs",
+            "exports"
+          ]
+        },
+        "amount": {"type": "number", "exclusiveMinimum": 0},
+        "used_before": {"type": "number", "minimum": 0},
+        "used_after": {"type": "number", "minimum": 0},
+        "outcome": {"enum": ["reserved", "rejected"]},
+        "code": {"enum": ["OK", "QUOTA_EXCEEDED"]},
+        "idempotency_key": {"$ref": "#/$defs/IdempotencyKey"},
+        "created_at": {"$ref": "#/$defs/Timestamp"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"outcome": {"const": "reserved"}}, "required": ["outcome"]},
+          "then": {"properties": {"code": {"const": "OK"}}}
+        },
+        {
+          "if": {"properties": {"outcome": {"const": "rejected"}}, "required": ["outcome"]},
+          "then": {"properties": {"code": {"const": "QUOTA_EXCEEDED"}}}
+        }
+      ],
+      "description": "配额账本条目：reserved 时 used_after == used_before + amount；rejected 时 used_after == used_before（余额不变）；永不为负。"
+    },
+    "CloudJob": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "job_id",
+        "tenant_id",
+        "project_id",
+        "submitted_by",
+        "idempotency_key",
+        "status",
+        "attempts",
+        "max_attempts"
+      ],
+      "properties": {
+        "job_id": {"$ref": "#/$defs/Id"},
+        "tenant_id": {"$ref": "#/$defs/Id"},
+        "project_id": {"$ref": "#/$defs/Id"},
+        "submitted_by": {"$ref": "#/$defs/Id"},
+        "idempotency_key": {"$ref": "#/$defs/IdempotencyKey"},
+        "status": {
+          "enum": ["queued", "leased", "running", "succeeded", "failed", "canceled", "timed_out"]
+        },
+        "attempts": {"type": "integer", "minimum": 0},
+        "max_attempts": {"type": "integer", "minimum": 1},
+        "lease_owner": {"$ref": "#/$defs/Id"},
+        "error_code": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{0,63}$"},
+        "result_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^tenants/[a-z0-9][a-z0-9_-]{0,62}/projects/[a-z0-9][a-z0-9_-]{0,62}/.+$",
+          "description": "对象存储结果引用，必须位于本租户本项目强制前缀 tenants/{tenant_id}/projects/{project_id}/ 之下。"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {"status": {"enum": ["leased", "running"]}},
+            "required": ["status"]
+          },
+          "then": {"required": ["lease_owner"]}
+        },
+        {
+          "if": {
+            "properties": {"status": {"enum": ["failed", "timed_out"]}},
+            "required": ["status"]
+          },
+          "then": {"required": ["error_code"]}
+        }
+      ],
+      "description": "异步建模任务。状态机合法转换表见 ais/cloud/models.py ALLOWED_JOB_TRANSITIONS：queued -> leased | canceled | timed_out；leased -> running | queued | canceled | timed_out；running -> succeeded | failed | canceled | timed_out；终态不可再转换。"
+    },
+    "AuthDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "allowed",
+        "code",
+        "reason",
+        "principal_id",
+        "tenant_id",
+        "action",
+        "resource_tenant_id",
+        "role",
+        "http_status",
+        "matched_rule"
+      ],
+      "properties": {
+        "allowed": {"type": "boolean"},
+        "code": {
+          "enum": [
+            "ALLOWED",
+            "CROSS_TENANT_DENIED",
+            "PRINCIPAL_REVOKED",
+            "SCOPE_DENIED",
+            "ROLE_DENIED",
+            "PROJECT_ACL_DENIED",
+            "PROJECT_ID_REQUIRED",
+            "UNKNOWN_ACTION",
+            "INVALID_PRINCIPAL",
+            "RESOURCE_TENANT_REQUIRED",
+            "INVALID_RESOURCE"
+          ]
+        },
+        "reason": {"type": "string"},
+        "principal_id": {"type": "string"},
+        "tenant_id": {"type": "string"},
+        "action": {"type": "string"},
+        "resource_tenant_id": {"type": "string"},
+        "resource_project_id": {"$ref": "#/$defs/Id"},
+        "role": {"type": "string"},
+        "http_status": {"enum": [200, 403]},
+        "matched_rule": {"type": "string"}
+      },
+      "description": "authorize() 的授权决策（严格默认拒绝 / fail-closed）。"
+    },
+    "QuotaDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "allowed",
+        "code",
+        "http_status",
+        "tenant_id",
+        "dimension",
+        "requested",
+        "used_before",
+        "used_after",
+        "limit",
+        "remaining",
+        "utilization",
+        "soft_warning",
+        "hard_limit_reached",
+        "overage_billing",
+        "replayed",
+        "idempotency_key",
+        "message"
+      ],
+      "properties": {
+        "allowed": {"type": "boolean"},
+        "code": {
+          "enum": ["OK", "QUOTA_EXCEEDED", "IDEMPOTENCY_REPLAY", "IDEMPOTENCY_CONFLICT"]
+        },
+        "http_status": {"enum": [200, 409, 429]},
+        "tenant_id": {"$ref": "#/$defs/Id"},
+        "dimension": {
+          "enum": [
+            "sandbox_cpu_seconds",
+            "model_tokens",
+            "storage_gb_month",
+            "concurrent_jobs",
+            "exports"
+          ]
+        },
+        "requested": {"type": "number", "exclusiveMinimum": 0},
+        "used_before": {"type": "number", "minimum": 0},
+        "used_after": {"type": "number", "minimum": 0},
+        "limit": {"type": "number", "exclusiveMinimum": 0},
+        "remaining": {"type": "number", "minimum": 0},
+        "utilization": {"type": "number", "minimum": 0, "maximum": 1},
+        "soft_warning": {"type": "boolean"},
+        "hard_limit_reached": {"type": "boolean"},
+        "overage_billing": {"const": false},
+        "replayed": {"type": "boolean"},
+        "idempotency_key": {"$ref": "#/$defs/IdempotencyKey"},
+        "message": {"type": "string"},
+        "warning_code": {"const": "QUOTA_SOFT_WARNING_80"},
+        "ledger_entry": {"$ref": "#/$defs/QuotaLedgerEntry"}
+      },
+      "description": "check_and_reserve_quota() 的决策。80% 软告警（soft_warning + warning_code）；100% 硬拒 429 QUOTA_EXCEEDED；overage_billing 永远 false。"
+    },
+    "QuotaErrorEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "http_status",
+            "message",
+            "tenant_id",
+            "dimension",
+            "requested",
+            "remaining",
+            "limit",
+            "idempotency_key"
+          ],
+          "properties": {
+            "code": {"enum": ["QUOTA_EXCEEDED", "IDEMPOTENCY_CONFLICT"]},
+            "http_status": {"enum": [409, 429]},
+            "message": {"type": "string"},
+            "tenant_id": {"$ref": "#/$defs/Id"},
+            "dimension": {
+              "enum": [
+                "sandbox_cpu_seconds",
+                "model_tokens",
+                "storage_gb_month",
+                "concurrent_jobs",
+                "exports"
+              ]
+            },
+            "requested": {"type": "number", "exclusiveMinimum": 0},
+            "remaining": {"type": "number", "minimum": 0},
+            "limit": {"type": "number", "exclusiveMinimum": 0},
+            "idempotency_key": {"$ref": "#/$defs/IdempotencyKey"}
+          }
+        }
+      },
+      "description": "配额拒绝时的 HTTP 错误信封（429 QUOTA_EXCEEDED / 409 IDEMPOTENCY_CONFLICT）。"
+    },
+    "AuditEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event_id",
+        "tenant_id",
+        "actor_principal_id",
+        "action",
+        "resource_type",
+        "resource_id",
+        "decision",
+        "reason_code",
+        "occurred_at"
+      ],
+      "properties": {
+        "event_id": {"$ref": "#/$defs/Id"},
+        "tenant_id": {"$ref": "#/$defs/Id"},
+        "actor_principal_id": {"$ref": "#/$defs/Id"},
+        "action": {"type": "string", "pattern": "^[a-z][a-z0-9_]*:[a-z][a-z0-9_]*$"},
+        "resource_type": {
+          "enum": [
+            "tenant",
+            "project",
+            "job",
+            "artifact",
+            "member",
+            "api_key",
+            "billing",
+            "quota",
+            "auth"
+          ]
+        },
+        "resource_id": {"$ref": "#/$defs/Id"},
+        "decision": {"enum": ["allow", "deny"]},
+        "reason_code": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{0,63}$"},
+        "occurred_at": {"$ref": "#/$defs/Timestamp"},
+        "request_id": {"$ref": "#/$defs/Id"}
+      },
+      "description": "审计日志条目：谁 / 何时 / 何租户 / 何资源 / 何动作 / 允许或拒绝。"
+    }
+  }
+}
