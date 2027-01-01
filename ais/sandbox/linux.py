@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import json
 import os
-import resource
 import shutil
 import signal
 import subprocess
@@ -29,6 +28,11 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+try:  # POSIX-only module; guarded so this file never breaks a Windows import
+    import resource
+except ImportError:  # pragma: no cover - exercised on Windows only
+    resource = None  # type: ignore[assignment]
 
 from ais.engines.base import (
     EXEC_CPU_LIMIT,
@@ -133,6 +137,18 @@ class LinuxSandboxBackend(SandboxBackend):
     def run(self, script: str, params: dict[str, Any], artifact_dir: str | None = None) -> SandboxResult:
         c = self.config
         t0 = time.perf_counter()
+
+        if resource is None:  # pragma: no cover - Windows-only guard (fail closed)
+            return SandboxResult(
+                ok=False,
+                error_code=EXEC_CRASH,
+                message=(
+                    f"LinuxSandboxBackend requires POSIX resource limits (platform {sys.platform!r}); "
+                    "use ais.sandbox.get_sandbox_backend() for platform dispatch"
+                ),
+                sandbox_mode=self.mode,
+                duration_s=time.perf_counter() - t0,
+            )
 
         # L0 static check in host process (never executes the script).
         try:

@@ -2,8 +2,8 @@
 
 Sandbox 4 elements (docs/ARCHITECTURE.md §5.0):
   S1 isolation     — dedicated child process per run (Linux: subprocess + new
-                     session + ``-I`` isolated mode; Windows: AppContainer +
-                     Job Object — skeleton only, pending CI Windows runner)
+                     session + ``-I`` isolated mode; Windows: subprocess + ``-I``
+                     isolated mode + Job Object, see ``windows.py``)
   S2 network deny  — default deny; audit hook refuses every socket/DNS event
   S3 workdir-only  — only the per-run ``tempfile.mkdtemp()`` workdir is writable
   S4 resource caps — memory / CPU / file size / wall clock (+ NOFILE, NPROC)
@@ -62,12 +62,17 @@ class SandboxConfig:
             workdir_root=e.get("AIS_TMPDIR") or None,
         )
 
-    def child_env(self, workdir: str) -> dict[str, str]:
+    def child_env(self, workdir: str, platform: str | None = None) -> dict[str, str]:
         """Minimal environment for the sandbox child — NEVER includes API keys or parent env.
 
         Only a fixed allow-list of variables is passed; HOME/TMPDIR/TMP/TEMP all
         point at the task workdir so no library can write to the real home.
+        POSIX (default) and Windows get separate allow-lists; ``platform`` is
+        only overridden by unit tests.
         """
+        plat = platform or sys.platform
+        if plat.startswith("win"):
+            return self._windows_child_env(workdir)
         env = {
             "PATH": "/usr/local/bin:/usr/bin:/bin",
             "HOME": workdir,
@@ -86,6 +91,48 @@ class SandboxConfig:
             "AIS_SANDBOX": "1",
         }
         return env
+
+    def _windows_child_env(self, workdir: str) -> dict[str, str]:
+        """Minimal allow-listed environment for a Windows sandbox child.
+
+        No parent variables are copied except the two fixed OS root paths
+        (SystemRoot / SystemDrive), which hold no user data. Every writable
+        location a library might reach for (HOME, USERPROFILE, APPDATA,
+        LOCALAPPDATA, TMP, TEMP, TMPDIR) points at the task workdir.
+        """
+        py = self.python_executable or sys.executable
+        py_dir = os.path.dirname(os.path.abspath(py))
+        sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
+        sysdrive = os.environ.get("SystemDrive") or sysroot[:2] or "C:"
+        path_entries = [
+            py_dir,
+            os.path.join(py_dir, "Scripts"),
+            os.path.join(sysroot, "System32"),
+            sysroot,
+        ]
+        return {
+            "PATH": ";".join(dict.fromkeys(path_entries)),
+            "SystemRoot": sysroot,
+            "SystemDrive": sysdrive,
+            "HOME": workdir,
+            "USERPROFILE": workdir,
+            "APPDATA": workdir,
+            "LOCALAPPDATA": workdir,
+            "TMPDIR": workdir,
+            "TMP": workdir,
+            "TEMP": workdir,
+            "LANG": "C.UTF-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONHASHSEED": "0",
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "utf-8",
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "NUMEXPR_NUM_THREADS": "1",
+            "AIS_SANDBOX": "1",
+        }
 
     def describe(self) -> dict[str, Any]:
         return {

@@ -168,9 +168,9 @@ class Build123dAdapter:
         """Execute the script in the sandbox and export STEP + STL into ``workdir``."""
         if not ENGINE_AVAILABLE:
             return BuildResult(ok=False, error_code=ENGINE_UNAVAILABLE, message="build123d is not installed")
-        from ais.sandbox.linux import LinuxSandboxBackend
+        from ais.sandbox import get_sandbox_backend
 
-        backend = LinuxSandboxBackend(self.sandbox_config)
+        backend = get_sandbox_backend(self.sandbox_config)
         sres = backend.run(script, params, artifact_dir=workdir)
         return BuildResult(
             ok=sres.ok,

@@ -104,9 +104,29 @@ READ_ROOTS: list[str] = []
 BLOCKED: list[str] = []
 
 
+def _norm(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path))
+
+
 def _under(path: str, root: str) -> bool:
-    root = root.rstrip("/") or "/"
-    return path == root or path.startswith(root + "/")
+    """True when ``path`` equals ``root`` or is inside it (SEP-aware on Windows)."""
+    p = _norm(path)
+    r = _norm(root)
+    if p == r:
+        return True
+    if not r.endswith(os.sep):
+        r = r + os.sep
+    return p.startswith(r)
+
+
+def _is_devnull(real: str) -> bool:
+    low = real.lower()
+    if low in ("/dev/null", "nul", "\\\\.\\nul", "nul:"):
+        return True
+    try:
+        return _norm(real) == _norm(os.devnull)
+    except Exception:
+        return False
 
 
 def _in_roots(path: str, roots: list[str]) -> bool:
@@ -147,13 +167,13 @@ def _audit_hook(event: str, args) -> None:
         if not real:
             return
         if _is_write(mode, flags):
-            if real == "/dev/null":
+            if _is_devnull(real):
                 return
             if not _under(real, WORKDIR):
                 BLOCKED.append(f"open-write:{real}"[:200])
                 raise PermissionError(f"SANDBOX_FS_BLOCKED: write outside workdir denied: {real}")
         else:
-            if real == "/dev/null":
+            if _is_devnull(real):
                 return
             if not _in_roots(real, READ_ROOTS):
                 BLOCKED.append(f"open-read:{real}"[:200])
@@ -184,10 +204,10 @@ def _safe_open(file, mode="r", *args, **kwargs):
         real = _real(file)
         if real:
             if _is_write(mode, None):
-                if real != "/dev/null" and not _under(real, WORKDIR):
+                if not _is_devnull(real) and not _under(real, WORKDIR):
                     BLOCKED.append(f"open-write:{real}"[:200])
                     raise PermissionError(f"SANDBOX_FS_BLOCKED: write outside workdir denied: {real}")
-            elif real != "/dev/null" and not _in_roots(real, READ_ROOTS):
+            elif not _is_devnull(real) and not _in_roots(real, READ_ROOTS):
                 BLOCKED.append(f"open-read:{real}"[:200])
                 raise PermissionError(f"SANDBOX_FS_BLOCKED: read outside allowed roots denied: {real}")
     return REAL_OPEN(file, mode, *args, **kwargs)
@@ -316,7 +336,11 @@ def main() -> int:
     for p in sys.path:
         if p and os.path.isabs(p):
             roots.append(os.path.realpath(p))
-    for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, "/usr", "/lib", "/lib64", "/etc", "/proc", "/sys", "/dev", "/bin", "/sbin", "/opt"):
+    extra_roots = [sys.prefix, sys.base_prefix, sys.exec_prefix, "/usr", "/lib", "/lib64", "/etc", "/proc", "/sys", "/dev", "/bin", "/sbin", "/opt"]
+    if os.name == "nt":
+        sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
+        extra_roots.extend([sysroot, os.path.join(sysroot, "System32")])
+    for p in extra_roots:
         if p:
             roots.append(os.path.realpath(p))
     READ_ROOTS = list(dict.fromkeys(roots))

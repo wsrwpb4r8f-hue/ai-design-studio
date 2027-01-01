@@ -30,7 +30,6 @@ from ais.sandbox import (
     SandboxConfig,
     StaticCheckError,
     WindowsSandboxBackend,
-    WindowsSandboxPendingError,
     get_backend,
     static_check_script,
 )
@@ -281,17 +280,17 @@ def test_empty_geometry_reported(tmp_path):
     assert not r.ok and r.error_code == GEOMETRY_EMPTY
 
 
-# ---- Windows skeleton ----
-def test_windows_backend_is_honest_skeleton():
+# ---- Windows backend dispatch (full Windows tests: tests/unit/test_windows_sandbox.py) ----
+def test_windows_backend_dispatch_and_description():
     backend = get_backend(platform="win32")
     assert isinstance(backend, WindowsSandboxBackend)
     d = backend.describe()
-    assert d["status"] == "pending_ci_windows_runner"
-    assert "pending" in d["limitations"].lower()
+    assert d["sandbox_mode"] == "subprocess-jobobject+audit-hook"
+    assert d["status"].startswith("implemented")
     assert d["S4_limits"]["job_object_class"] == JOBOBJECT_EXTENDED_LIMIT_INFORMATION_CLASS == 9
-    assert "ACL" in d["S3_fs_write"]["detail"] and "TEMP" in d["S3_fs_write"]["detail"]
-    with pytest.raises(WindowsSandboxPendingError):
-        backend.run("PARAMS={}\ndef build(p): return None\n", {})
+    assert "TEMP" in d["S3_fs_write"]["detail"]
+    assert "audit hook" in d["limitations"].lower()
+    assert get_backend(platform="linux") is not None
 
 
 def test_linux_backend_description_has_four_elements():
