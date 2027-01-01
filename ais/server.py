@@ -46,6 +46,7 @@ from pydantic import BaseModel, Field
 from ais import __version__
 from ais.api_drawing import DrawingSessionStore, build_drawing_router
 from ais.api_engineering import build_engineering_router
+from ais.api_variants import VariantManager, build_variants_router
 from ais.config import Settings, load_settings
 from ais.engines.build123d_adapter import ENGINE_AVAILABLE, ENGINE_VERSION
 from ais.llm.client import LLMClient, LLMConfig
@@ -192,6 +193,7 @@ def create_app(
     app.state.store = store
     app.state.client = client
     app.state.sandbox_config = sb_cfg
+    app.state.variant_manager = VariantManager(Path(settings.data_dir) / "variants", sandbox_config=sb_cfg)
     if drawing_adapter is not None:
         drawing_adapter_instance = drawing_adapter
     else:
@@ -209,6 +211,7 @@ def create_app(
     app.state.drawing_store = DrawingSessionStore()
     app.include_router(build_drawing_router())
     app.include_router(build_engineering_router())
+    app.include_router(build_variants_router())
 
     def make_orchestrator() -> SingleAgentOrchestrator:
         return SingleAgentOrchestrator(
