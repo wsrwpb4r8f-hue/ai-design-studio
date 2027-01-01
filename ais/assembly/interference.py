@@ -26,6 +26,13 @@
     ``status="unavailable"`` 并写明原因（若 STL/网格能给出 AABB，仍记录预筛结果）；
   * 求交或距离计算抛错 → ``status="unavailable"`` 并写明异常。
   * 汇总只在「零干涉且零 unavailable」时给出 ``result="pass"``。
+
+#455 写死口径（UI 与后端报告一致，不改判定行为）：
+  * ``CONTACT_TOLERANCE_MM = 0.05``（mm）：B-rep 最小距离 ≤ 0.05 mm 记为 ``contact``
+    （贴合或容差内微间隙，不是干涉），> 0.05 mm 记为 ``clear``；
+  * ``contact`` 的 ``min_clearance_mm`` 保留接口原始真值，**绝不钳成 0**：例如 40 mm 长
+    基准件平移 +40.03 mm 时报告 ``min_clearance_mm = 0.03``（不是 0、也不是 0.05）；
+    报告 ``tolerances.contact_tolerance_mm`` 同步给出 0.05。
 """
 
 from __future__ import annotations
@@ -39,7 +46,7 @@ from typing import Any, Mapping, Sequence
 # Tolerances / constants (documented in the report)
 # --------------------------------------------------------------------------- #
 OVERLAP_VOLUME_THRESHOLD_MM3 = 1e-3  # > this → real interference
-CONTACT_TOLERANCE_MM = 0.05  # min clearance ≤ this → contact
+CONTACT_TOLERANCE_MM = 0.05  # min clearance ≤ this → contact; raw gap (e.g. 0.03) is reported as-is, never clamped to 0
 AABB_TOLERANCE_MM = CONTACT_TOLERANCE_MM  # AABB candidate when axis gap ≤ this
 ROTATION_ORDER = "Rz @ Ry @ Rx (rotate about global X, then Y, then Z; then translate)"
 

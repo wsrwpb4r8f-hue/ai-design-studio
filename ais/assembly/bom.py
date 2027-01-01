@@ -7,6 +7,11 @@
   * 缺几何 / 未知材料 / 缺材料时该行 ``unit_mass_g=None``、``subtotal_mass_g=None``、
     ``status="incomplete"``，**绝不编 0 g 进总重**；
   * ``total_mass_known_g`` 只累加完整行的已知小计，另单列 ``incomplete_items_count``。
+  * ``total_mass_range_known_g`` 口径（#455 写死）：按各完整行材料密度参考区间
+    min / max 分别累加的**包络极值**（envelope extremes），**非统计置信区间**；
+    ``total_mass_known_g``（typical）用典型密度，故可能不在区间正中。
+    缺数据的 incomplete 行（缺几何 / 未知材料 / 缺 material_id）质量留空（None），
+    绝不编 0 g，也不计入 ``total_mass_known_g`` / ``total_mass_range_known_g``。
   * CSV 以 UTF-8 BOM（``\\ufeff``）开头，Excel 可直接打开（中文不乱码）。
 """
 
@@ -308,6 +313,8 @@ def build_bom(
     bad_rows = [r for r in rows if r["status"] != "ok"]
     total_known = _r(sum(float(r["subtotal_mass_g"]) for r in ok_rows), 4)
     ranges = [r["subtotal_mass_range_g"] for r in ok_rows if r.get("subtotal_mass_range_g")]
+    # #455: envelope extremes — sum of each complete row's density-range min / max,
+    # NOT a statistical confidence interval; typical mass may sit off-center.
     total_range = (
         [_r(sum(float(x[0]) for x in ranges), 4), _r(sum(float(x[1]) for x in ranges), 4)] if ranges else None
     )

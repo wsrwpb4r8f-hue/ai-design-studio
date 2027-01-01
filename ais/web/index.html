@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>AI Design Studio — 本地 CAD 工作台</title>
+  <link rel="icon" href="data:," />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -20,7 +21,16 @@
     </div>
   </header>
 
-  <main class="workbench">
+  <nav class="tabbar" id="tabbar" role="tablist" aria-label="功能面板">
+    <button class="tab-btn active" type="button" role="tab" data-tab="workbench" aria-selected="true">① 建模工作台</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="advisor" aria-selected="false">② 工程顾问</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="compare" aria-selected="false">③ 多方案对比</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="interference" aria-selected="false">④ 装配干涉检查</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="drawing-svg" aria-selected="false">⑤ 二维工程图 SVG</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="bom" aria-selected="false">⑥ BOM 物料清单</button>
+  </nav>
+
+  <main class="workbench tab-page" id="tab-workbench" data-tab-page="workbench">
     <!-- 左栏：项目 / 版本历史 / 下载 -->
     <aside class="panel left">
       <section class="block">
@@ -118,7 +128,176 @@
     </aside>
   </main>
 
+  <!-- ===================== ② 工程顾问（Phase 2 模块 E） ===================== -->
+  <section class="tab-page phase-page hidden" id="tab-advisor" data-tab-page="advisor">
+    <div class="page-head">
+      <h1>工程顾问 <span class="muted small">Phase 2 模块 E · GET /api/v2/engineering/materials · POST /api/v2/engineering/analyze</span></h1>
+      <p class="muted small">真实几何（STEP B-rep / STL 网格）计算体积、表面积、质心、包络与典型质量（含密度参考区间）；FDM / CNC 可制造性检查；未实现项（FEA 应力 / 装配干涉 / 成本估算）诚实标 <span class="badge unavail">unavailable</span>，不编 0、不给假数字。</p>
+    </div>
+    <div class="phase-grid advisor-grid">
+      <aside class="card controls-card">
+        <h2>分析输入</h2>
+        <label class="field"><span>几何来源（已存项目版本）</span><select id="adv-project"></select></label>
+        <label class="field"><span>材料（密度与机械参考库）</span><select id="adv-material"></select></label>
+        <label class="field"><span>工艺 process</span>
+          <select id="adv-process">
+            <option value="auto">auto（按材料典型工艺自动选择）</option>
+            <option value="cnc_milling">cnc_milling（CNC 铣削）</option>
+            <option value="fdm_3d_print">fdm_3d_print（FDM 3D 打印）</option>
+          </select>
+        </label>
+        <label class="field"><span>可选：手动 measurement JSON（没有项目版本时）</span>
+          <textarea id="adv-measurement" rows="3" placeholder='{"volume_mm3": 12000, "bbox_size_mm": [40, 30, 10]}'></textarea>
+        </label>
+        <div class="row gap6 wrap">
+          <button id="adv-run" class="primary" type="button">运行工程分析</button>
+        </div>
+        <div id="adv-status" class="status-line"></div>
+        <div id="adv-material-info" class="material-info"></div>
+      </aside>
+      <div class="result-col">
+        <div id="adv-result" class="result-area"><div class="placeholder muted">选择项目版本与材料后点击「运行工程分析」。</div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== ③ 多方案对比（Phase 2 收口） ===================== -->
+  <section class="tab-page phase-page hidden" id="tab-compare" data-tab-page="compare">
+    <div class="page-head">
+      <h1>多方案对比 <span class="muted small">Phase 2 · GET /api/v2/variants/families · POST /api/v2/variants/compare</span></h1>
+      <p class="muted small">每套方案都真走 build123d 沙箱建模（结构拓扑真不同）；并排展示实测体积 / 重量 / 透明总分 / 权重覆盖率（如 8/11），unavailable 项从分母排除并单列，附 honesty_note。</p>
+    </div>
+    <div class="card controls-card wide">
+      <div class="inline-fields">
+        <label class="field"><span>方案族 family</span><select id="cmp-family"></select></label>
+        <label class="field"><span>目标 goal</span>
+          <select id="cmp-goal">
+            <option value="balanced">balanced · 均衡（几何/质量/工艺性折中）</option>
+            <option value="lightweight">lightweight · 轻量化</option>
+            <option value="cnc_friendly">cnc_friendly · CNC 友好</option>
+            <option value="print_friendly">print_friendly · 打印友好</option>
+          </select>
+        </label>
+        <label class="field"><span>材料</span><select id="cmp-material"></select></label>
+        <label class="field"><span>工艺 process</span>
+          <select id="cmp-process">
+            <option value="">auto（默认，按 goal/材料自动）</option>
+            <option value="cnc_milling">cnc_milling</option>
+            <option value="fdm_3d_print">fdm_3d_print</option>
+          </select>
+        </label>
+      </div>
+      <div class="field"><span>参与对比方案（结构拓扑变体）</span><div id="cmp-variants" class="variant-checks row gap6 wrap"></div></div>
+      <div class="row gap6 wrap">
+        <button id="cmp-run" class="primary" type="button">生成并对比（真实沙箱建模）</button>
+        <span id="cmp-family-summary" class="muted small"></span>
+      </div>
+      <div id="cmp-status" class="status-line"></div>
+    </div>
+    <div id="cmp-result" class="result-area"><div class="placeholder muted">选择方案族与 goal 后点击「生成并对比」。</div></div>
+  </section>
+
+  <!-- ===================== ④ 装配干涉检查（Phase 3） ===================== -->
+  <section class="tab-page phase-page hidden" id="tab-interference" data-tab-page="interference">
+    <div class="page-head">
+      <h1>装配干涉检查 <span class="muted small">Phase 3 · POST /api/v2/assembly/interference</span></h1>
+      <p class="muted small">两级真实干涉检测：AABB 预筛 + OCCT B-rep 布尔求交 / 最小距离。每对零件状态为 <span class="badge fail">interference</span> 穿透 / <span class="badge warn">contact</span> 贴合或 ≤ 0.05 mm 微间隙 / <span class="badge pass">clear</span> 间隙 &gt; 0.05 mm / <span class="badge unavail">unavailable</span> 缺 STEP 或求交失败（诚实报不可判、不计通过）。</p>
+    </div>
+    <div class="card controls-card wide">
+      <div class="row gap6 wrap">
+        <span class="muted small">快速平移 B 件（+X mm，配合 40 mm 长基准件示例）：</span>
+        <button class="tool preset" type="button" data-tx="35">+35（重叠 5 mm）</button>
+        <button class="tool preset" type="button" data-tx="40">+40（贴合 0 mm）</button>
+        <button class="tool preset" type="button" data-tx="40.03">+40.03（接触容差内，真值 0.03 mm）</button>
+        <button class="tool preset" type="button" data-tx="50">+50（间隙 10 mm）</button>
+      </div>
+      <div class="parts-editor" id="itf-parts"></div>
+      <div class="row gap6 wrap">
+        <button id="itf-add-row" class="tool" type="button">+ 添加零件</button>
+        <button id="itf-run" class="primary" type="button">运行干涉检查</button>
+      </div>
+      <div id="itf-status" class="status-line"></div>
+    </div>
+    <div id="itf-result" class="result-area"><div class="placeholder muted">选择零件（已存项目版本或 STEP 路径）+ 平移 / 旋转后点击「运行干涉检查」。</div></div>
+  </section>
+
+  <!-- ===================== ⑤ 自动二维工程图 SVG（Phase 3） ===================== -->
+  <section class="tab-page phase-page hidden" id="tab-drawing-svg" data-tab-page="drawing-svg">
+    <div class="page-head">
+      <h1>自动二维工程图 SVG <span class="muted small">Phase 3 · POST /api/v2/drawing/svg</span></h1>
+      <p class="muted small">真实 OCCT HLRBRep（build123d drawing_view）三视图投影 + 自动尺寸 + 标题栏，页面内联展示真实 SVG；支持第一角 / 第三角、比例、材料、图号与 A4 / A3 / A2 图幅。</p>
+    </div>
+    <div class="card controls-card wide">
+      <div class="inline-fields">
+        <label class="field"><span>几何来源</span>
+          <select id="drw-source">
+            <option value="version">已存项目版本（part.step）</option>
+            <option value="step">STEP 路径（step_path）</option>
+          </select>
+        </label>
+        <label class="field" id="drw-project-field"><span>项目版本</span><select id="drw-project"></select></label>
+        <label class="field hidden" id="drw-step-field"><span>STEP 路径 step_path</span><input id="drw-step" type="text" placeholder="/absolute/path/to/part.step" /></label>
+        <label class="field"><span>零件名 part_name</span><input id="drw-part-name" type="text" placeholder="留空 = part" /></label>
+        <label class="field"><span>材料</span><select id="drw-material"></select></label>
+        <label class="field"><span>投影法 projection</span>
+          <select id="drw-projection">
+            <option value="third">third · 第三角法（ISO-E）</option>
+            <option value="first">first · 第一角法（GB/T）</option>
+          </select>
+        </label>
+        <label class="field"><span>比例 scale</span>
+          <select id="drw-scale">
+            <option value="auto">auto（自动选最合适比例）</option>
+            <option value="2">2:1</option>
+            <option value="1">1:1</option>
+            <option value="0.5">1:2</option>
+            <option value="0.25">1:4</option>
+            <option value="0.2">1:5</option>
+            <option value="0.1">1:10</option>
+          </select>
+        </label>
+        <label class="field"><span>图幅 page</span>
+          <select id="drw-page">
+            <option value="A3">A3（420×297 mm）</option>
+            <option value="A4">A4（297×210 mm）</option>
+            <option value="A2">A2（594×420 mm）</option>
+          </select>
+        </label>
+        <label class="field"><span>图号 drawing_number</span><input id="drw-number" type="text" placeholder="留空 = AIS-3D-0001" /></label>
+      </div>
+      <div class="row gap6 wrap">
+        <label class="check-label"><input id="drw-include-iso" type="checkbox" checked /> 包含等轴测视图 include_iso</label>
+        <button id="drw-run" class="primary" type="button">生成二维工程图 SVG</button>
+        <button id="drw-download" class="tool" type="button" disabled>下载 SVG</button>
+      </div>
+      <div id="drw-status" class="status-line"></div>
+    </div>
+    <div class="drawing-layout">
+      <div class="card sheet-card"><div id="drw-svg-host" class="svg-host"><div class="placeholder muted">生成后在此处内联展示真实 HLRBRep SVG 工程图。</div></div></div>
+      <div id="drw-meta" class="card meta-card"><div class="placeholder muted">元数据（视图边数 / 尺寸 / 标题栏 / 质量）将显示在这里。</div></div>
+    </div>
+  </section>
+
+  <!-- ===================== ⑥ BOM 物料清单（Phase 3） ===================== -->
+  <section class="tab-page phase-page hidden" id="tab-bom" data-tab-page="bom">
+    <div class="page-head">
+      <h1>BOM 物料清单 <span class="muted small">Phase 3 · POST /api/v2/assembly/bom</span></h1>
+      <p class="muted small">同件号 + 同材料 + 同几何的行合并累加数量；单件质量 = 实测体积 × 材料典型参考密度；缺几何 / 未知材料 / 缺材料的行留空不编 0 g，单列 incomplete_items_count 并给出原因。</p>
+    </div>
+    <div class="card controls-card wide">
+      <div class="parts-editor" id="bom-parts"></div>
+      <div class="row gap6 wrap">
+        <button id="bom-add-row" class="tool" type="button">+ 添加零件行</button>
+        <button id="bom-run" class="primary" type="button">生成 BOM</button>
+        <button id="bom-csv" class="tool" type="button" disabled>导出 CSV (UTF-8 BOM)</button>
+      </div>
+      <div id="bom-status" class="status-line"></div>
+    </div>
+    <div id="bom-result" class="result-area"><div class="placeholder muted">填入零件行（已存项目版本或 STEP 路径 + 材料 + 数量）后点击「生成 BOM」。</div></div>
+  </section>
+
   <script src="/static/viewer.js"></script>
   <script src="/static/app.js"></script>
+  <script src="/static/phase_panels.js"></script>
 </body>
 </html>
