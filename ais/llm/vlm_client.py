@@ -94,6 +94,7 @@ __all__ = [
     "GEMINI_RESPONSE_SCHEMA",
     "GEMINI_RESPONSE_SCHEMA_EXPERIMENTAL",
     "GeminiVLMClient",
+    "GeminiVLMProvider",
     "LIVE_VLM_NOT_AUTHORIZED_CODE",
     "LIVE_VLM_PROVIDER_ERROR_CODE",
     "LiveVLMAdapter",
@@ -136,6 +137,7 @@ __all__ = [
     "VLMResult",
     "VLMTransportError",
     "VLMAttemptRecord",
+    "build_gemini_vlm_provider",
     "build_vlm_client",
     "build_vlm_repair_messages",
     "check_vlm_output",
@@ -3756,6 +3758,135 @@ class OpenAICompatVLMClient(_BaseVLMClient):
 
 
 # ---------------------------------------------------------------------------
+# Default Gemini Live provider（仅本地 GEMINI_API_KEY；Key 绝不外泄）
+# ---------------------------------------------------------------------------
+class GeminiVLMProvider:
+    """``LiveVLMAdapter`` 的默认 Gemini provider（由本地 ``GEMINI_API_KEY`` 驱动）。
+
+    * 仅在存在本地 Gemini Key（``GEMINI_API_KEY`` / ``AIS_VLM_API_KEY``）时由
+      ``build_gemini_vlm_provider`` 构造；无 Key 时返回 ``None``，调用方必须 fail-closed。
+    * Key 只保存在底层 ``GeminiVLMClient.config``（``repr`` / ``safe_dict`` 均不含 Key），
+      请求时通过 ``x-goog-api-key`` 头发送；绝不出现在日志、审计 JSON 或返回值中。
+    * 每次调用接收 ``VLMProviderRequest``（v2-v4 系统提示词 + user 文本 + 同图字节），
+      返回 Gemini 原始文本，后续 JSON 解析 / 合同门禁 / 语义门禁 / 唯一 1 轮修复 /
+      审计留痕全部由 ``LiveVLMAdapter`` 负责。
+    """
+
+    provider_name = "gemini"
+
+    def __init__(self, client: "GeminiVLMClient") -> None:
+        if not isinstance(client, GeminiVLMClient):
+            raise TypeError("GeminiVLMProvider requires a GeminiVLMClient")
+        if not client.real_vlm_connected:
+            raise VLMNotConfiguredError(
+                provider="gemini",
+                reason="Gemini client is not connected (missing GEMINI_API_KEY or model)",
+            )
+        self._client = client
+        self.config = client.config
+        self.model_name = client.config.model
+        self.temperature = client.config.temperature
+
+    @property
+    def api_key(self) -> str:
+        """Exposed only so ``LiveVLMAdapter`` can register it for redaction."""
+        return str(self.config.api_key or "")
+
+    def _build_payload(self, request: VLMProviderRequest) -> dict[str, Any]:
+        parts: list[dict[str, Any]] = []
+        meta = request.image_payload if isinstance(request.image_payload, Mapping) else {}
+        mime = (
+            str(meta.get("mime_type") or meta.get("content_type") or "image/png")
+            .split(";")[0]
+            .strip()
+            .lower()
+        )
+        if mime not in ALLOWED_IMAGE_MIME_TYPES:
+            mime = "image/png"
+        if request.image_bytes is not None:
+            parts.append(
+                {"text": f"image_id={request.image_id} view_type=dimensioned_photo"}
+            )
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": mime,
+                        "data": base64.b64encode(bytes(request.image_bytes)).decode("ascii"),
+                    }
+                }
+            )
+        user_text = ""
+        for m in request.messages:
+            if isinstance(m, Mapping) and str(m.get("role") or "") == "user":
+                txt = m.get("content")
+                if isinstance(txt, str) and txt:
+                    user_text = txt
+        if not user_text:
+            user_text = (
+                f"请识别随本消息提供的工程图/产品照片（image_id={request.image_id}），"
+                "只输出一个 PartSpec v2 JSON 对象。"
+            )
+        if request.image_bytes is None and request.image_url:
+            user_text = f"{user_text}\nimage_url={request.image_url}"
+        parts.append({"text": user_text})
+        return {
+            "systemInstruction": {"parts": [{"text": request.system_instruction}]},
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "temperature": float(request.temperature),
+                "maxOutputTokens": int(self.config.max_output_tokens),
+                "responseMimeType": "application/json",
+            },
+        }
+
+    def __call__(self, request: VLMProviderRequest) -> VLMProviderResponse:
+        client = self._client
+        cfg = self.config
+        chain = cfg.model_chain or (cfg.model,)
+        max_attempts = 1 + int(cfg.max_retries)
+        failures: list[str] = []
+        last_error = "unknown Gemini error"
+        for attempt in range(1, max_attempts + 1):
+            model = chain[min(attempt - 1, len(chain) - 1)]
+            url = client._endpoint_url(model)
+            headers = client._headers()
+            payload = self._build_payload(request)
+            try:
+                status, body = client._transport(url, headers, payload, cfg.timeout)
+            except Exception as exc:
+                last_error = client._redact(f"{type(exc).__name__}: {exc}")
+                failures.append(f"{model}=transport_error({type(exc).__name__})")
+                if attempt < max_attempts and cfg.retry_backoff_seconds > 0:
+                    time.sleep(cfg.retry_backoff_seconds * (2 ** (attempt - 1)))
+                continue
+            status_i = int(status)
+            if 200 <= status_i < 300:
+                raw_text, usage, finish_reason = client._parse_envelope(body or "")
+                if not isinstance(raw_text, str) or not raw_text.strip():
+                    raise VLMResponseError("Gemini response contained no text content")
+                return VLMProviderResponse(
+                    raw_output=raw_text,
+                    model_name=model,
+                    finish_reason=finish_reason,
+                    usage=dict(usage or {}),
+                )
+            code, retryable = classify_http_status(status_i)
+            snippet = client._redact(str(body or "")[:300])
+            last_error = f"Gemini HTTP {status_i} ({code}): {snippet}"
+            failures.append(f"{model}={status_i}({code})")
+            if not retryable or attempt >= max_attempts:
+                break
+            if cfg.retry_backoff_seconds > 0:
+                time.sleep(cfg.retry_backoff_seconds * (2 ** (attempt - 1)))
+        raise VLMResponseError(
+            client._redact(
+                f"Gemini provider request failed: {last_error}"
+                + (f"; attempts: {', '.join(failures)}" if failures else "")
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
 # Unavailable client（无 Key 诚实状态）
 # ---------------------------------------------------------------------------
 class UnavailableVLMClient:
@@ -3875,3 +4006,25 @@ def build_vlm_client(
             ),
         )
     return UnavailableVLMClient(cfg, reason=f"unsupported VLM provider {cfg.provider!r}")
+
+
+def build_gemini_vlm_provider(
+    *,
+    env: Mapping[str, str] | None = None,
+    client: VLMProvider | None = None,
+    transport: VLMTransport | None = None,
+) -> GeminiVLMProvider | None:
+    """Build the default Gemini ``LiveVLMAdapter`` provider iff a local key exists.
+
+    Reads only ``GEMINI_API_KEY`` (or ``AIS_VLM_API_KEY``) through
+    ``VLMConfig.from_env``; never reads ``MEGASEEK_API_KEY``. Returns ``None``
+    when no Gemini key/provider is configured so callers can fail closed (503
+    ``LIVE_VLM_NOT_CONFIGURED``) without any HTTP request.
+    """
+    if client is None:
+        client = build_vlm_client(env=env, transport=transport)
+    if not isinstance(client, GeminiVLMClient):
+        return None
+    if not client.real_vlm_connected:
+        return None
+    return GeminiVLMProvider(client)

@@ -11,10 +11,13 @@ Mounted by ``ais.server.create_app`` under ``/api/v2/drawing``:
                                                -> real build123d 3D when complete
   GET  /api/v2/drawing/sessions/{session_id}   read back the latest session result
 
-The endpoint is **zero external LLM/VLM calls by default**: modes ``replay``
-(default) and ``mock`` never touch the network; ``live`` fails closed unless the
-server was created with ``enable_live_vlm=True`` (or the explicit
-``AIS_DRAWING_ENABLE_LIVE_VLM=1`` switch is set) AND a local VLM key exists.
+The endpoint is **zero external LLM/VLM calls in ``replay``/``mock``** (the
+default request mode stays ``replay``).  ``live`` is authorized by default on
+the server (``enable_live_vlm`` defaults to True; disable with
+``enable_live_vlm=False`` or ``AIS_ENABLE_LIVE_VLM=0/false/off`` to get 403
+``LIVE_VLM_NOT_AUTHORIZED``) but still fails closed with 503
+``LIVE_VLM_NOT_CONFIGURED`` unless a local VLM key/provider exists
+(``GEMINI_API_KEY`` or an injected provider).
 
 Existing endpoints in ``ais.server`` / ``ais.api_v2_contract`` are untouched.
 """
@@ -277,6 +280,9 @@ def build_drawing_router() -> APIRouter:
             content=drawing_intake_contract(
                 live_vlm_enabled=bool(adapter.live_opt_in()),
                 default_mode=adapter.default_mode,
+                live_vlm_enabled_by_default=bool(
+                    getattr(request.app.state, "drawing_enable_live_vlm_default", False)
+                ),
             ),
         )
 

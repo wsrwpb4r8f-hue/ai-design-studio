@@ -21,12 +21,16 @@ Modes
   ``safe-gate-predictions.json``).  No fixture is ever guessed by filename.
 * ``mock`` (zero external calls): the caller supplies a ``mock_prediction``
   record (contract tests); a request without it fails closed.
-* ``live``: **fail-closed by default**.  The live path is reachable only when
-  ``enable_live_vlm=True`` was passed explicitly to the adapter (or the server
-  created with ``enable_live_vlm=True``), or the explicit environment switch
-  ``AIS_DRAWING_ENABLE_LIVE_VLM=1`` is set, AND a local VLM key is configured
-  (``ais.llm.vlm_client.build_vlm_client()`` reports ``real_vlm_connected``).
-  Otherwise the adapter raises before any HTTP request is made.  This module
+* ``live``: **fail-closed unless authorized AND configured**.  The adapter
+  itself still defaults to ``enable_live_vlm=False``; the server
+  (``ais.server.create_app``) enables it by default.  Live is reachable only
+  when authorized (adapter ``enable_live_vlm=True``, server default, or
+  ``AIS_DRAWING_ENABLE_LIVE_VLM=1``) and NOT killed by the one-key switch
+  ``AIS_ENABLE_LIVE_VLM=0/false/off``, AND a local VLM key is configured
+  (``GEMINI_API_KEY`` via the default Gemini provider, an injected
+  ``vlm_provider``/``live_adapter``, or a connected ``vlm_client``).  Otherwise
+  the adapter raises before any HTTP request is made (403
+  ``LIVE_VLM_NOT_AUTHORIZED`` / 503 ``LIVE_VLM_NOT_CONFIGURED``).  This module
   never reads vault secrets and never makes a network call on import.
 
 Zero LLM calls, zero network in replay/mock mode, zero ground-truth peeking
@@ -58,6 +62,7 @@ from ais.llm.vlm_client import (
     VLMLiveNotAuthorizedError,
     VLMError,
     VLMImage,
+    build_gemini_vlm_provider,
     build_vlm_client,
     check_vlm_output,
     run_vlm_with_one_repair,
@@ -75,6 +80,8 @@ __all__ = [
     "DEFAULT_DRAWING_MODE",
     "ENV_FIXTURE_DIR",
     "ENV_ENABLE_LIVE_VLM",
+    "ENV_LIVE_VLM_SWITCH",
+    "live_vlm_env_switch",
     "DEFAULT_FIXTURE_DIR",
     "DrawingIntakeError",
     "InvalidDrawingModeError",
@@ -101,6 +108,12 @@ DRAWING_MODES: tuple[str, ...] = ("replay", "mock", "live")
 DEFAULT_DRAWING_MODE = "replay"
 ENV_FIXTURE_DIR = "AIS_DRAWING_FIXTURE_DIR"
 ENV_ENABLE_LIVE_VLM = "AIS_DRAWING_ENABLE_LIVE_VLM"
+#: One-key switch for the server's default-on live VLM mode: 0/false/off is a
+#: hard kill switch returning 403 LIVE_VLM_NOT_AUTHORIZED; 1/true/on keeps the
+#: server default authorized (the adapter itself still needs enable_live_vlm=True).
+ENV_LIVE_VLM_SWITCH = "AIS_ENABLE_LIVE_VLM"
+_ENV_SWITCH_OFF = ("0", "false", "off", "no")
+_ENV_SWITCH_ON = ("1", "true", "on", "yes")
 DEFAULT_FIXTURE_DIR = Path("/workspace/downloads/public-drawing-fixtures-2026-12-31")
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -782,6 +795,22 @@ def _env_truthy(value: Any) -> bool:
     return str(value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def live_vlm_env_switch(env: Mapping[str, str] | None = None) -> bool | None:
+    """Parse ``AIS_ENABLE_LIVE_VLM``: True (on) / False (off) / None (unset).
+
+    The server uses this for its default-on resolution and the adapter treats
+    ``False`` as a hard kill switch; ``True`` alone does not override an
+    explicit adapter ``enable_live_vlm=False``.
+    """
+    e = os.environ if env is None else env
+    raw = str(e.get(ENV_LIVE_VLM_SWITCH, "") or "").strip().lower()
+    if raw in _ENV_SWITCH_OFF:
+        return False
+    if raw in _ENV_SWITCH_ON:
+        return True
+    return None
+
+
 def _raw_output_text(value: Any) -> str:
     """Exact raw-output text for mock repair rounds (strings pass through verbatim)."""
     if isinstance(value, (bytes, bytearray)):
@@ -869,7 +898,16 @@ class DrawingIntakeAdapter:
 
     def live_opt_in(self) -> bool:
         """True only with explicit opt-in: constructor flag, env switch, or an
-        explicitly provided live adapter that itself has ``enabled=True``."""
+        explicitly provided live adapter that itself has ``enabled=True``.
+
+        ``AIS_ENABLE_LIVE_VLM=0/false/off`` is a hard kill switch: it wins over
+        every opt-in and makes ``mode=live`` fail closed with 403
+        ``LIVE_VLM_NOT_AUTHORIZED``.  The switch never overrides an explicit
+        ``enable_live_vlm=False`` at adapter level (the server resolves its
+        default from the switch and passes the boolean in).
+        """
+        if live_vlm_env_switch(self._env()) is False:
+            return False
         if self.enable_live_vlm:
             return True
         if _env_truthy(self._env().get(ENV_ENABLE_LIVE_VLM, "")):
@@ -1174,10 +1212,13 @@ class DrawingIntakeAdapter:
         meta: dict[str, Any],
         filename: str,
         content_type: str,
+        *,
+        adapter: Any | None = None,
     ) -> IntakeResult:
         """#406 injectable LiveVLMAdapter wiring (no implicit network/fallback)."""
         image_id = f"upload-{str(meta.get('sha256') or _sha256(data))[:12]}"
-        adapter = self._live_adapter
+        if adapter is None:
+            adapter = self._live_adapter
         if adapter is None:
             adapter = LiveVLMAdapter(
                 enabled=True,
@@ -1303,6 +1344,22 @@ class DrawingIntakeAdapter:
         key_ok = bool(getattr(cfg, "key_configured", connected))
         if not connected or not key_ok:
             raise LiveVlmNotConfiguredError()
+        # Default production path: local Gemini key → default Gemini provider →
+        # LiveVLMAdapter(enabled=True) with v2-v4 prompt, strict checks, single
+        # merged repair budget, VLMAuditRecord and full redaction.
+        gemini_provider = build_gemini_vlm_provider(client=client, env=self.env)
+        if gemini_provider is not None:
+            default_adapter = LiveVLMAdapter(
+                enabled=True,
+                provider=gemini_provider,
+                model_name=str(getattr(cfg, "model", "") or gemini_provider.model_name),
+                temperature=float(getattr(cfg, "temperature", 0.0) or 0.0),
+                audit_dir=self._live_audit_dir,
+                env=self.env,
+            )
+            return self._extract_live_with_adapter(
+                data, meta, filename, content_type, adapter=default_adapter
+            )
         image_id = f"upload-{str(meta.get('sha256') or _sha256(data))[:12]}"
         vimg = VLMImage(
             data,
@@ -1589,18 +1646,26 @@ def run_clarification(
 # ---------------------------------------------------------------------------
 # Contract metadata (for GET /api/v2/drawing/contract)
 # ---------------------------------------------------------------------------
-def drawing_intake_contract(*, live_vlm_enabled: bool = False, default_mode: str = DEFAULT_DRAWING_MODE) -> dict[str, Any]:
+def drawing_intake_contract(
+    *,
+    live_vlm_enabled: bool = False,
+    default_mode: str = DEFAULT_DRAWING_MODE,
+    live_vlm_enabled_by_default: bool = False,
+) -> dict[str, Any]:
     return {
         "contract_version": DRAWING_INTAKE_CONTRACT_VERSION,
         "default_mode": default_mode,
         "modes": list(DRAWING_MODES),
         "zero_external_calls_by_default": True,
         "live_vlm_enabled": bool(live_vlm_enabled),
-        "live_vlm_enabled_by_default": False,
+        "live_vlm_enabled_by_default": bool(live_vlm_enabled_by_default),
         "live_vlm_opt_in": (
-            "server must be created with enable_live_vlm=True (or AIS_DRAWING_ENABLE_LIVE_VLM=1) "
-            "AND a local VLM API key must be configured; otherwise mode=live fails closed "
-            "(LIVE_VLM_NOT_AUTHORIZED / LIVE_VLM_NOT_CONFIGURED) without any HTTP request"
+            "live mode is enabled by default on the server; disable with "
+            "enable_live_vlm=False or AIS_ENABLE_LIVE_VLM=0/false/off (403 "
+            "LIVE_VLM_NOT_AUTHORIZED). A local VLM key (GEMINI_API_KEY via the default "
+            "Gemini provider, or an injected vlm_provider/vlm_client) must be configured; "
+            "otherwise mode=live fails closed (503 LIVE_VLM_NOT_CONFIGURED) without any "
+            "HTTP request"
         ),
         "mode_semantics": {
             "replay": (
@@ -1609,7 +1674,10 @@ def drawing_intake_contract(*, live_vlm_enabled: bool = False, default_mode: str
                 "safe-gate-predictions.json)"
             ),
             "mock": "zero-LLM: caller-supplied mock_prediction record (contract tests)",
-            "live": "fail-closed unless explicitly authorized AND a local VLM key exists",
+            "live": (
+                "fail-closed unless authorized (server default on, killable via "
+                "AIS_ENABLE_LIVE_VLM=0/false/off) AND a local VLM key/provider exists"
+            ),
         },
         "endpoints": [
             {"method": "GET", "path": "/api/v2/drawing/contract"},

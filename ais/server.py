@@ -12,7 +12,7 @@
   POST /api/projects/{pid}/params                           0-LLM 改参重算（非法值进沙箱前 400）
   GET  /api/projects/{pid}/versions/{v}/artifacts/{kind}    白名单产物下载：step/stl/measure/check/repair_log/spec/script/meta
   GET  /api/approvals                                       只读查看待批红线请求（data/audit/approvals.jsonl）
-  GET  /api/v2/drawing/contract                             工程图管线契约（默认 replay 零外呼；live 默认关闭）
+  GET  /api/v2/drawing/contract                             工程图管线契约（默认 replay 零外呼；live 默认授权但需本地 Key，否则 503）
   POST /api/v2/drawing/extract                              上传工程图 → 适配器 → v2 校验 → safe_gate → drawing_to_spec → 3D/澄清
   POST /api/v2/drawing/clarify                              澄清答复 → apply_answers → 真 build123d 3D
   GET  /api/v2/drawing/sessions/{session_id}                读取工程图会话最新结果
@@ -55,7 +55,7 @@ from ais.pipeline import (
     LLMBudgetExceeded,
     SingleAgentOrchestrator,
 )
-from ais.pipeline.drawing_intake import DrawingIntakeAdapter
+from ais.pipeline.drawing_intake import DrawingIntakeAdapter, live_vlm_env_switch
 from ais.sandbox import SandboxConfig, get_backend
 from ais.spec import SpecEditError
 from ais.spec.schema import validator_backend
@@ -127,15 +127,33 @@ def create_app(
     client: LLMClient | None = None,
     llm_config: LLMConfig | None = None,
     sandbox_config: SandboxConfig | None = None,
-    enable_live_vlm: bool = False,
+    enable_live_vlm: bool | None = None,
+    vlm_provider: Any | None = None,
+    vlm_client: Any | None = None,
+    live_vlm_model_name: str = "injected-provider",
+    live_vlm_temperature: float = 0.0,
+    live_vlm_audit_dir: str | Path | None = None,
     drawing_adapter: DrawingIntakeAdapter | None = None,
 ) -> FastAPI:
     """Build the FastAPI app. All collaborators can be injected (tests use a MockLLM client).
 
-    ``enable_live_vlm`` is the explicit server-side opt-in for the drawing
-    pipeline's live VLM mode (default False: replay/mock only, zero external
-    calls; mode=live fails closed without it).
+    ``enable_live_vlm`` controls the drawing pipeline's live VLM mode.  It
+    defaults to True (live VLM is enabled on the server); passing
+    ``enable_live_vlm=False`` or setting ``AIS_ENABLE_LIVE_VLM=0/false/off``
+    switches it off (mode=live fails closed with 403 ``LIVE_VLM_NOT_AUTHORIZED``).
+    Even when enabled, mode=live fails closed with 503
+    ``LIVE_VLM_NOT_CONFIGURED`` unless a local VLM key (``GEMINI_API_KEY``) or an
+    injected ``vlm_provider``/``vlm_client`` is configured; it never falls back
+    to replay/mock.  The default request mode stays ``replay`` (zero external
+    calls for replay/mock).
     """
+    env_switch = live_vlm_env_switch()
+    if enable_live_vlm is None:
+        resolved_enable_live_vlm = True if env_switch is None else bool(env_switch)
+    else:
+        resolved_enable_live_vlm = bool(enable_live_vlm)
+        if env_switch is False:  # AIS_ENABLE_LIVE_VLM=0/false/off is a hard kill switch
+            resolved_enable_live_vlm = False
     settings = settings or load_settings()
     if data_dir is not None:
         settings.data_dir = Path(data_dir)
@@ -171,10 +189,20 @@ def create_app(
     app.state.store = store
     app.state.client = client
     app.state.sandbox_config = sb_cfg
-    app.state.drawing_enable_live_vlm = bool(enable_live_vlm)
-    app.state.drawing_adapter = drawing_adapter or DrawingIntakeAdapter(
-        enable_live_vlm=bool(enable_live_vlm)
-    )
+    if drawing_adapter is not None:
+        drawing_adapter_instance = drawing_adapter
+    else:
+        drawing_adapter_instance = DrawingIntakeAdapter(
+            enable_live_vlm=resolved_enable_live_vlm,
+            vlm_provider=vlm_provider,
+            vlm_client=vlm_client,
+            live_model_name=live_vlm_model_name,
+            live_temperature=live_vlm_temperature,
+            live_audit_dir=live_vlm_audit_dir,
+        )
+    app.state.drawing_enable_live_vlm = bool(drawing_adapter_instance.live_opt_in())
+    app.state.drawing_enable_live_vlm_default = bool(resolved_enable_live_vlm)
+    app.state.drawing_adapter = drawing_adapter_instance
     app.state.drawing_store = DrawingSessionStore()
     app.include_router(build_drawing_router())
 

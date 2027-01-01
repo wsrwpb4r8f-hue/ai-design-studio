@@ -566,8 +566,9 @@ def test_api_contract_metadata_and_existing_endpoints_backward_compatible(api_cl
     assert doc["default_mode"] == "replay"
     assert doc["modes"] == ["replay", "mock", "live"]
     assert doc["zero_external_calls_by_default"] is True
-    assert doc["live_vlm_enabled"] is False
-    assert doc["live_vlm_enabled_by_default"] is False
+    assert doc["live_vlm_enabled"] is True
+    assert doc["live_vlm_enabled_by_default"] is True
+    assert "AIS_ENABLE_LIVE_VLM" in doc["live_vlm_opt_in"]
     paths = {(e["method"], e["path"]) for e in doc["endpoints"]}
     assert ("POST", "/api/v2/drawing/extract") in paths
     assert ("POST", "/api/v2/drawing/clarify") in paths
@@ -740,22 +741,47 @@ def test_api_extract_ready_pub_dwg_01_returns_real_3d(api_client):
 @requires_fixtures
 def test_api_live_fail_closed_and_mock_contract(api_client, monkeypatch, fixture_records):
     net = _no_network(monkeypatch)
-    vlm = _forbid_vlm_client(monkeypatch)
-    monkeypatch.delenv(di.ENV_ENABLE_LIVE_VLM, raising=False)
+    for key in (
+        "GEMINI_API_KEY",
+        "AIS_VLM_API_KEY",
+        "AIS_VLM_PROVIDER",
+        "AIS_VLM_MODEL",
+        "AIS_ENABLE_LIVE_VLM",
+        di.ENV_ENABLE_LIVE_VLM,
+    ):
+        monkeypatch.delenv(key, raising=False)
     png = _png("pub-dwg-01")
 
-    # live is rejected fail-closed on the default server (no client built, no HTTP)
+    # live VLM is enabled by default on the server, but with no local key it still
+    # fails closed with 503 LIVE_VLM_NOT_CONFIGURED (no fallback, no HTTP).
     with open(png, "rb") as fh:
         r = api_client.post(
             "/api/v2/drawing/extract",
             files={"file": (png.name, fh, "image/png")},
             data={"mode": "live"},
         )
-    assert r.status_code == 403
+    assert r.status_code == 503
     err = r.json()
-    assert err["ok"] is False and err["error"]["code"] == "LIVE_VLM_NOT_AUTHORIZED"
+    assert err["ok"] is False and err["error"]["code"] == "LIVE_VLM_NOT_CONFIGURED"
     assert err["error"]["live_vlm_call"] is False
-    assert net == [] and vlm == []
+    assert err["error"]["real_vlm_connected"] is False
+
+    # Explicit enable_live_vlm=False switches live off: 403 LIVE_VLM_NOT_AUTHORIZED.
+    settings_off = load_settings(root=api_client.app.state.settings.data_dir.parent, env={})
+    settings_off.data_dir = api_client.app.state.settings.data_dir
+    settings_off.sandbox = api_client.app.state.settings.sandbox
+    app_off = create_app(settings=settings_off, enable_live_vlm=False)
+    with TestClient(app_off) as client_off:
+        with open(png, "rb") as fh:
+            r_off = client_off.post(
+                "/api/v2/drawing/extract",
+                files={"file": (png.name, fh, "image/png")},
+                data={"mode": "live"},
+            )
+    assert r_off.status_code == 403
+    assert r_off.json()["error"]["code"] == "LIVE_VLM_NOT_AUTHORIZED"
+    assert r_off.json()["error"]["live_vlm_call"] is False
+    assert net == []
 
     # mock contract: caller-supplied mock_prediction, zero external calls, dry-run build
     record = fixture_records["pub-dwg-01"]
@@ -771,7 +797,7 @@ def test_api_live_fail_closed_and_mock_contract(api_client, monkeypatch, fixture
     assert m["status"] == "ready_dryrun" and m["ready"] is True
     assert m["stages"]["build123d_sandbox"] == "not_run"
     assert m["stl_base64"] is None
-    assert net == [] and vlm == []
+    assert net == []
 
     # mock without mock_prediction -> 422; invalid JSON -> 422
     with open(png, "rb") as fh:
@@ -805,7 +831,7 @@ def test_api_live_fail_closed_and_mock_contract(api_client, monkeypatch, fixture
     )
     assert r6.status_code == 404
     assert r6.json()["error"]["code"] == "SESSION_NOT_FOUND"
-    assert net == [] and vlm == []
+    assert net == []
 
 
 # ---------------------------------------------------------------------------
