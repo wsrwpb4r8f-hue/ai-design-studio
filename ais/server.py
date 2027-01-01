@@ -49,6 +49,7 @@ from ais.api_drawing import DrawingSessionStore, build_drawing_router
 from ais.api_engineering import build_engineering_router
 from ais.api_export import build_export_router
 from ais.api_phase3 import build_phase3_router
+from ais.api_templates import build_templates_router
 from ais.api_variants import VariantManager, build_variants_router
 from ais.config import Settings, load_settings
 from ais.engines.build123d_adapter import ENGINE_AVAILABLE, ENGINE_VERSION
@@ -221,6 +222,8 @@ def create_app(
     app.include_router(build_bridge_router())
     # 选项 B 第二棒: GLB (glTF 2.0 binary) export
     app.include_router(build_export_router())
+    # 选项 B 第三棒: 常见零件模板库 + 工程规则知识库(只读)
+    app.include_router(build_templates_router())
 
     def make_orchestrator() -> SingleAgentOrchestrator:
         return SingleAgentOrchestrator(
