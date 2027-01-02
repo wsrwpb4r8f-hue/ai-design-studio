@@ -7,7 +7,7 @@
      健康检查对接真实 `/api/health`，且不再声称已运行时验证（`docker_runtime_verified: false`）；
   4. `docs/API.md` 的已挂载路由清单与 `ais/server.py::create_app()` 的 OpenAPI 输出逐条一致，
      另列的未挂载独立路由模块与 `api_prompt_eng` / `api_reverse` / `api_v2_contract` /
-     `api_export_d3` / `api_docs_gen` 实际路由一致；
+     `api_export_d3` / `api_docs_gen` / `api_advanced_d7` 实际路由一致；
   5. 新增 / 修改文件零本机绝对路径、零假邮箱、零密钥样式令牌；
   6. `examples/` 三个示例零 Key 离线真跑通过（子进程，剥离外部 Key 环境变量）；
   7. 11 个受保护文件 + `ais/server.py` 相对基线 `74ea084`（原基线 `8c2deb9`）严格 0 字节；
@@ -327,6 +327,7 @@ def _codespan(section: str) -> str:
 def test_api_md_matches_create_app_openapi_routes(tmp_path):
     from fastapi import FastAPI
 
+    from ais.api_advanced_d7 import build_advanced_d7_router
     from ais.api_docs_gen import build_docs_gen_router
     from ais.api_export_d3 import build_export_d3_router
     from ais.api_prompt_eng import build_prompt_eng_router
@@ -368,6 +369,7 @@ def test_api_md_matches_create_app_openapi_routes(tmp_path):
         "v2_contract": build_v2_contract_router,
         "export_d3": build_export_d3_router,
         "docs_gen": build_docs_gen_router,
+        "advanced_d7": build_advanced_d7_router,
     }
     expected_unmounted: set[tuple[str, str, str]] = set()
     for label, factory in factories.items():
@@ -501,13 +503,21 @@ def test_progress_documentation_line_is_honest_and_on_top():
     bullets = [(i, ln) for i, ln in enumerate(lines[status_idx + 1 :], start=status_idx + 1) if ln.startswith("- **")]
     d6_pos = next((k for k, (_, ln) in enumerate(bullets) if "D6" in ln and "feat/d6-oss-structure" in ln), -1)
     d5_pos = next((k for k, (_, ln) in enumerate(bullets) if "D5" in ln and "feat/d5-home-hub-and-dragdrop" in ln), -1)
+    d4_pos = next((k for k, (_, ln) in enumerate(bullets) if "D4：工程文档补齐" in ln), -1)
+    d3_pos = next((k for k, (_, ln) in enumerate(bullets) if "D3：导出补齐" in ln), -1)
     d2_pos = next((k for k, (_, ln) in enumerate(bullets) if "D2" in ln and "feat/d2-prompt-engineering" in ln), -1)
+    d1_pos = next((k for k, (_, ln) in enumerate(bullets) if "D1：3D 查看器补齐" in ln), -1)
     assert d6_pos >= 0, "docs/PROGRESS.md missing D6 line in 当前状态"
-    assert d5_pos >= 0 and d2_pos >= 0
-    assert d6_pos == 0, "D6 line must be the first bullet of 当前状态"
-    # 相对顺序：D6 已在最顶，其下保持 D5 → … → D2（允许更晚的 D 行插在 D6 之下）
-    assert d5_pos > d6_pos, "D5 line must sit below the D6 line"
-    assert d2_pos > d5_pos, "D2 line must sit below the D5 line"
+    assert d5_pos >= 0 and d2_pos >= 0 and d4_pos >= 0 and d3_pos >= 0 and d1_pos >= 0
+    # 相对顺序（按神里绫华 #632/#635 同口径最小放宽）：允许更新的条目（如 D7）排在 D6 之上，
+    # 但 D6 → D5 → D4 → D3 → D2 → D1 的相对顺序保留，D6 行仍须高于 D5。
+    d7_pos = next((k for k, (_, ln) in enumerate(bullets) if "D7" in ln and "feat/d7-surfaces-and-analysis" in ln), -1)
+    if d7_pos >= 0:
+        assert d7_pos < d6_pos, "D7 line must sit above the D6 line"
+    assert d6_pos < d5_pos, "D5 line must sit below the D6 line"
+    assert d5_pos < d4_pos < d3_pos < d2_pos < d1_pos, (
+        "D6 → D5 → D4 → D3 → D2 → D1 relative order must be preserved"
+    )
     line = bullets[d6_pos][1]
     for token in (
         "feat/d6-oss-structure",

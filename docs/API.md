@@ -1,6 +1,6 @@
 # API 总索引（API.md）
 
-> 本文件由仓库**实际路由**核对生成：主应用清单与 `ais/server.py::create_app()` 的 OpenAPI 输出逐条一致，未挂载独立路由模块清单与各模块 router 工厂的实际路由一致（均由 `tests/unit/test_d6_oss_structure.py` 自动守卫，当前覆盖 `api_prompt_eng` / `api_reverse` / `api_v2_contract` / `api_export_d3` / `api_docs_gen`）。**不要手写不存在的端点**；挂载新路由后请同步更新本文件。
+> 本文件由仓库**实际路由**核对生成：主应用清单与 `ais/server.py::create_app()` 的 OpenAPI 输出逐条一致，未挂载独立路由模块清单与各模块 router 工厂的实际路由一致（均由 `tests/unit/test_d6_oss_structure.py` 自动守卫，当前覆盖 `api_prompt_eng` / `api_reverse` / `api_v2_contract` / `api_export_d3` / `api_docs_gen` / `api_advanced_d7`）。**不要手写不存在的端点**；挂载新路由后请同步更新本文件。
 
 ## 基本信息
 
@@ -236,6 +236,25 @@ PNG / JPG / SVG / PDF 真导出、MP4 / `.FCStd` / `.blend` 诚实不可用（50
 | `POST` | `/api/v2/docs/design-report` | Design Report Endpoint |
 | `POST` | `/api/v2/docs/dfm-advice` | Dfm Advice Endpoint |
 
+### D7 复杂曲面与高级工程分析 — `ais/api_advanced_d7.py`（`MOUNTED_IN_SERVER = False`，工厂 `build_advanced_d7_router()` / `create_advanced_d7_app()`；12 条 `/api/v2/advanced/*`）
+
+放样 / 扫掠 / 旋转 / 翅片散热体 / 周期样条拉伸 / 圆角倒角过渡体真 B-rep 建模与 STEP/STL 导出、质心与转动惯量张量、稳定性、一维稳态导热、欧拉屈曲、3D 打印悬垂/支撑风险；FEA / CFD / 模态 / 疲劳恒诚实不可用（503 `SOLVER_UNAVAILABLE`，绝不输出伪造数值）。
+
+| 方法 | 路径 | OpenAPI 摘要 |
+|---|---|---|
+| `GET` | `/api/v2/advanced/capabilities` | Capabilities Endpoint |
+| `POST` | `/api/v2/advanced/surfaces/build` | Surfaces Build Endpoint |
+| `POST` | `/api/v2/advanced/surfaces/export` | Surfaces Export Endpoint |
+| `POST` | `/api/v2/advanced/analysis/inertia` | Analysis Inertia Endpoint |
+| `POST` | `/api/v2/advanced/analysis/stability` | Analysis Stability Endpoint |
+| `POST` | `/api/v2/advanced/analysis/thermal` | Analysis Thermal Endpoint |
+| `POST` | `/api/v2/advanced/analysis/buckling` | Analysis Buckling Endpoint |
+| `POST` | `/api/v2/advanced/analysis/overhang` | Analysis Overhang Endpoint |
+| `POST` | `/api/v2/advanced/fea` | Advanced Fea Endpoint |
+| `POST` | `/api/v2/advanced/cfd` | Advanced Cfd Endpoint |
+| `POST` | `/api/v2/advanced/modal` | Advanced Modal Endpoint |
+| `POST` | `/api/v2/advanced/fatigue` | Advanced Fatigue Endpoint |
+
 ## 主应用已挂载路由（机器可读清单）
 
 下面代码块与 `create_app()` 的 OpenAPI `(METHOD, path)` 集合逐条对应，供测试自动比对：
@@ -370,4 +389,16 @@ docs_gen POST /api/v2/docs/detail-view
 docs_gen POST /api/v2/docs/assembly-guide
 docs_gen POST /api/v2/docs/design-report
 docs_gen POST /api/v2/docs/dfm-advice
+advanced_d7 GET /api/v2/advanced/capabilities
+advanced_d7 POST /api/v2/advanced/surfaces/build
+advanced_d7 POST /api/v2/advanced/surfaces/export
+advanced_d7 POST /api/v2/advanced/analysis/inertia
+advanced_d7 POST /api/v2/advanced/analysis/stability
+advanced_d7 POST /api/v2/advanced/analysis/thermal
+advanced_d7 POST /api/v2/advanced/analysis/buckling
+advanced_d7 POST /api/v2/advanced/analysis/overhang
+advanced_d7 POST /api/v2/advanced/fea
+advanced_d7 POST /api/v2/advanced/cfd
+advanced_d7 POST /api/v2/advanced/modal
+advanced_d7 POST /api/v2/advanced/fatigue
 ```
