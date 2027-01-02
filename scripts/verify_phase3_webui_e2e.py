@@ -480,12 +480,16 @@ def main() -> int:
             page.click("#drw-run")
             page.wait_for_selector("#drw-svg-host svg", timeout=120000)
             page.wait_for_function("() => document.getElementById('drw-status').textContent.indexOf('完成') >= 0", timeout=30000)
+            # efca194 polished the A3 drawing layout: "auto" scale now picks the largest
+            # standard ISO/GB ratio whose views+labels+dims fit, which for P01 mounting_plate
+            # is 3:2 (scale=1.5) instead of the pre-efca194 1:1, so the title block SCALE cell
+            # (drawing_svg._scale_label) renders "3:2" (matches the meta check below).
             svg_info = page.evaluate(
                 """() => {
                 const svg = document.querySelector('#drw-svg-host svg');
                 const t = svg.textContent || '';
                 return {paths: svg.querySelectorAll('path').length, texts: svg.querySelectorAll('text').length,
-                        hasThird: t.indexOf('Third-angle') >= 0, hasScale: t.indexOf('1:1') >= 0,
+                        hasThird: t.indexOf('Third-angle') >= 0, hasScale: t.indexOf('3:2') >= 0,
                         hasDim100: t.indexOf('100') >= 0, hasDim60: t.indexOf('60') >= 0, hasDim8: t.indexOf('8') >= 0};
               }"""
             )
