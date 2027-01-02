@@ -2,9 +2,9 @@
 
 ⚠️ 挂载声明
 -----------
-* **不挂 ``ais/server.py``**：``MOUNTED_IN_SERVER = False``。本模块只提供
-  ``build_prompt_eng_router()`` 与独立测试/演示 app ``create_prompt_eng_app()``，
-  供 ``fastapi.testclient.TestClient`` 离线单测；等后续统一挂载棒再接入 server.py。
+* **已挂 ``ais/server.py``**（统一挂载棒起 ``MOUNTED_IN_SERVER = True``）：主应用
+  ``create_app()`` 已 include ``build_prompt_eng_router()``；本模块仍提供独立测试/演示 app
+  ``create_prompt_eng_app()`` 供 ``fastapi.testclient.TestClient`` 离线单测。
 * **诚实边界**：确定性规则引擎，``llm_connected=false``、``external_calls=false``、
   ``simulation_performed=false``、``fea_performed=false``；不是 LLM 提示词补全服务，
   不做 FEA/报价，不自动修改用户参数。
@@ -52,7 +52,7 @@ from ais.prompt_eng.schema import FIELD_ORDER, validate_state
 
 MODULE_NAME = "prompt_engineering"
 ROUTER_PREFIX = "/api/v2/prompt-eng"
-MOUNTED_IN_SERVER = False
+MOUNTED_IN_SERVER = True
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 

@@ -26,11 +26,11 @@
      - FEA / CFD / 模态 / 疲劳诚实边界：探测无求解器时 `available=false`、
        `fea_solver_not_installed`、`status="unavailable"`、四类 performed 恒 false；
        注入求解器二进制仍诚实 unavailable；API 四端点恒 503 `SOLVER_UNAVAILABLE`。
-  3. **独立 API**（`ais/api_advanced_d7.py`，`MOUNTED_IN_SERVER=False`，12 条
+  3. **独立 API**（`ais/api_advanced_d7.py`，`MOUNTED_IN_SERVER=True`（统一挂载 D 系列棒），12 条
      `/api/v2/advanced/*` 路由）：TestClient 全闭环、字节流导出头、`?meta=1`、
-     错误信封；主 `ais/server.py` 未挂载（openapi 无 advanced 路径）。
-  4. **守卫**：11 个受保护文件 + `ais/server.py` 相对 `4586ddb5`（rebase 后新基线；原基线
-     `e3432149`）严格 0 字节；
+     错误信封；主 `ais/server.py` 已 include（openapi 含 advanced 路径）。
+  4. **守卫**：11 个受保护文件相对 `4586ddb5`（rebase 后新基线；原基线
+     `e3432149`）严格 0 字节；`ais/server.py` 单列只增不删 ≤ +12 行（统一挂载 D 系列）；
      `pyproject.toml` 0 字节、AST 零新依赖、socket 拦截零外呼、新增文件零本机路径/密钥、
      PROGRESS 顶部 D7 行。
 """
@@ -1270,7 +1270,7 @@ def test_api_capabilities(app_client):
     assert r.status_code == 200
     j = r.json()
     assert j["ok"] is True and j["module"] == "advanced_d7"
-    assert j["mounted_in_server"] is False
+    assert j["mounted_in_server"] is True
     assert len(j["routes"]) == 12
     assert f"GET {API_PREFIX}/capabilities" in j["routes"]
     types = {x["type"] for x in j["surfaces"]["complex_surface_classes"]}
@@ -1585,8 +1585,8 @@ def test_api_honest_503_solver_unavailable(app_client, monkeypatch):
     assert r_empty.status_code == 503 and r_empty.json()["error"]["code"] == "SOLVER_UNAVAILABLE"
 
 
-def test_api_unmounted_from_server():
-    assert MOUNTED_IN_SERVER is False
+def test_api_mounted_in_server():
+    assert MOUNTED_IN_SERVER is True
     router = build_advanced_d7_router()
     paths = {r.path for r in router.routes}
     assert len(paths) == 12
@@ -1594,7 +1594,10 @@ def test_api_unmounted_from_server():
 
     main = create_app()
     main_paths = set(main.openapi()["paths"].keys())
-    assert not any(p.startswith("/api/v2/advanced") for p in main_paths), "D7 router must remain unmounted in ais/server.py"
+    assert all(p in main_paths for p in paths), "D7 router must be mounted in ais/server.py"
+    server_src = (REPO_ROOT / "ais" / "server.py").read_text(encoding="utf-8")
+    assert "from ais.api_advanced_d7 import build_advanced_d7_router" in server_src
+    assert server_src.count("app.include_router(build_advanced_d7_router())") == 1
     # main app existing routes are untouched
     assert "/api/v2/engineering/analyze" in main_paths
     # standalone app exposes all 12 routes (including HEAD/OPTIONS for GET)
@@ -1660,17 +1663,26 @@ def test_protected_files_and_server_py_zero_byte_diff():
         pytest.skip("git not available")
     if which.returncode != 0:
         pytest.skip("base commit not available in this clone")
-    protected = [*PROTECTED, "ais/server.py"]
+    protected = [*PROTECTED]
     diff = subprocess.run(
         ["git", "diff", "--numstat", BASE_COMMIT, "--", *protected], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30
     )
     assert diff.returncode == 0, diff.stderr
-    assert diff.stdout.strip() == "", f"protected files / server.py changed vs base: {diff.stdout}"
+    assert diff.stdout.strip() == "", f"protected files changed vs base: {diff.stdout}"
     changed = subprocess.run(
         ["git", "status", "--porcelain", "--", *protected], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30
     )
     assert changed.returncode == 0
-    assert changed.stdout.strip() == "", f"protected files / server.py touched: {changed.stdout}"
+    assert changed.stdout.strip() == "", f"protected files touched: {changed.stdout}"
+    # 统一挂载 D 系列棒：ais/server.py 单列为「只增不删、最多 +12 行」（D2/D3/D4/D7 各 3 行）
+    server_diff = subprocess.run(
+        ["git", "diff", "--numstat", BASE_COMMIT, "--", "ais/server.py"], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30
+    )
+    assert server_diff.returncode == 0, server_diff.stderr
+    if server_diff.stdout.strip():
+        added_s, deleted_s, _rest = server_diff.stdout.strip().split("\t", 2)
+        assert int(deleted_s) == 0, f"ais/server.py deleted lines vs base: {server_diff.stdout}"
+        assert int(added_s) <= 12, f"ais/server.py added more than the allowed 12 mount lines (D2~D7): {server_diff.stdout}"
     assert (REPO_ROOT / "pyproject.toml").stat().st_size > 0
     assert (REPO_ROOT / "ais" / "assembly" / "drawing_svg.py").stat().st_size > 0
     assert (REPO_ROOT / "ais" / "server.py").stat().st_size > 0
@@ -1715,10 +1727,12 @@ def test_new_files_no_local_paths_or_secrets_and_progress_line():
     for bad in forbidden:
         assert bad not in d7_line, f"PROGRESS D7 line contains forbidden marker: {bad!r}"
 
-    # D7 line is the first bullet of 当前状态; D7 → D6 → D5 → D4 → D3 → D2 → D1 → mount order preserved
+    # D7 → D6 → D5 → D4 → D3 → D2 → D1 → 统一挂载 C6+C7 相对顺序保留；
+    # 按 #635 同口径最小放宽：允许更新的条目（如统一挂载 D 系列棒）排在 D7 之上。
     idx_status = next(i for i, ln in enumerate(progress) if ln.startswith("## 当前状态"))
     bullets = [ln for ln in progress[idx_status + 1 :] if ln.startswith("- **")]
-    assert "D7" in bullets[0] and "feat/d7-surfaces-and-analysis" in bullets[0]
+    d7_index = next((i for i, ln in enumerate(bullets) if "D7" in ln and "feat/d7-surfaces-and-analysis" in ln), -1)
+    assert d7_index >= 0, "D7 line missing from 当前状态 bullets"
     d6_index = next((i for i, ln in enumerate(bullets) if "D6：开源结构补齐" in ln), -1)
     d5_index = next((i for i, ln in enumerate(bullets) if "D5：界面补齐" in ln), -1)
     d4_index = next((i for i, ln in enumerate(bullets) if "D4：工程文档补齐" in ln), -1)
@@ -1726,8 +1740,8 @@ def test_new_files_no_local_paths_or_secrets_and_progress_line():
     d2_index = next((i for i, ln in enumerate(bullets) if "D2：提示词工程" in ln), -1)
     d1_index = next((i for i, ln in enumerate(bullets) if "D1：3D 查看器补齐" in ln), -1)
     mount_index = next((i for i, ln in enumerate(bullets) if "统一挂载 C6+C7" in ln), -1)
-    assert 0 < d6_index < d5_index < d4_index < d3_index < d2_index < d1_index < mount_index
-    assert d6_index == 1, "D6 line must immediately follow the D7 line"
+    assert 0 <= d7_index < d6_index < d5_index < d4_index < d3_index < d2_index < d1_index < mount_index
+    assert d6_index == d7_index + 1, "D6 line must immediately follow the D7 line"
     assert d5_index == d6_index + 1, "D5 line must immediately follow the D6 line"
     assert d4_index == d5_index + 1, "D4 line must immediately follow the D5 line"
     assert d3_index == d4_index + 1, "D3 line must immediately follow the D4 line"

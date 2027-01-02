@@ -23,12 +23,13 @@
      ``.blend`` 诚实 ``available=false / blender_not_found`` → 503；
   9. **能力探测** ``GET /api/v2/export-d3/capabilities``：10 种格式逐项 available / kind /
      reason / verified_in_env / cli_verified 与环境探测一致；缺后端时诚实降级；
- 10. **独立 router** ``ais/api_export_d3.py``：``MOUNTED_IN_SERVER=False``，11 条路由；
-     主 ``ais/server.py`` 未挂载（openapi paths 无 export-d3），单独 include 可工作；
+ 10. **独立 router** ``ais/api_export_d3.py``：``MOUNTED_IN_SERVER=True``（统一挂载 D 系列棒），11 条路由；
+     主 ``ais/server.py`` 已 include（openapi paths 含 export-d3，零重名）；
  11. **API 端到端**：字节流 + ``Content-Disposition`` + ``X-AIS-Export-*`` 头 + ``?meta=1``；
      夹具 ``fixture=P01``（沙箱真建）与 ``project_id+version``（STEP / 仅 STL）来源；
      路径穿越 / 白名单外 / 符号链接不逃逸 / 缺字段 / 错用字段 / 坏文件全部结构化拒绝且不泄路径；
- 12. **受保护守卫**：11 个受保护文件 + ``ais/server.py`` 相对 ``8c2deb9``（原基线 ``f5b1f1a``）严格 0 字节；
+ 12. **受保护守卫**：11 个受保护文件相对 ``8c2deb9``（原基线 ``f5b1f1a``）严格 0 字节；
+     ``ais/server.py`` 单列只增不删 ≤ +12 行（统一挂载 D 系列）；
      ``pyproject.toml`` 0 字节、AST 零新依赖、socket 拦截零外呼、新增文件零本机路径 / 密钥、
      ``docs/PROGRESS.md`` 当前状态顶部区块含 D3 记录行（D3 → D2 → D1 相对顺序，允许更新条目如 D4 在其上）。
 """
@@ -811,10 +812,10 @@ def test_soft_raster_helpers_validate_and_rasterize_directly():
 
 
 # =========================================================================== #
-# 10) API：capabilities + 独立 router 不挂主 server
+# 10) API：capabilities + router 已统一挂载进主 server
 # =========================================================================== #
-def test_router_not_mounted_in_main_app_and_mountable_separately(tmp_path):
-    assert MOUNTED_IN_SERVER is False
+def test_router_mounted_in_main_app_and_route_inventory(tmp_path):
+    assert MOUNTED_IN_SERVER is True
     router = build_export_d3_router()
     paths = [getattr(r, "path", None) for r in router.routes]
     assert len(paths) == 11
@@ -830,22 +831,16 @@ def test_router_not_mounted_in_main_app_and_mountable_separately(tmp_path):
     settings.data_dir = tmp_path / "data"
     main = create_app(settings=settings, enable_live_vlm=False)
     main_paths = set(main.openapi()["paths"].keys())
-    assert not any(p.startswith("/api/v2/export-d3") for p in main_paths)
+    assert all(f"/api/v2/export-d3/{'blender-py' if f == 'blender_py' else f}" in main_paths for f in M.D3_EXPORT_ORDER)
+    assert f"{API_PREFIX}/capabilities" in main_paths
     # 现有路由仍在
     for existing in ("/api/v2/export/glb", "/api/v2/export/formats", "/api/v2/drawing/svg", "/api/v2/render/status"):
         assert existing in main_paths
-
-    # 额外 include 到主应用即可工作（零重名、既有路由零冲突）
-    before = len(main_paths)
-    main.include_router(build_export_d3_router())
-    merged = set(main.openapi()["paths"].keys())
-    assert len(merged) == before + 11
-    assert all(f"/api/v2/export-d3/{'blender-py' if f == 'blender_py' else f}" in merged for f in M.D3_EXPORT_ORDER)
     tc = TestClient(main)
     r = tc.get("/api/v2/export-d3/capabilities")
     assert r.status_code == 200
     doc = r.json()
-    assert doc["ok"] is True and doc["count"] == 10 and doc["mounted_in_server"] is False
+    assert doc["ok"] is True and doc["count"] == 10 and doc["mounted_in_server"] is True
     assert len(doc["routes"]) == 11
 
 
@@ -855,7 +850,7 @@ def test_api_capabilities_and_error_envelope(api_env):
     assert r.status_code == 200
     doc = r.json()
     assert doc["module"] == "export_d3" and doc["count"] == 10
-    assert doc["mounted_in_server"] is False
+    assert doc["mounted_in_server"] is True
     idx = doc["format_index"]
     assert idx["mp4"]["available"] is False and idx["mp4"]["kind"] == "binary"
     assert idx["scad"]["kind"] == "source_script" and idx["fcmacro"]["kind"] == "source_script"
@@ -1210,13 +1205,20 @@ def test_protected_files_and_server_py_zero_byte_diff():
         pytest.skip("git not available")
     if which.returncode != 0:
         pytest.skip("base commit not available in this clone")
-    protected = [*PROTECTED, "ais/server.py"]
+    protected = [*PROTECTED]
     diff = subprocess.run(["git", "diff", "--numstat", BASE_COMMIT, "--", *protected], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
     assert diff.returncode == 0, diff.stderr
-    assert diff.stdout.strip() == "", f"protected files / server.py changed vs base: {diff.stdout}"
+    assert diff.stdout.strip() == "", f"protected files changed vs base: {diff.stdout}"
     changed = subprocess.run(["git", "status", "--porcelain", "--", *protected], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
     assert changed.returncode == 0
-    assert changed.stdout.strip() == "", f"protected files / server.py touched: {changed.stdout}"
+    assert changed.stdout.strip() == "", f"protected files touched: {changed.stdout}"
+    # 统一挂载 D 系列棒：ais/server.py 单列为「只增不删、最多 +12 行」（D2/D3/D4/D7 各 3 行）
+    server_diff = subprocess.run(["git", "diff", "--numstat", BASE_COMMIT, "--", "ais/server.py"], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
+    assert server_diff.returncode == 0, server_diff.stderr
+    if server_diff.stdout.strip():
+        added_s, deleted_s, _rest = server_diff.stdout.strip().split("\t", 2)
+        assert int(deleted_s) == 0, f"ais/server.py deleted lines vs base: {server_diff.stdout}"
+        assert int(added_s) <= 12, f"ais/server.py added more than the allowed 12 mount lines (D2~D7): {server_diff.stdout}"
     # pyproject.toml 在受保护 11 文件内，零字节改动即零新依赖
     assert (REPO_ROOT / "pyproject.toml").stat().st_size > 0
     assert (REPO_ROOT / "ais" / "assembly" / "drawing_svg.py").stat().st_size > 0

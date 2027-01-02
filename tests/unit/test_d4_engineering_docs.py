@@ -22,9 +22,10 @@
   7. 独立 API TestClient 全闭环：GET capabilities + 5 个 POST（JSON 与下载附件）、受控夹具
      ``fixture=P01`` 沙箱真建、路径安全（穿越 / 控制字符 / 相对路径 / 白名单外 / 符号链接逃逸 /
      空文件 / 错误后缀 / 无白名单），错误信封不回显本机路径。
-  8. 守卫：11 个受保护文件 + ``ais/server.py`` 相对基线 ``e343214…``（原基线 ``f5b1f1a…``）严格 0 字节；零新依赖
+  8. 守卫：11 个受保护文件相对基线 ``e343214…``（原基线 ``f5b1f1a…``）严格 0 字节；
+     ``ais/server.py`` 单列只增不删 ≤ +12 行（统一挂载 D 系列）；零新依赖
      AST；零外呼（socket 拦截）；新增文件零本机路径/密钥；``docs/PROGRESS.md`` D4 行位于 D3 → D2 → D1 → 统一挂载… 之上
-     （D5 rebase 时按 #635 同口径最小放宽为相对顺序，允许更新的 D5 排在 D4 之上）；``ais/api_docs_gen.MOUNTED_IN_SERVER is False`` 且 ``server.py`` 无引用。
+     （D5 rebase 时按 #635 同口径最小放宽为相对顺序，允许更新的 D5 排在 D4 之上）；``ais/api_docs_gen.MOUNTED_IN_SERVER is True`` 且 ``server.py`` 已 include。
 """
 
 from __future__ import annotations
@@ -960,14 +961,15 @@ def test_dfm_advice_errors(p_steps, tmp_path):
 # =========================================================================== #
 # 6) 独立 API TestClient 全闭环
 # =========================================================================== #
-def test_api_capabilities_and_unmounted():
+def test_api_capabilities_and_mounted():
     import ais.api_docs_gen as api_mod
     import ais.server as server_mod
 
-    assert api_mod.MOUNTED_IN_SERVER is False
+    assert api_mod.MOUNTED_IN_SERVER is True
     assert api_mod.ROUTER_PREFIX == "/api/v2/docs"
     server_src = Path(server_mod.__file__).read_text(encoding="utf-8")
-    assert "api_docs_gen" not in server_src and "docs_gen" not in server_src
+    assert "from ais.api_docs_gen import build_docs_gen_router" in server_src
+    assert "app.include_router(build_docs_gen_router())" in server_src
     api = api_mod.build_docs_gen_router()
     routes = {(tuple(sorted(r.methods)), r.path) for r in api.routes}
     assert (("GET",), "/api/v2/docs/capabilities") in routes
@@ -980,7 +982,7 @@ def test_api_capabilities_and_unmounted():
     r = tc.get("/api/v2/docs/capabilities")
     assert r.status_code == 200
     cap = r.json()
-    assert cap["module"] == "engineering_docs_api" and cap["mounted_in_server"] is False
+    assert cap["module"] == "engineering_docs_api" and cap["mounted_in_server"] is True
     assert cap["offline"] is True and cap["outbound_network"] is False
     assert cap["new_dependencies"] is False and cap["requires_api_key"] is False
     assert [d["id"] for d in cap["deliverables"]] == ["section_view", "detail_view", "assembly_guide", "design_report", "dfm_advice"]
@@ -1181,14 +1183,21 @@ def test_protected_files_and_server_py_zero_byte_diff():
         pytest.skip("git not available")
     if which.returncode != 0:
         pytest.skip("base commit not available in this clone")
-    targets = [*PROTECTED_11, "ais/server.py"]
+    targets = [*PROTECTED_11]
     res = _git("diff", "--numstat", BASE_COMMIT, "--", *targets)
     assert res.returncode == 0, res.stderr
     lines = [ln for ln in res.stdout.strip().splitlines() if ln.strip()]
-    assert lines == [], f"protected files / server.py changed: {lines}"
+    assert lines == [], f"protected files changed: {lines}"
     st = _git("status", "--porcelain", "--", *targets)
     assert st.returncode == 0
     assert st.stdout.strip() == "", st.stdout
+    # 统一挂载 D 系列棒：ais/server.py 单列为「只增不删、最多 +12 行」（D2/D3/D4/D7 各 3 行）
+    sres = _git("diff", "--numstat", BASE_COMMIT, "--", "ais/server.py")
+    assert sres.returncode == 0, sres.stderr
+    if sres.stdout.strip():
+        added_s, deleted_s, _rest = sres.stdout.strip().split("\t", 2)
+        assert int(deleted_s) == 0, f"ais/server.py deleted lines: {sres.stdout}"
+        assert int(added_s) <= 12, f"ais/server.py added more than the allowed 12 mount lines (D2~D7): {sres.stdout}"
 
 
 def test_zero_new_dependencies_and_zero_outbound(monkeypatch, p_steps):

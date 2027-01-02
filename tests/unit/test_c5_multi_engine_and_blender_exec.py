@@ -19,7 +19,7 @@
     参数与脚本注入防护 / unavailable 诚实脚本草案 / stub CLI 真子进程执行成功、超时、几何失配；
   * API：``/api/v2/engines/status``、``/script``（含 download）、``/execute``（默认 403、
     开开关未装 503、build123d 422、stub 200、注入执行器 200）；
-  * 11 个受保护文件相对 C5 基线 0 字节 + ``ais/server.py`` 只增不删 ≤ +9 行（C5 3 行 + C6 3 行 + C7 3 行）；
+  * 11 个受保护文件相对 C5 基线 0 字节 + ``ais/server.py`` 只增不删 ≤ +21 行（C5 3 + C6 3 + C7 3 + D2/D3/D4/D7 12）；
   * 新增/修改文件零本机绝对路径与密钥形态。
 """
 
@@ -1340,7 +1340,7 @@ def test_existing_endpoints_and_openapi_paths_unaffected(api_client):
 
 
 # --------------------------------------------------------------------------- #
-# 9) 受保护文件 0 字节 + server.py 只增不删 ≤ +9 行（C5 + C6 + C7）
+# 9) 受保护文件 0 字节 + server.py 只增不删 ≤ +21 行（C5 + C6 + C7 + D2~D7）
 # --------------------------------------------------------------------------- #
 def test_protected_files_zero_bytes_and_server_delta_vs_c5_base():
     protected = [
@@ -1383,10 +1383,10 @@ def test_protected_files_zero_bytes_and_server_delta_vs_c5_base():
         cwd=REPO_ROOT, capture_output=True, text=True, timeout=30,
     )
     assert server_diff.returncode == 0, server_diff.stderr
-    assert server_diff.stdout.strip(), "ais/server.py should add the C5+C6+C7 mount lines (9) vs base"
+    assert server_diff.stdout.strip(), "ais/server.py should add the C5+C6+C7+D2~D7 mount lines (21) vs base"
     added_s, deleted_s, _rest = server_diff.stdout.strip().split("\t", 2)
     assert int(deleted_s) == 0, f"ais/server.py deleted lines: {server_diff.stdout}"
-    assert int(added_s) <= 9, f"ais/server.py added more than the allowed 9 mount lines (C5 + C6 + C7): {server_diff.stdout}"
+    assert int(added_s) <= 21, f"ais/server.py added more than the allowed 21 mount lines (C5 + C6 + C7 + D2~D7): {server_diff.stdout}"
 
 
 def test_new_c5_files_have_no_local_paths_or_secrets():

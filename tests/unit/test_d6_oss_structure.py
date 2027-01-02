@@ -364,13 +364,22 @@ def test_api_md_matches_create_app_openapi_routes(tmp_path):
 
     # Unmounted independent routers must be listed honestly (and never duplicated in the mounted block).
     factories = {
-        "prompt_eng": build_prompt_eng_router,
         "reverse": build_reverse_router,
         "v2_contract": build_v2_contract_router,
+    }
+    # D2 / D3 / D4 / D7 已统一挂载：实际路由全部出现在主应用 OpenAPI 与已挂载清单里
+    mounted_d = {
+        "prompt_eng": build_prompt_eng_router,
         "export_d3": build_export_d3_router,
         "docs_gen": build_docs_gen_router,
         "advanced_d7": build_advanced_d7_router,
     }
+    for label, factory in mounted_d.items():
+        sub = FastAPI()
+        sub.include_router(factory())
+        d_ops = _route_ops(sub)
+        assert d_ops and d_ops <= actual, f"unexpected routes for mounted {label}: {sorted(d_ops - actual)[:10]}"
+        assert d_ops <= doc_ops, f"mounted {label} routes missing from docs/API.md: {sorted(d_ops - doc_ops)[:10]}"
     expected_unmounted: set[tuple[str, str, str]] = set()
     for label, factory in factories.items():
         sub = FastAPI()
@@ -452,25 +461,46 @@ def test_protected_files_and_server_py_zero_byte_diff():
         pytest.skip("base commit not available in this clone")
 
     assert len(PROTECTED_FILES) == 11
-    untouched = [*PROTECTED_FILES, "ais/server.py"]
     diff = subprocess.run(
-        ["git", "diff", "--numstat", BASE_COMMIT, "--", *untouched],
+        ["git", "diff", "--numstat", BASE_COMMIT, "--", *PROTECTED_FILES],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         timeout=30,
     )
     assert diff.returncode == 0, diff.stderr
-    assert diff.stdout.strip() == "", f"D6 must leave 11 protected files + server.py byte-identical: {diff.stdout}"
+    assert diff.stdout.strip() == "", f"D6 must leave 11 protected files byte-identical: {diff.stdout}"
 
     status = subprocess.run(
-        ["git", "status", "--porcelain", "--", *untouched],
+        ["git", "status", "--porcelain", "--", *PROTECTED_FILES],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         timeout=30,
     )
     assert status.returncode == 0 and status.stdout.strip() == "", status.stdout
+
+    # 统一挂载 D 系列棒：ais/server.py 单列为「只增不删、最多 +12 行」（D2/D3/D4/D7 各 3 行）
+    server_diff = subprocess.run(
+        ["git", "diff", "--numstat", BASE_COMMIT, "--", "ais/server.py"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert server_diff.returncode == 0, server_diff.stderr
+    if server_diff.stdout.strip():
+        added_s, deleted_s, _rest = server_diff.stdout.strip().split("\t", 2)
+        assert int(deleted_s) == 0, f"ais/server.py deleted lines vs base: {server_diff.stdout}"
+        assert int(added_s) <= 12, f"ais/server.py added more than the allowed 12 mount lines (D2~D7): {server_diff.stdout}"
+    server_status = subprocess.run(
+        ["git", "status", "--porcelain", "--", "ais/server.py"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert server_status.returncode == 0, server_status.stderr
 
 
 def test_docs_relative_links_resolve_and_license_is_apache():

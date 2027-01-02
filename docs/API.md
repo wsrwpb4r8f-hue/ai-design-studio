@@ -9,7 +9,7 @@
 - 默认只绑定回环地址 `127.0.0.1`，**没有内置登录鉴权**；请勿直接暴露公网。
 - 多数 `/api/v2/*` 路由返回统一 JSON 信封（如 `{ok, module, error}` 或 `{ok, code, http_status, message}`），失败按模块返回 400/403/404/409/422/429/501/502/503。
 - 付费 / 外部调用默认 fail-closed：`AIS_ENABLE_LIVE_VLM=0`（live 识图 403）、`AIS_ENABLE_MULTI_ENGINE_EXECUTE=0`（多引擎执行 403）、`AIS_ENABLE_RENDER_EXECUTE=0`（Blender 执行 403）。
-- 主应用已挂载路由统计：**82 条路径 / 88 个操作**（不含 `/api/openapi.json`、`/api/docs`、`/`、`/static` 等框架/静态路由）。
+- 主应用已挂载路由统计：**122 条路径 / 128 个操作**（不含 `/api/openapi.json`、`/api/docs`、`/`、`/static` 等框架/静态路由）；含统一挂载的 D2（11）/ D3（11）/ D4（6）/ D7（12）共 40 个操作。
 
 ## 已挂载路由（主应用 `create_app()`）
 
@@ -167,11 +167,9 @@
 | `POST` | `/api/v2/connector/settlements/{settle_entry_id}/reverse` | Connector Reverse Settlement |
 | `GET` | `/api/v2/connector/status` | Connector Status |
 
-## 尚未统一挂载的独立路由模块
+### 提示词工程（`/api/v2/prompt-eng/*`，`ais/api_prompt_eng.py`）
 
-以下模块在仓库中存在并可用独立 `FastAPI` app / `TestClient` 测试，但**尚未**通过 `ais/server.py` 挂进主应用（`MOUNTED_IN_SERVER = False` 或仅契约草案），因此不在上面的主应用清单里：
-
-### D2 提示词工程 — `ais/api_prompt_eng.py`（`MOUNTED_IN_SERVER = False`，工厂 `build_prompt_eng_router()` / `create_prompt_eng_app()`）
+原始 vs 优化对比保留 / 18 条规则矛盾检查 / 透明打分设计路线推荐 / 多轮对话修改（确认与回退点）；确定性规则引擎，零 LLM 调用、零外呼。`MOUNTED_IN_SERVER = True`（统一挂载）。
 
 | 方法 | 路径 | OpenAPI 摘要 |
 |---|---|---|
@@ -186,6 +184,60 @@
 | `POST` | `/api/v2/prompt-eng/sessions/{session_id}/rollback` | Post Rollback |
 | `GET` | `/api/v2/prompt-eng/sessions/{session_id}/rollback-points` | Get Rollback Points |
 | `GET` | `/api/v2/prompt-eng/status` | Get Status |
+
+### 导出补齐（模块 J）（`/api/v2/export-d3/*`，`ais/api_export_d3.py`）
+
+PNG / JPG / SVG / PDF 真导出、MP4 / `.FCStd` / `.blend` 诚实不可用（503）、OpenSCAD `.scad` / FreeCAD `.FCMacro` / Blender 工程包；`GET capabilities` 实时探测各格式与后端可用性。`MOUNTED_IN_SERVER = True`（统一挂载）。
+
+| 方法 | 路径 | OpenAPI 摘要 |
+|---|---|---|
+| `GET` | `/api/v2/export-d3/capabilities` | Capabilities Endpoint |
+| `POST` | `/api/v2/export-d3/svg` | Export Svg Endpoint |
+| `POST` | `/api/v2/export-d3/png` | Export Png Endpoint |
+| `POST` | `/api/v2/export-d3/jpg` | Export Jpg Endpoint |
+| `POST` | `/api/v2/export-d3/pdf` | Export Pdf Endpoint |
+| `POST` | `/api/v2/export-d3/mp4` | Export Mp4 Endpoint |
+| `POST` | `/api/v2/export-d3/scad` | Export Scad Endpoint |
+| `POST` | `/api/v2/export-d3/fcstd` | Export Fcstd Endpoint |
+| `POST` | `/api/v2/export-d3/fcmacro` | Export Fcmacro Endpoint |
+| `POST` | `/api/v2/export-d3/blend` | Export Blend Endpoint |
+| `POST` | `/api/v2/export-d3/blender-py` | Export Blender Py Endpoint |
+
+### 工程文档补齐（模块 K）（`/api/v2/docs/*`，`ais/api_docs_gen.py`）
+
+剖视图 SVG / 局部放大图 SVG / 装配说明 / 设计说明书 / 加工建议（Markdown+JSON）+ `GET capabilities`。`MOUNTED_IN_SERVER = True`（统一挂载）。
+
+| 方法 | 路径 | OpenAPI 摘要 |
+|---|---|---|
+| `GET` | `/api/v2/docs/capabilities` | Capabilities Endpoint |
+| `POST` | `/api/v2/docs/section-view` | Section View Endpoint |
+| `POST` | `/api/v2/docs/detail-view` | Detail View Endpoint |
+| `POST` | `/api/v2/docs/assembly-guide` | Assembly Guide Endpoint |
+| `POST` | `/api/v2/docs/design-report` | Design Report Endpoint |
+| `POST` | `/api/v2/docs/dfm-advice` | Dfm Advice Endpoint |
+
+### 复杂曲面与高级工程分析（`/api/v2/advanced/*`，`ais/api_advanced_d7.py`）
+
+放样 / 扫掠 / 旋转 / 翅片散热体 / 周期样条拉伸 / 圆角倒角过渡体真 B-rep 建模与 STEP/STL 导出、质心与转动惯量张量、稳定性、一维稳态导热、欧拉屈曲、3D 打印悬垂/支撑风险；FEA / CFD / 模态 / 疲劳恒诚实不可用（503 `SOLVER_UNAVAILABLE`，绝不输出伪造数值）。`MOUNTED_IN_SERVER = True`（统一挂载）。
+
+| 方法 | 路径 | OpenAPI 摘要 |
+|---|---|---|
+| `GET` | `/api/v2/advanced/capabilities` | Capabilities Endpoint |
+| `POST` | `/api/v2/advanced/surfaces/build` | Surfaces Build Endpoint |
+| `POST` | `/api/v2/advanced/surfaces/export` | Surfaces Export Endpoint |
+| `POST` | `/api/v2/advanced/analysis/inertia` | Analysis Inertia Endpoint |
+| `POST` | `/api/v2/advanced/analysis/stability` | Analysis Stability Endpoint |
+| `POST` | `/api/v2/advanced/analysis/thermal` | Analysis Thermal Endpoint |
+| `POST` | `/api/v2/advanced/analysis/buckling` | Analysis Buckling Endpoint |
+| `POST` | `/api/v2/advanced/analysis/overhang` | Analysis Overhang Endpoint |
+| `POST` | `/api/v2/advanced/fea` | Advanced Fea Endpoint |
+| `POST` | `/api/v2/advanced/cfd` | Advanced Cfd Endpoint |
+| `POST` | `/api/v2/advanced/modal` | Advanced Modal Endpoint |
+| `POST` | `/api/v2/advanced/fatigue` | Advanced Fatigue Endpoint |
+
+## 尚未统一挂载的独立路由模块
+
+以下模块在仓库中存在并可用独立 `FastAPI` app / `TestClient` 测试，但**尚未**通过 `ais/server.py` 挂进主应用（`MOUNTED_IN_SERVER = False` 或仅契约草案），因此不在上面的主应用清单里：
 
 ### C4 网格体检 / 逆向能力 — `ais/api_reverse.py`（`MOUNTED_IN_SERVER = False`，工厂 `build_reverse_router()`）
 
@@ -205,56 +257,6 @@
 | `POST` | `/api/v2/sessions/{session_id}/clarify` | Clarify Session |
 | `POST` | `/api/v2/sessions/{session_id}/downgrade` | Downgrade Session |
 
-### D3 导出补齐（模块 J）— `ais/api_export_d3.py`（`MOUNTED_IN_SERVER = False`，工厂 `build_export_d3_router()` / `create_export_d3_app()`；11 条 `/api/v2/export-d3/*`）
-
-PNG / JPG / SVG / PDF 真导出、MP4 / `.FCStd` / `.blend` 诚实不可用（503）、OpenSCAD `.scad` / FreeCAD `.FCMacro` / Blender 工程包；`GET capabilities` 实时探测各格式与后端可用性。
-
-| 方法 | 路径 | OpenAPI 摘要 |
-|---|---|---|
-| `GET` | `/api/v2/export-d3/capabilities` | Capabilities Endpoint |
-| `POST` | `/api/v2/export-d3/svg` | Export Svg Endpoint |
-| `POST` | `/api/v2/export-d3/png` | Export Png Endpoint |
-| `POST` | `/api/v2/export-d3/jpg` | Export Jpg Endpoint |
-| `POST` | `/api/v2/export-d3/pdf` | Export Pdf Endpoint |
-| `POST` | `/api/v2/export-d3/mp4` | Export Mp4 Endpoint |
-| `POST` | `/api/v2/export-d3/scad` | Export Scad Endpoint |
-| `POST` | `/api/v2/export-d3/fcstd` | Export Fcstd Endpoint |
-| `POST` | `/api/v2/export-d3/fcmacro` | Export Fcmacro Endpoint |
-| `POST` | `/api/v2/export-d3/blend` | Export Blend Endpoint |
-| `POST` | `/api/v2/export-d3/blender-py` | Export Blender Py Endpoint |
-
-### D4 工程文档补齐（模块 K）— `ais/api_docs_gen.py`（`MOUNTED_IN_SERVER = False`，工厂 `build_docs_gen_router()`；6 条 `/api/v2/docs/*`）
-
-剖视图 SVG / 局部放大图 SVG / 装配说明 / 设计说明书 / 加工建议（Markdown+JSON）+ `GET capabilities`。
-
-| 方法 | 路径 | OpenAPI 摘要 |
-|---|---|---|
-| `GET` | `/api/v2/docs/capabilities` | Capabilities Endpoint |
-| `POST` | `/api/v2/docs/section-view` | Section View Endpoint |
-| `POST` | `/api/v2/docs/detail-view` | Detail View Endpoint |
-| `POST` | `/api/v2/docs/assembly-guide` | Assembly Guide Endpoint |
-| `POST` | `/api/v2/docs/design-report` | Design Report Endpoint |
-| `POST` | `/api/v2/docs/dfm-advice` | Dfm Advice Endpoint |
-
-### D7 复杂曲面与高级工程分析 — `ais/api_advanced_d7.py`（`MOUNTED_IN_SERVER = False`，工厂 `build_advanced_d7_router()` / `create_advanced_d7_app()`；12 条 `/api/v2/advanced/*`）
-
-放样 / 扫掠 / 旋转 / 翅片散热体 / 周期样条拉伸 / 圆角倒角过渡体真 B-rep 建模与 STEP/STL 导出、质心与转动惯量张量、稳定性、一维稳态导热、欧拉屈曲、3D 打印悬垂/支撑风险；FEA / CFD / 模态 / 疲劳恒诚实不可用（503 `SOLVER_UNAVAILABLE`，绝不输出伪造数值）。
-
-| 方法 | 路径 | OpenAPI 摘要 |
-|---|---|---|
-| `GET` | `/api/v2/advanced/capabilities` | Capabilities Endpoint |
-| `POST` | `/api/v2/advanced/surfaces/build` | Surfaces Build Endpoint |
-| `POST` | `/api/v2/advanced/surfaces/export` | Surfaces Export Endpoint |
-| `POST` | `/api/v2/advanced/analysis/inertia` | Analysis Inertia Endpoint |
-| `POST` | `/api/v2/advanced/analysis/stability` | Analysis Stability Endpoint |
-| `POST` | `/api/v2/advanced/analysis/thermal` | Analysis Thermal Endpoint |
-| `POST` | `/api/v2/advanced/analysis/buckling` | Analysis Buckling Endpoint |
-| `POST` | `/api/v2/advanced/analysis/overhang` | Analysis Overhang Endpoint |
-| `POST` | `/api/v2/advanced/fea` | Advanced Fea Endpoint |
-| `POST` | `/api/v2/advanced/cfd` | Advanced Cfd Endpoint |
-| `POST` | `/api/v2/advanced/modal` | Advanced Modal Endpoint |
-| `POST` | `/api/v2/advanced/fatigue` | Advanced Fatigue Endpoint |
-
 ## 主应用已挂载路由（机器可读清单）
 
 下面代码块与 `create_app()` 的 OpenAPI `(METHOD, path)` 集合逐条对应，供测试自动比对：
@@ -271,6 +273,18 @@ POST /api/projects/{pid}/params
 GET /api/projects/{pid}/versions
 GET /api/projects/{pid}/versions/{version}
 GET /api/projects/{pid}/versions/{version}/artifacts/{kind}
+POST /api/v2/advanced/analysis/buckling
+POST /api/v2/advanced/analysis/inertia
+POST /api/v2/advanced/analysis/overhang
+POST /api/v2/advanced/analysis/stability
+POST /api/v2/advanced/analysis/thermal
+GET /api/v2/advanced/capabilities
+POST /api/v2/advanced/cfd
+POST /api/v2/advanced/fatigue
+POST /api/v2/advanced/fea
+POST /api/v2/advanced/modal
+POST /api/v2/advanced/surfaces/build
+POST /api/v2/advanced/surfaces/export
 POST /api/v2/assembly/bom
 POST /api/v2/assembly/interference
 GET /api/v2/assembly/iso-fits
@@ -296,6 +310,12 @@ POST /api/v2/connector/jobs/{job_id}/progress
 POST /api/v2/connector/maintenance/reap-leases
 POST /api/v2/connector/settlements/{settle_entry_id}/reverse
 GET /api/v2/connector/status
+POST /api/v2/docs/assembly-guide
+GET /api/v2/docs/capabilities
+POST /api/v2/docs/design-report
+POST /api/v2/docs/detail-view
+POST /api/v2/docs/dfm-advice
+POST /api/v2/docs/section-view
 POST /api/v2/drawing/clarify
 GET /api/v2/drawing/contract
 POST /api/v2/drawing/extract
@@ -309,6 +329,17 @@ GET /api/v2/engineering/materials
 POST /api/v2/engines/execute
 POST /api/v2/engines/script
 GET /api/v2/engines/status
+POST /api/v2/export-d3/blend
+POST /api/v2/export-d3/blender-py
+GET /api/v2/export-d3/capabilities
+POST /api/v2/export-d3/fcmacro
+POST /api/v2/export-d3/fcstd
+POST /api/v2/export-d3/jpg
+POST /api/v2/export-d3/mp4
+POST /api/v2/export-d3/pdf
+POST /api/v2/export-d3/png
+POST /api/v2/export-d3/scad
+POST /api/v2/export-d3/svg
 POST /api/v2/export/3mf
 POST /api/v2/export/dwg
 POST /api/v2/export/dxf
@@ -336,6 +367,17 @@ POST /api/v2/projects/{project_id}/rollback
 GET /api/v2/projects/{project_id}/versions
 POST /api/v2/projects/{project_id}/versions
 GET /api/v2/projects/{project_id}/versions/{version_id}
+POST /api/v2/prompt-eng/contradictions
+POST /api/v2/prompt-eng/optimize
+POST /api/v2/prompt-eng/routes
+POST /api/v2/prompt-eng/sessions
+GET /api/v2/prompt-eng/sessions/{session_id}
+POST /api/v2/prompt-eng/sessions/{session_id}/cancel
+POST /api/v2/prompt-eng/sessions/{session_id}/confirm
+POST /api/v2/prompt-eng/sessions/{session_id}/messages
+POST /api/v2/prompt-eng/sessions/{session_id}/rollback
+GET /api/v2/prompt-eng/sessions/{session_id}/rollback-points
+GET /api/v2/prompt-eng/status
 POST /api/v2/render/execute
 POST /api/v2/render/export-bundle
 POST /api/v2/render/plan
@@ -353,17 +395,6 @@ POST /api/v2/variants/{workspace_id}/rollback
 ## 尚未挂载路由（机器可读清单）
 
 ```text
-prompt_eng POST /api/v2/prompt-eng/contradictions
-prompt_eng POST /api/v2/prompt-eng/optimize
-prompt_eng POST /api/v2/prompt-eng/routes
-prompt_eng POST /api/v2/prompt-eng/sessions
-prompt_eng GET /api/v2/prompt-eng/sessions/{session_id}
-prompt_eng POST /api/v2/prompt-eng/sessions/{session_id}/cancel
-prompt_eng POST /api/v2/prompt-eng/sessions/{session_id}/confirm
-prompt_eng POST /api/v2/prompt-eng/sessions/{session_id}/messages
-prompt_eng POST /api/v2/prompt-eng/sessions/{session_id}/rollback
-prompt_eng GET /api/v2/prompt-eng/sessions/{session_id}/rollback-points
-prompt_eng GET /api/v2/prompt-eng/status
 reverse POST /api/v2/reverse/analyze
 reverse GET /api/v2/reverse/capabilities
 v2_contract GET /api/v2/contract
@@ -372,33 +403,4 @@ v2_contract DELETE /api/v2/sessions/{session_id}
 v2_contract GET /api/v2/sessions/{session_id}
 v2_contract POST /api/v2/sessions/{session_id}/clarify
 v2_contract POST /api/v2/sessions/{session_id}/downgrade
-export_d3 GET /api/v2/export-d3/capabilities
-export_d3 POST /api/v2/export-d3/svg
-export_d3 POST /api/v2/export-d3/png
-export_d3 POST /api/v2/export-d3/jpg
-export_d3 POST /api/v2/export-d3/pdf
-export_d3 POST /api/v2/export-d3/mp4
-export_d3 POST /api/v2/export-d3/scad
-export_d3 POST /api/v2/export-d3/fcstd
-export_d3 POST /api/v2/export-d3/fcmacro
-export_d3 POST /api/v2/export-d3/blend
-export_d3 POST /api/v2/export-d3/blender-py
-docs_gen GET /api/v2/docs/capabilities
-docs_gen POST /api/v2/docs/section-view
-docs_gen POST /api/v2/docs/detail-view
-docs_gen POST /api/v2/docs/assembly-guide
-docs_gen POST /api/v2/docs/design-report
-docs_gen POST /api/v2/docs/dfm-advice
-advanced_d7 GET /api/v2/advanced/capabilities
-advanced_d7 POST /api/v2/advanced/surfaces/build
-advanced_d7 POST /api/v2/advanced/surfaces/export
-advanced_d7 POST /api/v2/advanced/analysis/inertia
-advanced_d7 POST /api/v2/advanced/analysis/stability
-advanced_d7 POST /api/v2/advanced/analysis/thermal
-advanced_d7 POST /api/v2/advanced/analysis/buckling
-advanced_d7 POST /api/v2/advanced/analysis/overhang
-advanced_d7 POST /api/v2/advanced/fea
-advanced_d7 POST /api/v2/advanced/cfd
-advanced_d7 POST /api/v2/advanced/modal
-advanced_d7 POST /api/v2/advanced/fatigue
 ```

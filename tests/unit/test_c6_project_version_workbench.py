@@ -24,8 +24,8 @@
     以及 400 / 403 / 404 / 409 / 422 错误信封；根目录注入（state / AIS_PROJECTS_DIR /
     settings.data_dir）；统一挂载棒起 C6 路由已挂进 ``ais/server.py``（``MOUNTED_IN_SERVER = True``）。
   * 卫生与边界：零新依赖（AST）、socket 拦截下离线可用、新文件无本机路径 / 密钥、
-    11 个受保护文件相对基线 74086ca 0 字节改动、``ais/server.py`` 单列只增不删 ≤ +9 行
-    （C5 3 行 + C6 挂载 3 行 + C7 挂载 3 行）、PROGRESS 顶部 C6 历史行保留且零本机路径。
+    11 个受保护文件相对基线 74086ca 0 字节改动、``ais/server.py`` 单列只增不删 ≤ +21 行
+    （C5 3 行 + C6 挂载 3 行 + C7 挂载 3 行 + D2/D3/D4/D7 挂载 12 行）、PROGRESS 顶部 C6 历史行保留且零本机路径。
 """
 
 from __future__ import annotations
@@ -1981,9 +1981,8 @@ def test_protected_files_and_server_py_zero_byte_diff():
     )
     assert diff.returncode == 0, diff.stderr
     assert diff.stdout.strip() == "", f"C6 must leave protected files byte-identical: {diff.stdout}"
-    # C5 + C6 + C7 在 ais/server.py 只新增 9 行挂载 /api/v2/engines/*、/api/v2/projects/*、/api/v2/connector/*
-    # （每棒 1 import + 1 注释 + 1 include_router = 3 行）；
-    # 按 #606/#608 同口径：server.py 单列为「只增不删、最多 +9 行」。
+    # C5 + C6 + C7 + D2/D3/D4/D7 在 ais/server.py 共新增 21 行挂载路由（每棒 3 行：1 import + 1 注释 + 1 include_router）；
+    # 按 #606/#608 同口径：server.py 单列为「只增不删、最多 +21 行」。
     server_diff = subprocess.run(
         ["git", "diff", "--numstat", BASE_COMMIT, "--", "ais/server.py"],
         cwd=REPO_ROOT,
@@ -1995,7 +1994,7 @@ def test_protected_files_and_server_py_zero_byte_diff():
     if server_diff.stdout.strip():
         added_s, deleted_s, _rest = server_diff.stdout.strip().split("\t", 2)
         assert int(deleted_s) == 0, f"ais/server.py deleted lines vs {BASE_COMMIT}: {server_diff.stdout}"
-        assert int(added_s) <= 9, f"ais/server.py added more than the allowed 9 mount lines (C5 + C6 + C7): {server_diff.stdout}"
+        assert int(added_s) <= 21, f"ais/server.py added more than the allowed 21 mount lines (C5 + C6 + C7 + D2~D7): {server_diff.stdout}"
     status = subprocess.run(
         ["git", "status", "--porcelain", "--", *PROTECTED_FILES, "ais/server.py"],
         cwd=REPO_ROOT,

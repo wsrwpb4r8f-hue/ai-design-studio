@@ -44,15 +44,19 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ais import __version__
+from ais.api_advanced_d7 import build_advanced_d7_router
 from ais.api_bridge import build_bridge_router
 from ais.api_connector import build_connector_router
+from ais.api_docs_gen import build_docs_gen_router
 from ais.api_drawing import DrawingSessionStore, build_drawing_router
+from ais.api_export_d3 import build_export_d3_router
 from ais.api_export_formats import build_export_formats_router
 from ais.api_engineering import build_engineering_router
 from ais.api_export import build_export_router
 from ais.api_engines import build_engines_router
 from ais.api_multimodal import build_multimodal_router
 from ais.api_phase3 import build_phase3_router
+from ais.api_prompt_eng import build_prompt_eng_router
 from ais.api_projects import build_projects_router
 from ais.api_render import build_render_router
 from ais.api_templates import build_templates_router
@@ -242,6 +246,14 @@ def create_app(
     app.include_router(build_projects_router())
     # C7 本地连接器 ↔ 云端任务: 回环 HMAC-SHA256 签名链路（默认禁用、零真实云 / CAD）
     app.include_router(build_connector_router())
+    # D2 提示词工程: 优化对比 / 18 条矛盾规则 / 路线推荐 / 多轮对话修改（纯规则，零外呼）
+    app.include_router(build_prompt_eng_router())
+    # D3 导出补齐: SVG/PNG/JPG/PDF 真导出 + 原生工程文件（MP4/.FCStd/.blend 诚实 503）
+    app.include_router(build_export_d3_router())
+    # D4 工程文档补齐: 剖视图 / 局部放大图 SVG + 装配说明 / 设计说明书 / 加工建议
+    app.include_router(build_docs_gen_router())
+    # D7 复杂曲面与高级分析: 放样 / 扫掠 / 旋转 / 惯量 / 悬垂 + FEA/CFD/模态/疲劳诚实 503
+    app.include_router(build_advanced_d7_router())
 
     def make_orchestrator() -> SingleAgentOrchestrator:
         return SingleAgentOrchestrator(

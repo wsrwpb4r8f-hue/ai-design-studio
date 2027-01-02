@@ -496,12 +496,12 @@ def test_protected_files_and_server_have_zero_byte_diff_vs_c1_base():
     # __pycache__/untracked artifacts may show up only if outside gitignore; tracked edits must be empty
     dirty_tracked = [ln for ln in status.stdout.splitlines() if not ln.startswith("??")]
     assert not dirty_tracked, f"protected files touched: {dirty_tracked}"
-    # C5 + C6 + C7（后续棒）在 ais/server.py 只新增 9 行挂载 /api/v2/engines/*、/api/v2/projects/*、/api/v2/connector/*
-    # （每棒 1 import + 1 注释 + 1 include_router = 3 行），
-    # 11 个受保护文件仍严格 0 字节；server.py 单列为「只增不删、最多 +9 行」。
+    # C5 + C6 + C7 + D2/D3/D4/D7（后续棒）在 ais/server.py 只新增 21 行挂载 /api/v2/engines/*、/api/v2/projects/*、/api/v2/connector/*
+    # 与 /api/v2/{prompt-eng,export-d3,docs,advanced}/*（每棒 1 import + 1 注释 + 1 include_router = 3 行），
+    # 11 个受保护文件仍严格 0 字节；server.py 单列为「只增不删、最多 +21 行」。
     server_diff = subprocess.run(["git", "diff", "--numstat", BASE_COMMIT, "--", "ais/server.py"], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
     assert server_diff.returncode == 0, server_diff.stderr
     if server_diff.stdout.strip():
         added_s, deleted_s, _rest = server_diff.stdout.strip().split("\t", 2)
         assert int(deleted_s) == 0, f"ais/server.py deleted lines vs {BASE_COMMIT}: {server_diff.stdout}"
-        assert int(added_s) <= 9, f"ais/server.py added more than the allowed 9 mount lines (C5 + C6 + C7): {server_diff.stdout}"
+        assert int(added_s) <= 21, f"ais/server.py added more than the allowed 21 mount lines (C5 + C6 + C7 + D2~D7): {server_diff.stdout}"

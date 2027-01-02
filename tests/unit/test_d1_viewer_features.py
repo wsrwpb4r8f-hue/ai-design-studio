@@ -359,13 +359,19 @@ def test_protected_files_and_server_py_zero_byte_diff_vs_base():
         pytest.skip("git not available")
     if which.returncode != 0:
         pytest.skip("base commit not available in this clone")
-    protected = [*PROTECTED, "ais/server.py"]
-    diff = subprocess.run(["git", "diff", "--numstat", BASE_COMMIT, "--", *protected], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
+    diff = subprocess.run(["git", "diff", "--numstat", BASE_COMMIT, "--", *PROTECTED], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
     assert diff.returncode == 0, diff.stderr
-    assert diff.stdout.strip() == "", f"protected files / server.py changed vs base: {diff.stdout}"
-    changed = subprocess.run(["git", "status", "--porcelain", "--", *protected], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
+    assert diff.stdout.strip() == "", f"protected files changed vs base: {diff.stdout}"
+    changed = subprocess.run(["git", "status", "--porcelain", "--", *PROTECTED], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
     assert changed.returncode == 0
-    assert changed.stdout.strip() == "", f"protected files / server.py touched: {changed.stdout}"
+    assert changed.stdout.strip() == "", f"protected files touched: {changed.stdout}"
+    # 统一挂载 D 系列棒：ais/server.py 单列为「只增不删、最多 +12 行」（D2/D3/D4/D7 各 3 行）
+    server_diff = subprocess.run(["git", "diff", "--numstat", BASE_COMMIT, "--", "ais/server.py"], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
+    assert server_diff.returncode == 0, server_diff.stderr
+    if server_diff.stdout.strip():
+        added_s, deleted_s, _rest = server_diff.stdout.strip().split("\t", 2)
+        assert int(deleted_s) == 0, f"ais/server.py deleted lines vs base: {server_diff.stdout}"
+        assert int(added_s) <= 12, f"ais/server.py added more than the allowed 12 mount lines (D2 + D3 + D4 + D7): {server_diff.stdout}"
     assert (REPO_ROOT / "ais" / "server.py").stat().st_size > 0
 
 

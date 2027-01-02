@@ -17,8 +17,8 @@
   冲正（owner 允许 / editor 权限拒绝 / 防二次冲正）。
 * **诚实与边界**：连接器默认禁用（``enabled=false``、``real_cloud_connected=false``、
   ``real_cad_connected=false``）、禁用时零传输调用、零新依赖（AST）、零外呼、
-  11 个受保护文件相对原基线 ``6412999`` 严格 0 字节改动；``ais/server.py`` 单列为「只增不删、最多 +9 行」
-  （C5 挂载 3 行 + C6 挂载 3 行 + C7 挂载 3 行；统一挂载棒起 ``MOUNTED_IN_SERVER = True``）；新文件无本机路径/密钥。
+  11 个受保护文件相对原基线 ``6412999`` 严格 0 字节改动；``ais/server.py`` 单列为「只增不删、最多 +21 行」
+  （C5 + C6 + C7 + D2/D3/D4/D7 挂载共 21 行；统一挂载棒起 C6/C7 ``MOUNTED_IN_SERVER = True``）；新文件无本机路径/密钥。
 """
 
 from __future__ import annotations
@@ -1707,9 +1707,8 @@ def test_protected_files_and_server_py_zero_byte_diff():
     )
     assert diff.returncode == 0, diff.stderr
     assert diff.stdout.strip() == "", f"C7 must leave protected files byte-identical: {diff.stdout}"
-    # C5 + C6 + C7 在 ais/server.py 只新增 9 行挂载 /api/v2/engines/*、/api/v2/projects/*、/api/v2/connector/*
-    # （每棒 1 import + 1 注释 + 1 include_router = 3 行）；
-    # 按 #606/#608/#609 同口径：server.py 单列为「只增不删、最多 +9 行」。
+    # C5 + C6 + C7 + D2/D3/D4/D7 在 ais/server.py 共新增 21 行挂载路由（每棒 3 行：1 import + 1 注释 + 1 include_router）；
+    # 按 #606/#608/#609 同口径：server.py 单列为「只增不删、最多 +21 行」。
     server_diff = subprocess.run(
         ["git", "diff", "--numstat", BASE_COMMIT, "--", "ais/server.py"],
         cwd=REPO_ROOT,
@@ -1721,7 +1720,7 @@ def test_protected_files_and_server_py_zero_byte_diff():
     if server_diff.stdout.strip():
         added_s, deleted_s, _rest = server_diff.stdout.strip().split("\t", 2)
         assert int(deleted_s) == 0, f"ais/server.py deleted lines vs {BASE_COMMIT}: {server_diff.stdout}"
-        assert int(added_s) <= 9, f"ais/server.py added more than the allowed 9 mount lines (C5 + C6 + C7): {server_diff.stdout}"
+        assert int(added_s) <= 21, f"ais/server.py added more than the allowed 21 mount lines (C5 + C6 + C7 + D2~D7): {server_diff.stdout}"
     status = subprocess.run(
         ["git", "status", "--porcelain", "--", *PROTECTED_FILES, "ais/server.py"],
         cwd=REPO_ROOT,

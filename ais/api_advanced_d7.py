@@ -1,8 +1,7 @@
-"""HTTP API for D7 复杂曲面与高级工程分析（未挂载 router，``MOUNTED_IN_SERVER = False``）。
+"""HTTP API for D7 复杂曲面与高级工程分析（已挂进 ``ais/server.py``，``MOUNTED_IN_SERVER = True``）。
 
-**本 router 暂不挂载进 ``ais/server.py``**（按 brief 不改 ``ais/server.py``）；
-可用 ``create_advanced_d7_app()`` 或把 ``build_advanced_d7_router()`` include 进任意
-FastAPI 应用测试 / 预览。前缀 ``/api/v2/advanced``：
+**本 router 已挂进 ``ais/server.py``**（统一挂载棒起）；也可用 ``create_advanced_d7_app()`` 或
+把 ``build_advanced_d7_router()`` include 进任意 FastAPI 应用测试 / 预览。前缀 ``/api/v2/advanced``：
 
   GET  /api/v2/advanced/capabilities
        曲面目录（loft / sweep / revolve / finned_heatsink / spline_extrude /
@@ -55,7 +54,7 @@ from pydantic import BaseModel, Field
 from ais.engineering import advanced_analysis as AA
 from ais.engineering import advanced_surfaces as AS
 
-MOUNTED_IN_SERVER = False
+MOUNTED_IN_SERVER = True
 API_PREFIX = "/api/v2/advanced"
 MODULE = "advanced_d7"
 MAX_NAME_LEN = 120

@@ -1,7 +1,6 @@
 """HTTP API for D4 工程文档补齐（模块 K）—— 5 项确定性工程文档生成。
 
-**本模块不挂载进 ``ais/server.py``**（``MOUNTED_IN_SERVER = False``；相对基线
-``ais/server.py`` 严格 0 字节改动，待神里绫华审阅后再决定挂载）。
+**本模块已挂进 ``ais/server.py``**（统一挂载棒起 ``MOUNTED_IN_SERVER = True``）。
 
 路由（前缀 ``/api/v2/docs``，只读、离线、零外呼、零密钥）::
 
@@ -58,7 +57,7 @@ from ais.engineering.stress import ANALYTICAL_DISCLAIMER
 
 MODULE_NAME = "engineering_docs_api"
 ROUTER_PREFIX = "/api/v2/docs"
-MOUNTED_IN_SERVER = False
+MOUNTED_IN_SERVER = True
 
 ALLOWED_ROOTS_ENV = "AIS_DOCS_ALLOWED_ROOTS"
 MAX_PATH_LEN = 1024

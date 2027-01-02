@@ -10,10 +10,10 @@
   诚实标明规则打分非仿真 / 非报价；
 * ④ 多轮对话修改：patch 解析 → 合并 → 每轮重新矛盾检查 → 原始/上一版/新版 diff →
   破坏性或矛盾修改拦截但不覆盖当前状态 → 确认 / 取消 → 一键回退任意历史轮次；
-* API（FastAPI TestClient）全部 11 条路由 + 错误信封 + 未挂载 server.py 断言；
+* API（FastAPI TestClient）全部 11 条路由 + 错误信封 + 已挂 server.py 断言（统一挂载棒，`MOUNTED_IN_SERVER = True`）；
 * 环境卫生：零新依赖（AST）、socket 拦截零外呼、新文件无本机路径 / 密钥、
-  11 个受保护文件 + ais/server.py 相对新基线 f5b1f1aa825efb1055d06d4720fcf8c85f280341
-  （原基线 461d5fdb3af3164e62c3cf1762319252d3b28a4c）严格 0 字节、PROGRESS 顶部 D2 行（D1 行紧随其下）。
+  11 个受保护文件严格 0 字节 + ais/server.py 相对新基线 f5b1f1aa825efb1055d06d4720fcf8c85f280341
+  （原基线 461d5fdb3af3164e62c3cf1762319252d3b28a4c）只增不删 ≤ +12 行（统一挂载 D 系列）、PROGRESS 顶部 D2 行（D1 行紧随其下）。
 """
 
 from __future__ import annotations
@@ -1241,7 +1241,7 @@ def test_api_status_and_optimize_endpoints():
     assert st.status_code == 200
     body = st.json()
     assert body["ok"] is True and body["module"] == "prompt_engineering"
-    assert body["mounted_in_server"] is False
+    assert body["mounted_in_server"] is True
     assert body["router_prefix"] == "/api/v2/prompt-eng"
     assert body["engine"] == "deterministic_rule_based"
     assert body["llm_connected"] is False and body["external_calls"] is False
@@ -1533,13 +1533,13 @@ def test_api_error_statuses_and_envelopes():
         assert set(b["error"].keys()) >= {"code", "message"}
 
 
-def test_api_not_mounted_and_route_inventory():
-    assert MOUNTED_IN_SERVER is False
+def test_api_mounted_and_route_inventory():
+    assert MOUNTED_IN_SERVER is True
     assert ROUTER_PREFIX == "/api/v2/prompt-eng"
 
     server_src = (REPO_ROOT / "ais" / "server.py").read_text(encoding="utf-8")
-    for token in ("api_prompt_eng", "prompt_eng", "prompt-eng"):
-        assert token not in server_src, f"ais/server.py must not reference {token!r} in D2"
+    assert "from ais.api_prompt_eng import build_prompt_eng_router" in server_src
+    assert server_src.count("app.include_router(build_prompt_eng_router())") == 1
 
     router = build_prompt_eng_router()
     assert router.prefix == ROUTER_PREFIX
@@ -1714,8 +1714,9 @@ def test_protected_files_and_server_py_zero_byte_diff():
     assert diff.returncode == 0, diff.stderr
     assert diff.stdout.strip() == "", f"D2 must leave 11 protected files byte-identical: {diff.stdout}"
 
-    # ais/server.py 以及 api_projects.py / api_connector.py 在本棒也必须严格 0 字节
-    untouched = ["ais/server.py", "ais/api_projects.py", "ais/api_connector.py"]
+    # 11 个受保护文件 + api_projects.py / api_connector.py 在本棒严格 0 字节；
+    # ais/server.py 为统一挂载 D 系列棒单列「只增不删、最多 +12 行」（D2/D3/D4/D7 各 3 行）
+    untouched = ["ais/api_projects.py", "ais/api_connector.py"]
     diff2 = subprocess.run(
         ["git", "diff", "--numstat", BASE_COMMIT, "--", *untouched],
         cwd=REPO_ROOT,
@@ -1724,7 +1725,19 @@ def test_protected_files_and_server_py_zero_byte_diff():
         timeout=30,
     )
     assert diff2.returncode == 0, diff2.stderr
-    assert diff2.stdout.strip() == "", f"D2 must not touch server.py/api_projects.py/api_connector.py: {diff2.stdout}"
+    assert diff2.stdout.strip() == "", f"D2 must not touch api_projects.py/api_connector.py: {diff2.stdout}"
+    server_diff = subprocess.run(
+        ["git", "diff", "--numstat", BASE_COMMIT, "--", "ais/server.py"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert server_diff.returncode == 0, server_diff.stderr
+    if server_diff.stdout.strip():
+        added_s, deleted_s, _rest = server_diff.stdout.strip().split("\t", 2)
+        assert int(deleted_s) == 0, f"ais/server.py deleted lines vs base: {server_diff.stdout}"
+        assert int(added_s) <= 12, f"ais/server.py added more than the allowed 12 mount lines (D2~D7): {server_diff.stdout}"
 
     status = subprocess.run(
         ["git", "status", "--porcelain", "--", *PROTECTED_FILES, *untouched],

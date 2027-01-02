@@ -1,8 +1,8 @@
 """HTTP API for D3 导出补齐：PNG / JPG / SVG / PDF 真导出 + MP4 诚实状态 + 原生工程文件。
 
-**本 router 暂未挂载进 ``ais/server.py``**（``MOUNTED_IN_SERVER = False``；按 brief 不改
-``ais/server.py``）；可用 ``create_export_d3_app()`` 或把 ``build_export_d3_router()``
-include 进任意 FastAPI 应用测试 / 预览。前缀 ``/api/v2/export-d3``，11 条路由：
+**本 router 已挂进 ``ais/server.py``**（统一挂载棒起 ``MOUNTED_IN_SERVER = True``）；也可用
+``create_export_d3_app()`` 或把 ``build_export_d3_router()`` include 进任意 FastAPI 应用
+测试 / 预览。前缀 ``/api/v2/export-d3``，11 条路由：
 
   GET  /api/v2/export-d3/capabilities
        如实列出 10 种格式（svg / png / jpg / pdf / mp4 / scad / fcstd / fcmacro / blend /
@@ -92,7 +92,7 @@ from ais.export.media_and_native import (
     probe_mp4,
 )
 
-MOUNTED_IN_SERVER = False
+MOUNTED_IN_SERVER = True
 API_PREFIX = "/api/v2/export-d3"
 MAX_NAME_LEN = 120
 

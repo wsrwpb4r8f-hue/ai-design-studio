@@ -5,7 +5,7 @@
 
   * 主应用 OpenAPI 完整路由表：路径 + 方法零重名、operationId 零重复；C6 14 条
     ``/api/v2/projects/*`` 与 C7 17 条 ``/api/v2/connector/*`` 全部已挂载；
-  * ``ais/server.py`` 相对挂载基线 ``461d5fd`` 精确 ``+6/-0`` 行（C6 3 行 + C7 3 行），
+  * ``ais/server.py`` 相对挂载基线 ``461d5fd`` 精确 ``+18/-0`` 行（C6 3 行 + C7 3 行 + 后续统一挂载 D 系列棒 D2/D3/D4/D7 12 行），
     11 个受保护文件严格 0 字节改动；
   * C6 经主应用全流程：建项目 → 提交不可变快照 v1/v2 → 从历史版本切分支 → 分支提交 →
     diff → 无损安全回退 → 回退到当前头 409 → 完整性自检；篡改检出
@@ -233,7 +233,7 @@ def test_main_app_route_table_unique_and_c6_c7_mounted(tmp_path: Path):
     assert "/api/v2/projects" in routed_prefixes and "/api/v2/connector" in routed_prefixes
 
 
-def test_server_py_mount_delta_is_exact_six_lines_and_protected_files_untouched():
+def test_server_py_mount_delta_c6_c7_then_d_series_and_protected_files_untouched():
     try:
         probe = subprocess.run(
             ["git", "cat-file", "-e", MOUNT_BASE_COMMIT + "^{commit}"],
@@ -256,9 +256,9 @@ def test_server_py_mount_delta_is_exact_six_lines_and_protected_files_untouched(
     assert numstat.returncode == 0, numstat.stderr
     parts = numstat.stdout.strip().split("\t")
     assert len(parts) == 3 and parts[2] == "ais/server.py", numstat.stdout
-    assert parts[0] == "6" and parts[1] == "0", f"ais/server.py must be exactly +6/-0 vs mount base: {numstat.stdout}"
+    assert parts[0] == "18" and parts[1] == "0", f"ais/server.py must be exactly +18/-0 vs mount base: {numstat.stdout}"
 
-    # 新增的 6 行必须是 C6 + C7 的 3+3 挂载行（只增不删、无夹带）
+    # 新增的 18 行必须是 C6 + C7 的 3+3 挂载行与后续 D2/D3/D4/D7 的 3×4 挂载行（只增不删、无夹带）
     diff = subprocess.run(
         ["git", "diff", MOUNT_BASE_COMMIT, "--", "ais/server.py"],
         cwd=REPO_ROOT,
@@ -271,12 +271,24 @@ def test_server_py_mount_delta_is_exact_six_lines_and_protected_files_untouched(
     removed_lines = [ln[1:] for ln in diff.stdout.splitlines() if ln.startswith("-") and not ln.startswith("---")]
     assert removed_lines == [], f"ais/server.py must not delete any line: {removed_lines}"
     assert added_lines == [
+        "from ais.api_advanced_d7 import build_advanced_d7_router",
         "from ais.api_connector import build_connector_router",
+        "from ais.api_docs_gen import build_docs_gen_router",
+        "from ais.api_export_d3 import build_export_d3_router",
+        "from ais.api_prompt_eng import build_prompt_eng_router",
         "from ais.api_projects import build_projects_router",
         "    # C6 项目 / 版本工作台: 不可变快照、分支、diff、安全回退（本地 JSON，零外呼）",
         "    app.include_router(build_projects_router())",
         "    # C7 本地连接器 ↔ 云端任务: 回环 HMAC-SHA256 签名链路（默认禁用、零真实云 / CAD）",
         "    app.include_router(build_connector_router())",
+        "    # D2 提示词工程: 优化对比 / 18 条矛盾规则 / 路线推荐 / 多轮对话修改（纯规则，零外呼）",
+        "    app.include_router(build_prompt_eng_router())",
+        "    # D3 导出补齐: SVG/PNG/JPG/PDF 真导出 + 原生工程文件（MP4/.FCStd/.blend 诚实 503）",
+        "    app.include_router(build_export_d3_router())",
+        "    # D4 工程文档补齐: 剖视图 / 局部放大图 SVG + 装配说明 / 设计说明书 / 加工建议",
+        "    app.include_router(build_docs_gen_router())",
+        "    # D7 复杂曲面与高级分析: 放样 / 扫掠 / 旋转 / 惯量 / 悬垂 + FEA/CFD/模态/疲劳诚实 503",
+        "    app.include_router(build_advanced_d7_router())",
     ]
 
     # 11 个受保护文件相对挂载基线严格 0 字节
