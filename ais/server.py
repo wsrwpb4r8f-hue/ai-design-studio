@@ -46,6 +46,7 @@ from pydantic import BaseModel, Field
 from ais import __version__
 from ais.api_bridge import build_bridge_router
 from ais.api_drawing import DrawingSessionStore, build_drawing_router
+from ais.api_export_formats import build_export_formats_router
 from ais.api_engineering import build_engineering_router
 from ais.api_export import build_export_router
 from ais.api_multimodal import build_multimodal_router
@@ -218,6 +219,8 @@ def create_app(
     app.include_router(build_drawing_router())
     app.include_router(build_engineering_router())
     app.include_router(build_variants_router())
+    # C2 文件格式补齐: OBJ / 3MF / IGES / DXF 真导出 + 格式清单（零外呼）
+    app.include_router(build_export_formats_router())
     # Phase 3: assembly interference + 2D drawing SVG + BOM
     app.include_router(build_phase3_router())
     # Phase 4 第一棒: SolidWorks / AutoCAD bridge (probe + dry-run plan; execute fail-closed)
