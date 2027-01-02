@@ -1,9 +1,11 @@
 /* AI Design Studio — 前端工作台逻辑（零构建、零依赖、纯 DOM）
  *
- * 三栏深色 CAD 工作台：
- *   左栏：项目列表 / 版本历史（回退查看）/ STEP·STL 下载
- *   中栏：原生离线 WebGL STL 3D 预览（viewer.js）
- *   右栏：文字设计输入、追问确认区、PartSpec 动态参数面板（0-LLM 改参）、C1–C5 自检表、repair_log 折叠面板
+ * C3 专业四栏深色 CAD 工作台（+ 中英文切换 ais/web/i18n.js + 底部实时日志）：
+ *   左栏：项目列表 / 10 零件模板快选 / 版本历史（回退查看）/ 导出格式区 + STEP·STL 下载
+ *   中栏：原生离线 WebGL STL 3D 预览（viewer.js）+ 工程工作区 11 tab dock
+ *   右栏：工程图 → 3D（live 默认）/ 对话与浏览器端语音输入 / C1 多模态入口 / 追问确认 /
+ *         PartSpec 动态参数面板（0-LLM 改参）/ C1–C5 自检表 / repair_log / 设计顾问入口
+ *   底栏：可折叠实时日志面板（只记录真实 /api/ 请求与真实语音事件，绝不伪造后台日志）
  *
  * 关键约定：
  *   - 参数面板 **完全** 由 PartSpec.parameters 动态渲染（不硬编码任何零件字段）；
@@ -27,7 +29,170 @@
     wireframe: false,
     busy: false,
     drawing: { sessionId: null, mode: null, result: null, schema: null, answers: {}, answered: {} },
+    lastActionRes: null,
+    quickTemplates: [],
   };
+
+  // ---------------------------------------------------------------- i18n / status / live log
+  function T(zh, params) {
+    return window.AISI18N && window.AISI18N.t ? window.AISI18N.t(zh, params) : zh;
+  }
+
+  var statusMsgs = {};
+  var voiceState = { ctor: null, ctorName: "", supported: false, recognizing: false, recog: null };
+  var c1State = { caps: null, pdf: null, mv: null, sketch: null };
+
+  function statusRender(nodeId) {
+    var node = $(nodeId);
+    var m = statusMsgs[nodeId];
+    if (!node) return;
+    node.textContent = m && m.zh ? T(m.zh, m.params) : "";
+    if (nodeId === "drawing-status") {
+      var bad = !!(m && m.isErr);
+      node.classList.toggle("err", bad);
+      node.classList.toggle("error", bad);
+      return;
+    }
+    node.className = "status-line" + (m && m.isErr ? " error" : "");
+  }
+
+  function statusSet(nodeId, zh, isErr, params) {
+    statusMsgs[nodeId] = { zh: zh || "", params: params || null, isErr: !!isErr };
+    statusRender(nodeId);
+  }
+
+  // ---- live log panel: records only real window.fetch("/api/...") calls and real voice events
+  var LOG = { entries: [], max: 200, seq: 0 };
+
+  function logClock(ts) {
+    var d = new Date(ts || Date.now());
+    function p(n) { return n < 10 ? "0" + n : String(n); }
+    return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+
+  function logApiPath(url) {
+    try {
+      var a = document.createElement("a");
+      a.href = url;
+      return (a.pathname || url) + (a.search || "");
+    } catch (e) {
+      return String(url || "");
+    }
+  }
+
+  function logPush(entry) {
+    LOG.seq += 1;
+    entry.seq = LOG.seq;
+    entry.ts = entry.ts || Date.now();
+    LOG.entries.push(entry);
+    while (LOG.entries.length > LOG.max) LOG.entries.shift();
+    renderLog();
+  }
+
+  function logVoiceEvent(action, detail) {
+    logPush({
+      kind: "voice",
+      method: "VOICE",
+      path: action,
+      status: detail && detail.status ? detail.status : null,
+      code: detail && detail.code ? detail.code : null,
+      ms: null,
+    });
+  }
+
+  function renderLog() {
+    var panel = $("bottom-log-panel");
+    if (!panel) return;
+    var countNode = $("log-count");
+    var summary = $("log-summary");
+    var list = $("log-list");
+    if (countNode) countNode.textContent = T("{n} 条", { n: LOG.entries.length });
+    var last = LOG.entries[LOG.entries.length - 1];
+    if (summary) {
+      summary.textContent = last
+        ? "· " + logClock(last.ts) + " " + last.method + " " + last.path + " → " + (last.status ? last.status : "—") + (last.code ? " [" + last.code + "]" : "")
+        : "· " + T("暂无操作记录");
+    }
+    if (!list) return;
+    clear(list);
+    if (!LOG.entries.length) {
+      list.appendChild(el("div", "log-empty", T("暂无操作记录：本会话的真实请求与语音操作会按时间显示在这里。")));
+      return;
+    }
+    LOG.entries.forEach(function (e) {
+      var ok = e.status >= 200 && e.status < 300 && !e.code;
+      var line = el("div", "log-line" + (ok ? " ok" : " err"));
+      line.appendChild(el("span", "log-time", "[" + logClock(e.ts) + "]"));
+      line.appendChild(el("span", "log-method", e.method));
+      line.appendChild(el("span", "log-path", e.path));
+      line.appendChild(el("span", "log-status", (e.status ? String(e.status) : "—") + (e.code ? " [" + e.code + "]" : "")));
+      if (e.ms !== null && e.ms !== undefined) line.appendChild(el("span", "log-ms", e.ms + " ms"));
+      list.appendChild(line);
+    });
+    var body = $("log-body");
+    if (body && panel.classList.contains("expanded")) body.scrollTop = body.scrollHeight;
+  }
+
+  function setLogExpanded(flag) {
+    var panel = $("bottom-log-panel");
+    if (!panel) return;
+    panel.classList.toggle("collapsed", !flag);
+    panel.classList.toggle("expanded", !!flag);
+    var body = $("log-body");
+    if (body) body.classList.toggle("hidden", !flag);
+    var t1 = $("btn-log-toggle");
+    if (t1) t1.setAttribute("aria-expanded", flag ? "true" : "false");
+    var caret = $("log-caret");
+    if (caret) caret.textContent = flag ? "▾" : "▸";
+    var t2 = $("btn-log-toggle-2");
+    if (t2) t2.textContent = flag ? T("折叠") : T("展开");
+    if (flag && body) body.scrollTop = body.scrollHeight;
+  }
+
+  (function installFetchLogger() {
+    if (typeof window.fetch !== "function" || window.__AIS_FETCH_LOGGED__) return;
+    window.__AIS_FETCH_LOGGED__ = true;
+    var origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      var url = typeof input === "string" ? input : (input && input.url) || "";
+      if (url.indexOf("/api/") < 0) return origFetch(input, init);
+      var method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+      var t0 = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+      function ms() {
+        var now = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+        return Math.max(0, Math.round(now - t0));
+      }
+      return origFetch(input, init).then(function (res) {
+        var took = ms();
+        var path = logApiPath(url);
+        function record(code) {
+          logPush({ ts: Date.now(), method: method, path: path, status: res.status, code: code || null, ms: took });
+        }
+        try {
+          var ct = "";
+          try { ct = (res.headers && res.headers.get("Content-Type")) || ""; } catch (e1) { ct = ""; }
+          if (ct.indexOf("json") >= 0 && typeof res.clone === "function") {
+            res.clone().json().then(function (data) {
+              var code = null;
+              if (data && typeof data === "object") {
+                if (data.error && typeof data.error === "object" && data.error.code) code = String(data.error.code);
+                else if (data.detail && typeof data.detail === "object" && data.detail.code) code = String(data.detail.code);
+              }
+              record(code);
+            }, function () { record(null); });
+          } else {
+            record(null);
+          }
+        } catch (e2) {
+          record(null);
+        }
+        return res;
+      }, function (err) {
+        logPush({ ts: Date.now(), method: method, path: logApiPath(url), status: 0, code: "NETWORK_ERROR", ms: ms() });
+        throw err;
+      });
+    };
+  })();
 
   function $(id) {
     return document.getElementById(id);
@@ -105,21 +270,32 @@
   }
 
   // ------------------------------------------------------------------ health
+  function renderHealthPills() {
+    var h = state.health;
+    if (!h) return;
+    $("health-engine").textContent = T("引擎 {v}", {
+      v: h.engine.name + " " + (h.engine.available ? h.engine.build123d : T("不可用")),
+    });
+    var llm = h.llm || {};
+    $("health-llm").textContent = T("LLM {mode} · {model} · Key {key}", {
+      mode: llm.mode,
+      model: llm.model || T("未设模型"),
+      key: llm.key_configured ? T("已配置") : T("未配置"),
+    });
+    $("health-sandbox").textContent = T("沙箱 {mode}", { mode: (h.sandbox && h.sandbox.sandbox_mode) || "—" });
+  }
+
   async function loadHealth() {
     try {
       var h = await api("/api/health");
       state.health = h;
-      $("health-engine").textContent =
-        "引擎 " + h.engine.name + " " + (h.engine.available ? h.engine.build123d : "不可用");
+      renderHealthPills();
       var llm = h.llm || {};
-      $("health-llm").textContent =
-        "LLM " + llm.mode + " · " + (llm.model || "未设模型") + " · Key " + (llm.key_configured ? "已配置" : "未配置");
-      $("health-sandbox").textContent = "沙箱 " + ((h.sandbox && h.sandbox.sandbox_mode) || "—");
       $("health-engine").title = JSON.stringify(h.engine);
-      $("health-llm").title = JSON.stringify(llm) + "（不显示 Key）";
+      $("health-llm").title = JSON.stringify(llm) + T("（不显示 Key）");
       $("health-sandbox").title = JSON.stringify(h.sandbox);
     } catch (err) {
-      $("health-llm").textContent = "健康检查失败: " + err.message;
+      $("health-llm").textContent = T("健康检查失败: {msg}", { msg: err.message });
     }
   }
 
@@ -138,7 +314,7 @@
         renderAll();
       }
     } catch (err) {
-      setRunStatus("读取项目列表失败: " + err.message, true);
+      setRunStatus("读取项目列表失败: {msg}", true, { msg: err.message });
     }
   }
 
@@ -152,14 +328,14 @@
       IDLE: ["mut", "空闲"],
     };
     var m = map[stateName] || ["mut", stateName || "—"];
-    return el("span", "badge " + m[0], m[1]);
+    return el("span", "badge " + m[0], T(m[1]));
   }
 
   function renderProjectList() {
     var list = $("project-list");
     clear(list);
     if (!state.projects.length) {
-      list.appendChild(el("li", "empty", "还没有项目 —— 在上方新建一个"));
+      list.appendChild(el("li", "empty", T("还没有项目 —— 在上方新建一个")));
       return;
     }
     state.projects.forEach(function (p) {
@@ -169,7 +345,7 @@
       top.appendChild(stateBadge(p.state));
       li.appendChild(top);
       var sub = el("div", "muted small");
-      sub.textContent = p.project_id + " · 当前 v" + (p.current_version || 0) + " · " + fmtTime(p.updated_at || p.created_at);
+      sub.textContent = p.project_id + " · " + T("当前 v{v}", { v: p.current_version || 0 }) + " · " + fmtTime(p.updated_at || p.created_at);
       li.appendChild(sub);
       li.addEventListener("click", function () {
         selectProject(p.project_id);
@@ -221,7 +397,7 @@
       state.view = view;
       state.version = v;
     } catch (err) {
-      setRunStatus("读取版本失败: " + err.message, true);
+      setRunStatus("读取版本失败: {msg}", true, { msg: err.message });
       return;
     }
     renderVersionList();
@@ -239,9 +415,9 @@
     clear(list);
     var versions = (state.project && state.project.versions) || [];
     var cur = state.project ? state.project.current_version || 0 : 0;
-    $("version-current-label").textContent = cur ? "当前可用 v" + cur : "";
+    $("version-current-label").textContent = cur ? T("当前可用 v{n}", { n: cur }) : "";
     if (!versions.length) {
-      list.appendChild(el("li", "empty", "尚无版本 —— 生成后出现"));
+      list.appendChild(el("li", "empty", T("尚无版本 —— 生成后出现")));
       return;
     }
     var sorted = versions.slice().sort(function (a, b) { return b.version - a.version; });
@@ -250,23 +426,23 @@
       var top = el("div", "row between");
       var left = el("div", "row gap6");
       left.appendChild(el("span", "version-no", "v" + m.version));
-      if (m.version === cur) left.appendChild(el("span", "badge pass", "当前"));
+      if (m.version === cur) left.appendChild(el("span", "badge pass", T("当前")));
       top.appendChild(left);
       var st = m.status || "unknown";
-      var b = st === "preview_ready" ? el("span", "badge pass", "已通过") : st === "needs_human" ? el("span", "badge fail", "需人工") : st === "failed" ? el("span", "badge fail", "失败") : el("span", "badge mut", st);
+      var b = st === "preview_ready" ? el("span", "badge pass", T("已通过")) : st === "needs_human" ? el("span", "badge fail", T("需人工")) : st === "failed" ? el("span", "badge fail", T("失败")) : el("span", "badge mut", st);
       top.appendChild(b);
       li.appendChild(top);
       var parts = [];
-      if (m.outcome === "first_pass") parts.push("一次通过 first_pass");
-      else if (m.outcome === "post_repair") parts.push("修复后通过 post_repair");
-      else if (m.outcome === "param_edit") parts.push("0-LLM 改参");
-      else if (m.outcome === "needs_human") parts.push("NEEDS_HUMAN");
-      else if (m.outcome === "repairing") parts.push("失败→修复");
+      if (m.outcome === "first_pass") parts.push(T("一次通过 first_pass"));
+      else if (m.outcome === "post_repair") parts.push(T("修复后通过 post_repair"));
+      else if (m.outcome === "param_edit") parts.push(T("0-LLM 改参"));
+      else if (m.outcome === "needs_human") parts.push(T("NEEDS_HUMAN"));
+      else if (m.outcome === "repairing") parts.push(T("失败→修复"));
       if (m.repair_round) parts.push("R" + m.repair_round);
-      if (m.gate_fail_ids && m.gate_fail_ids.length) parts.push("失败项 " + m.gate_fail_ids.join(","));
-      if (m.edits_applied) parts.push("改参 " + JSON.stringify(m.edits_applied));
+      if (m.gate_fail_ids && m.gate_fail_ids.length) parts.push(T("失败项 {ids}", { ids: m.gate_fail_ids.join(",") }));
+      if (m.edits_applied) parts.push(T("改参 {v}", { v: JSON.stringify(m.edits_applied) }));
       li.appendChild(el("div", "muted small", parts.join(" · ")));
-      li.title = "点击查看 v" + m.version + "（只读回退查看）";
+      li.title = T("点击查看 v{n}（只读回退查看）", { n: m.version });
       li.addEventListener("click", function () {
         loadVersion(m.version);
       });
@@ -286,9 +462,9 @@
     sec.classList.remove("hidden");
     state.pendingQuestions.forEach(function (q, idx) {
       var card = el("div", "clarify-card");
-      card.appendChild(el("div", "clarify-q", q.question || "请确认参数"));
+      card.appendChild(el("div", "clarify-q", q.question || T("请确认参数")));
       var meta = el("div", "muted small");
-      meta.textContent = "参数 " + (q.parameter || q.id || "—") + " · 问题 " + (q.id || "Q" + (idx + 1));
+      meta.textContent = T("参数 {p} · 问题 {q}", { p: q.parameter || q.id || "—", q: q.id || "Q" + (idx + 1) });
       card.appendChild(meta);
       var row = el("div", "row gap6");
       var input = el("input", "num-input");
@@ -296,7 +472,7 @@
       input.step = "any";
       if (q.suggested_value !== undefined && q.suggested_value !== null) input.value = q.suggested_value;
       input.dataset.param = q.parameter || q.id || ("q" + idx);
-      input.placeholder = "输入数值";
+      input.placeholder = T("输入数值");
       row.appendChild(input);
       row.appendChild(el("span", "muted small", q.unit || "mm"));
       card.appendChild(row);
@@ -314,7 +490,7 @@
       if (raw === "" || raw === null) continue;
       var num = Number(raw);
       if (!isFinite(num)) {
-        setRunStatus("确认值必须是数字: " + raw, true);
+        setRunStatus("确认值必须是数字: {raw}", true, { raw: raw });
         return;
       }
       answers[key] = num;
@@ -327,7 +503,7 @@
       );
       await handleActionResult(res);
     } catch (err) {
-      setRunStatus("确认失败: " + err.message + (err.code ? " (" + err.code + ")" : ""), true);
+      setRunStatus("确认失败: {msg}{code}", true, { msg: err.message, code: err.code ? " (" + err.code + ")" : "" });
     } finally {
       setBusy(false);
     }
@@ -354,7 +530,7 @@
       );
       await handleActionResult(res);
     } catch (err) {
-      setRunStatus("生成失败: " + err.message + (err.code ? " (" + err.code + ")" : ""), true);
+      setRunStatus("生成失败: {msg}{code}", true, { msg: err.message, code: err.code ? " (" + err.code + ")" : "" });
     } finally {
       setBusy(false);
     }
@@ -377,26 +553,25 @@
 
   function renderRunStatus(res) {
     if (!res) return;
-    var bits = ["状态 " + res.state];
-    if (res.outcome === "first_pass") bits.push("一次通过 first_pass");
-    else if (res.outcome === "post_repair") bits.push("修复后通过 post_repair");
-    else if (res.outcome === "needs_human") bits.push("NEEDS_HUMAN");
-    else if (res.outcome === "param_edit") bits.push("0-LLM 改参");
-    else if (res.outcome === "clarifying") bits.push("追问中");
-    else if (res.outcome === "spec_invalid") bits.push("规格校验失败");
+    state.lastActionRes = res;
+    var bits = [T("状态 {state}", { state: res.state })];
+    if (res.outcome === "first_pass") bits.push(T("一次通过 first_pass"));
+    else if (res.outcome === "post_repair") bits.push(T("修复后通过 post_repair"));
+    else if (res.outcome === "needs_human") bits.push(T("NEEDS_HUMAN"));
+    else if (res.outcome === "param_edit") bits.push(T("0-LLM 改参"));
+    else if (res.outcome === "clarifying") bits.push(T("追问中"));
+    else if (res.outcome === "spec_invalid") bits.push(T("规格校验失败"));
     if (res.version) bits.push("v" + res.version);
-    bits.push("修复 " + (res.repair_rounds || 0) + " 轮");
-    bits.push("LLM " + (res.llm_calls || 0) + " 次");
-    bits.push("JSON修复 " + (res.json_repair_attempts || 0));
-    if (res.error_code) bits.push("错误码 " + res.error_code);
+    bits.push(T("修复 {n} 轮", { n: res.repair_rounds || 0 }));
+    bits.push(T("LLM {n} 次", { n: res.llm_calls || 0 }));
+    bits.push(T("JSON修复 {n}", { n: res.json_repair_attempts || 0 }));
+    if (res.error_code) bits.push(T("错误码 {code}", { code: res.error_code }));
     if (res.error_message) bits.push(res.error_message);
     setRunStatus(bits.join(" · "), ["NEEDS_HUMAN", "SPEC_INVALID"].indexOf(res.state) >= 0 || !!res.error_code);
   }
 
-  function setRunStatus(text, isError) {
-    var node = $("run-status");
-    node.textContent = text || "";
-    node.className = "status-line" + (isError ? " error" : "");
+  function setRunStatus(text, isError, params) {
+    statusSet("run-status", text, isError, params);
   }
 
   function setBusy(flag) {
@@ -426,9 +601,9 @@
     clear(list);
     var spec = currentGoodSpec();
     var cur = state.project ? state.project.current_version || 0 : 0;
-    $("params-source").textContent = spec && cur ? "(当前可用版本 v" + cur + " · 共 " + (spec.parameters || []).length + " 项)" : "";
+    $("params-source").textContent = spec && cur ? T("(当前可用版本 v{cur} · 共 {n} 项)", { cur: cur, n: (spec.parameters || []).length }) : "";
     if (!spec || !Array.isArray(spec.parameters) || !spec.parameters.length) {
-      list.appendChild(el("div", "muted small", "尚无 PartSpec"));
+      list.appendChild(el("div", "muted small", T("尚无 PartSpec")));
       $("btn-apply-params").disabled = true;
       $("btn-reset-params").disabled = true;
       return;
@@ -443,7 +618,7 @@
       var src = el("span", "badge " + (p.source === "user" ? "user" : "ai"), p.source === "user" ? "user" : "ai_default");
       badges.appendChild(src);
       badges.appendChild(el("span", "badge " + (p.criticality === "critical" ? "crit" : "sec"), p.criticality));
-      if (!p.confirmed) badges.appendChild(el("span", "badge warn", "未确认"));
+      if (!p.confirmed) badges.appendChild(el("span", "badge warn", T("未确认")));
       head.appendChild(badges);
       row.appendChild(head);
 
@@ -469,7 +644,7 @@
       row.appendChild(controls);
 
       var foot = el("div", "param-foot muted small");
-      foot.textContent = "name=" + p.name + " · 范围 " + fmtNum(p.min) + " – " + fmtNum(p.max) + " " + (p.unit || "mm");
+      foot.textContent = T("name={name} · 范围 {min} – {max} {unit}", { name: p.name, min: fmtNum(p.min), max: fmtNum(p.max), unit: p.unit || "mm" });
       row.appendChild(foot);
 
       function onEdit(raw) {
@@ -483,7 +658,7 @@
         var n = Object.keys(state.pendingEdits).length;
         $("btn-apply-params").disabled = n === 0 || state.busy;
         $("btn-reset-params").disabled = n === 0;
-        $("params-status").textContent = n ? "待应用 " + n + " 项改参（0-LLM）" : "";
+        $("params-status").textContent = n ? T("待应用 {n} 项改参（0-LLM）", { n: n }) : "";
       }
       range.addEventListener("input", function () { onEdit(range.value); });
       num.addEventListener("input", function () { onEdit(num.value); });
@@ -499,7 +674,7 @@
     var names = Object.keys(edits);
     if (!names.length) return;
     setBusy(true);
-    $("params-status").textContent = "0-LLM 重算中：写回 PartSpec → 语义校验 → 沙箱 → C1–C5 …";
+    statusSet("params-status", "0-LLM 重算中：写回 PartSpec → 语义校验 → 沙箱 → C1–C5 …", false);
     try {
       var res = await api(
         "/api/projects/" + encodeURIComponent(state.projectId) + "/params",
@@ -509,11 +684,10 @@
       state.version = res.version || state.version;
       renderRunStatus(res);
       await loadProject(res.version || null);
-      $("params-status").textContent = "已生成 v" + (res.version || "?") + "（0 次 LLM 调用）";
+      statusSet("params-status", "已生成 v{v}（0 次 LLM 调用）", false, { v: res.version || "?" });
     } catch (err) {
       var extra = err.data && err.data.detail && err.data.detail.error_codes ? " [" + err.data.detail.error_codes.join(", ") + "]" : "";
-      $("params-status").textContent = "改参被拒绝: " + err.message + extra + (err.code ? " (" + err.code + ")" : "");
-      $("params-status").className = "status-line error";
+      statusSet("params-status", "改参被拒绝: {msg}{extra}{code}", true, { msg: err.message, extra: extra, code: err.code ? " (" + err.code + ")" : "" });
     } finally {
       setBusy(false);
       $("btn-apply-params").disabled = Object.keys(state.pendingEdits).length === 0;
@@ -522,7 +696,7 @@
 
   function onResetParams() {
     state.pendingEdits = {};
-    $("params-status").textContent = "";
+    statusSet("params-status", "", false);
     renderParamsPanel();
   }
 
@@ -534,14 +708,14 @@
     $("checks-version").textContent = view ? "v" + view.version : "";
     var checks = view && view.checks;
     if (!checks || !checks.length) {
-      box.appendChild(el("div", "muted small", "该版本没有自检结果（生成/改参后出现）"));
+      box.appendChild(el("div", "muted small", T("该版本没有自检结果（生成/改参后出现）")));
       return;
     }
     var table = el("table", "checks");
     var thead = el("thead");
     var hr = el("tr");
     ["项", "标题", "结果", "期望", "实测", "容差", "方法"].forEach(function (h) {
-      hr.appendChild(el("th", "", h));
+      hr.appendChild(el("th", "", T(h)));
     });
     thead.appendChild(hr);
     table.appendChild(thead);
@@ -551,7 +725,7 @@
       tr.appendChild(el("td", "check-id", c.id));
       var tdTitle = el("td", "check-title");
       tdTitle.appendChild(el("div", "", c.title || ""));
-      var sev = el("span", "badge " + (c.severity === "gate" ? "gate" : "warning"), c.severity === "gate" ? "硬门禁 gate" : "仅告警 warning");
+      var sev = el("span", "badge " + (c.severity === "gate" ? "gate" : "warning"), c.severity === "gate" ? T("硬门禁 gate") : T("仅告警 warning"));
       tdTitle.appendChild(sev);
       if (c.approximate) tdTitle.appendChild(el("span", "badge approx", "approximate: true"));
       tr.appendChild(tdTitle);
@@ -572,7 +746,7 @@
     var approx = checks.filter(function (c) { return c.id === "C5-approx"; })[0];
     if (approx) {
       box.appendChild(
-        el("div", "muted small note", "说明：C5-approx 为射线采样近似最小壁厚（approximate: true），只报 warning，不作合格门、不触发修复。")
+        el("div", "muted small note", T("说明：C5-approx 为射线采样近似最小壁厚（approximate: true），只报 warning，不作合格门、不触发修复。"))
       );
     }
   }
@@ -593,9 +767,9 @@
     var view = state.view;
     var doc = view && view.repair_log;
     var rounds = (doc && doc.rounds) || [];
-    $("repair-count").textContent = doc ? "round=" + doc.round + " · " + rounds.length + " 轮" : "";
+    $("repair-count").textContent = doc ? T("round={round} · {n} 轮", { round: doc.round, n: rounds.length }) : "";
     if (!doc) {
-      box.appendChild(el("div", "muted small", "该版本没有 repair_log.json"));
+      box.appendChild(el("div", "muted small", T("该版本没有 repair_log.json")));
       return;
     }
     var summary = el("div", "repair-summary");
@@ -607,28 +781,28 @@
     box.appendChild(summary);
 
     if (!rounds.length) {
-      box.appendChild(el("div", "muted small", "没有修复轮次（首轮即通过 / 或 0-LLM 改参）。"));
+      box.appendChild(el("div", "muted small", T("没有修复轮次（首轮即通过 / 或 0-LLM 改参）。")));
     }
     rounds.forEach(function (rec) {
       var card = el("details", "repair-round");
       if (rec.round === doc.round) card.open = true;
       var sum = el("summary");
       var ids = (rec.failed || []).map(function (f) { return f.id; }).join(",") || "—";
-      sum.textContent = "第 " + rec.round + " 轮 · 失败项 " + ids + " · " + (rec.error_code || "—") + " · passed_after=" + rec.passed_after;
+      sum.textContent = T("第 {round} 轮 · 失败项 {ids} · {code} · passed_after={passed}", { round: rec.round, ids: ids, code: rec.error_code || "—", passed: rec.passed_after });
       card.appendChild(sum);
       var body = el("div", "repair-body");
-      if (rec.failure_reason) body.appendChild(el("div", "small", "失败原因：" + rec.failure_reason));
+      if (rec.failure_reason) body.appendChild(el("div", "small", T("失败原因：{v}", { v: rec.failure_reason })));
       var failedUl = el("ul", "failed-list");
       (rec.failed || []).forEach(function (f) {
         var li = el("li", "small");
-        li.textContent = f.id + " " + (f.title || "") + " — 期望 " + fmtVal(f.expected) + " / 实测 " + fmtVal(f.actual) + (f.message ? " · " + f.message : "");
+        li.textContent = T("{id} {title} — 期望 {expected} / 实测 {actual}", { id: f.id, title: f.title || "", expected: fmtVal(f.expected), actual: fmtVal(f.actual) }) + (f.message ? " · " + f.message : "");
         failedUl.appendChild(li);
       });
       if (failedUl.childNodes.length) body.appendChild(failedUl);
-      if (rec.fix_summary) body.appendChild(el("div", "small", "修复说明：" + rec.fix_summary));
+      if (rec.fix_summary) body.appendChild(el("div", "small", T("修复说明：{v}", { v: rec.fix_summary })));
       body.appendChild(el("div", "mono small", "script sha256: " + shortSha(rec.script_sha256_before) + " → " + shortSha(rec.script_sha256_after)));
-      body.appendChild(el("div", "mono small", "测量 before: " + measurementSummary(rec.measurement_before)));
-      body.appendChild(el("div", "mono small", "测量 after : " + measurementSummary(rec.measurement_after)));
+      body.appendChild(el("div", "mono small", T("测量 before: {v}", { v: measurementSummary(rec.measurement_before) })));
+      body.appendChild(el("div", "mono small", T("测量 after : {v}", { v: measurementSummary(rec.measurement_after) })));
       if (rec.traceback_excerpt) {
         var pre = el("pre", "traceback", rec.traceback_excerpt);
         body.appendChild(pre);
@@ -637,7 +811,7 @@
       box.appendChild(card);
     });
     var raw = el("details", "raw-json");
-    raw.appendChild(el("summary", "muted small", "查看 repair_log.json 原始 JSON"));
+    raw.appendChild(el("summary", "muted small", T("查看 repair_log.json 原始 JSON")));
     raw.appendChild(el("pre", "json-pre", JSON.stringify(doc, null, 2)));
     box.appendChild(raw);
   }
@@ -647,7 +821,7 @@
     var box = $("download-links");
     clear(box);
     if (!state.projectId || !state.version) {
-      box.appendChild(el("span", "muted small", "尚无版本"));
+      box.appendChild(el("span", "muted small", T("尚无版本")));
       return;
     }
     var pid = encodeURIComponent(state.projectId);
@@ -657,7 +831,7 @@
       ["step", "下载 STEP"],
       ["stl", "下载 STL"],
     ].forEach(function (pair) {
-      var a = el("a", "dl-btn", pair[1]);
+      var a = el("a", "dl-btn", T(pair[1]));
       a.href = base + pair[0];
       a.download = state.projectId + "_v" + v + "_" + (pair[0] === "step" ? "part.step" : "part.stl");
       box.appendChild(a);
@@ -675,7 +849,7 @@
       box.appendChild(a);
     });
     var note = el("div", "muted small");
-    note.textContent = "v" + v + " 产物（白名单下载；路径穿越会被 400/404 拒绝）";
+    note.textContent = T("v{v} 产物（白名单下载；路径穿越会被 400/404 拒绝）", { v: v });
     box.appendChild(note);
   }
 
@@ -684,15 +858,15 @@
     var view = state.view;
     var title = $("viewer-title");
     if (!view) {
-      title.textContent = "3D 预览 — 未加载";
+      title.textContent = T("3D 预览 — 未加载");
       return;
     }
     var meta = view.meta || {};
     var bits = ["v" + view.version];
     if (meta.outcome) bits.push(meta.outcome);
     if (view.measure && view.measure.bbox_size) bits.push("bbox " + view.measure.bbox_size.map(fmtNum).join(" × ") + " mm");
-    if (view.measure && typeof view.measure.volume === "number") bits.push("体积 " + fmtNum(view.measure.volume) + " mm³");
-    title.textContent = "3D 预览 — " + bits.join(" · ");
+    if (view.measure && typeof view.measure.volume === "number") bits.push(T("体积 {v} mm³", { v: fmtNum(view.measure.volume) }));
+    title.textContent = T("3D 预览 — {bits}", { bits: bits.join(" · ") });
   }
 
   async function loadStlForVersion(v) {
@@ -705,30 +879,31 @@
       );
       if (!res.ok) {
         state.viewer.clear();
+        state.stlStats = null;
         empty.classList.remove("hidden");
-        empty.textContent = "v" + v + " 没有 STL 产物（构建失败的版本只保留脚本与检查记录）";
+        empty.textContent = T("v{v} 没有 STL 产物（构建失败的版本只保留脚本与检查记录）", { v: v });
         stats.textContent = "";
         return;
       }
       var buf = await res.arrayBuffer();
       var info = state.viewer.loadStl(buf);
       empty.classList.add("hidden");
-      stats.textContent =
-        "三角面 " + info.triangles + " · bbox " + info.bbox.map(fmtNum).join(" × ") + " mm";
+      state.stlStats = { n: info.triangles, bbox: info.bbox.map(fmtNum).join(" × ") };
+      stats.textContent = T("三角面 {n} · bbox {bbox} mm", state.stlStats);
     } catch (err) {
       state.viewer.clear();
       empty.classList.remove("hidden");
-      empty.textContent = "STL 预览加载失败: " + err.message;
+      empty.textContent = T("STL 预览加载失败: {msg}", { msg: err.message });
       stats.textContent = "";
     }
   }
 
   function backendLabel() {
     var b = state.viewer && state.viewer.backend ? state.viewer.backend.name : "none";
-    if (b === "webgl") return "渲染器 原生 WebGL · 离线（无 CDN）";
-    if (b === "canvas2d") return "渲染器 Canvas 2D 兜底 · 离线";
-    if (b === "three-vendored") return "渲染器 three.js（本地 vendored）";
-    return "渲染器 " + b;
+    if (b === "webgl") return T("渲染器 原生 WebGL · 离线（无 CDN）");
+    if (b === "canvas2d") return T("渲染器 Canvas 2D 兜底 · 离线");
+    if (b === "three-vendored") return T("渲染器 three.js（本地 vendored）");
+    return T("渲染器 {name}", { name: b });
   }
 
   // ------------------------------------------------------------------ drawing intake (工程图 -> 3D)
@@ -740,11 +915,8 @@
     return bytes.buffer;
   }
 
-  function setDrawingStatus(text, isErr) {
-    var node = $("drawing-status");
-    if (!node) return;
-    node.textContent = text || "";
-    node.classList.toggle("err", !!isErr);
+  function setDrawingStatus(text, isErr, params) {
+    statusSet("drawing-status", text, isErr, params);
   }
 
   var DRAWING_STATUS_MAP = {
@@ -764,7 +936,7 @@
 
   function drawingStatusBadge(status) {
     var m = DRAWING_STATUS_MAP[status] || ["mut", status || "—"];
-    return el("span", "badge " + m[0], m[1]);
+    return el("span", "badge " + m[0], T(m[1]));
   }
 
   function listBlock(title, items) {
@@ -896,32 +1068,32 @@
     head.appendChild(drawingStatusBadge(r.status));
     head.appendChild(el("span", "badge mut", (r.mode || "?") + " · " + (r.source || "")));
     if (r.image_id) head.appendChild(el("span", "badge mut", r.image_id));
-    head.appendChild(el("span", "badge mut", r.live_vlm_call ? "live VLM 已调用" : "零 LLM/VLM 外呼"));
+    head.appendChild(el("span", "badge mut", r.live_vlm_call ? T("live VLM 已调用") : T("零 LLM/VLM 外呼")));
     box.appendChild(head);
 
     if (r.safe_gate && r.safe_gate.triggered) {
       var sg = el("div", "muted small");
       sg.style.marginTop = "6px";
-      sg.appendChild(el("b", null, "safe_gate 拒猜拦截 — 未进入 drawing_to_spec / 建模 / 沙箱，无 spec_v1、无 3D"));
+      sg.appendChild(el("b", null, T("safe_gate 拒猜拦截 — 未进入 drawing_to_spec / 建模 / 沙箱，无 spec_v1、无 3D")));
       box.appendChild(sg);
-      box.appendChild(listBlock("拦截原因：", r.safe_gate.reasons || []));
-      if (r.safe_gate.notes) box.appendChild(el("div", "muted small", "原始说明：" + r.safe_gate.notes));
-      if ((r.open_questions || []).length) box.appendChild(listBlock("原始 open_questions（逐字）：", r.open_questions));
+      box.appendChild(listBlock(T("拦截原因："), r.safe_gate.reasons || []));
+      if (r.safe_gate.notes) box.appendChild(el("div", "muted small", T("原始说明：{v}", { v: r.safe_gate.notes })));
+      if ((r.open_questions || []).length) box.appendChild(listBlock(T("原始 open_questions（逐字）："), r.open_questions));
     }
 
     if (r.clarification && state.drawing.schema && r.status !== "clarified_ready" && r.status !== "ready") {
-      box.appendChild(listBlock("open_questions（逐字，共 " + (r.open_questions || []).length + " 条；全部回答后才会构建）：", r.open_questions || []));
+      box.appendChild(listBlock(T("open_questions（逐字，共 {n} 条；全部回答后才会构建）：", { n: (r.open_questions || []).length }), r.open_questions || []));
       (state.drawing.schema.controls || []).forEach(function (c) { box.appendChild(drawingControlHtml(c)); });
-      var btn = el("button", "primary", "提交澄清并构建");
+      var btn = el("button", "primary", T("提交澄清并构建"));
       btn.type = "button";
       btn.style.marginTop = "8px";
       btn.addEventListener("click", onDrawingClarify);
       box.appendChild(btn);
     } else if (r.status === "incomplete" || (r.remaining_count && r.remaining_count > 0)) {
-      box.appendChild(listBlock("仍缺 " + r.remaining_count + " 条 open_questions 的回答（ready=false，无 3D）：", r.open_questions || []));
+      box.appendChild(listBlock(T("仍缺 {n} 条 open_questions 的回答（ready=false，无 3D）：", { n: r.remaining_count }), r.open_questions || []));
       if (state.drawing.schema) {
         (state.drawing.schema.controls || []).forEach(function (c) { box.appendChild(drawingControlHtml(c)); });
-        var btn2 = el("button", "primary", "提交澄清并构建");
+        var btn2 = el("button", "primary", T("提交澄清并构建"));
         btn2.type = "button";
         btn2.style.marginTop = "8px";
         btn2.addEventListener("click", onDrawingClarify);
@@ -933,7 +1105,7 @@
     if (rows.length) {
       var pt = el("table", "checks-table");
       var th = document.createElement("tr");
-      ["参数", "值", "来源"].forEach(function (t) { th.appendChild(el("th", null, t)); });
+      ["参数", "值", "来源"].forEach(function (t) { th.appendChild(el("th", null, T(t))); });
       pt.appendChild(th);
       rows.forEach(function (p) {
         var tr = document.createElement("tr");
@@ -959,7 +1131,7 @@
         (b.solid_count !== null && b.solid_count !== undefined ? " · solid_count=" + b.solid_count : "");
       box.appendChild(line);
       if (!b.build_pass) {
-        box.appendChild(el("div", "muted small build-error", "build_error: " + (b.error || "(no error detail)")));
+        box.appendChild(el("div", "muted small build-error", T("build_error: {v}", { v: b.error || "(no error detail)" })));
         var bnotes = r.notes || [];
         if (bnotes.length) box.appendChild(listBlock("notes:", bnotes));
       }
@@ -975,11 +1147,11 @@
       try {
         var info = state.viewer.loadStl(base64ToArrayBuffer(r.stl_base64));
         $("viewport-empty").classList.add("hidden");
-        $("viewer-title").textContent = "3D 预览 — 工程图 " + (r.image_id || "") + (r.build && r.build.bbox_mm ? " · bbox " + r.build.bbox_mm.map(fmtNum).join(" × ") + " mm" : "");
-        $("viewport-stats").textContent = "三角面 " + info.triangles + " · bbox " + info.bbox.map(fmtNum).join(" × ") + " mm";
+        $("viewer-title").textContent = T("3D 预览 — 工程图 {id}{bbox}", { id: r.image_id || "", bbox: r.build && r.build.bbox_mm ? " · bbox " + r.build.bbox_mm.map(fmtNum).join(" × ") + " mm" : "" });
+        $("viewport-stats").textContent = T("三角面 {n} · bbox {bbox} mm", { n: info.triangles, bbox: info.bbox.map(fmtNum).join(" × ") });
         if (state.viewer.render) state.viewer.render();
       } catch (e) {
-        setDrawingStatus("STL 预览加载失败: " + e.message, true);
+        setDrawingStatus("STL 预览加载失败: {msg}", true, { msg: e.message });
       }
     }
   }
@@ -1004,7 +1176,11 @@
       }
       fd.append("mock_prediction", mockText);
     }
-    setDrawingStatus("上传中… 适配器=" + mode + (mode === "live" ? "（真联网 · 用本机 / .env 的 GEMINI_API_KEY；未配置 Key 会返回 503）" : "（replay/mock 零外呼）"), false);
+    if (mode === "live") {
+      setDrawingStatus("上传中… 适配器={mode}（真联网 · 用本机 / .env 的 GEMINI_API_KEY；未配置 Key 会返回 503）", false, { mode: mode });
+    } else {
+      setDrawingStatus("上传中… 适配器={mode}（replay/mock 零外呼）", false, { mode: mode });
+    }
     try {
       var res = await fetch("/api/v2/drawing/extract", { method: "POST", body: fd });
       var data = await res.json().catch(function () { return null; });
@@ -1019,7 +1195,7 @@
           setDrawingStatus("提取失败 [403 LIVE_VLM_NOT_AUTHORIZED]：live 已被 AIS_ENABLE_LIVE_VLM=0 关闭，未发出任何请求；设为 1 并重启后端后可启用。", true);
           return;
         }
-        setDrawingStatus("提取失败" + (ecode ? " [" + ecode + "]" : "") + ": " + em, true);
+        setDrawingStatus("提取失败{code}: {msg}", true, { code: ecode ? " [" + ecode + "]" : "", msg: em });
         return;
       }
       state.drawing.sessionId = data.session_id;
@@ -1028,10 +1204,10 @@
       state.drawing.answers = {};
       state.drawing.answered = {};
       state.drawing.schema = data.clarification && data.clarification.schema ? data.clarification.schema : null;
-      setDrawingStatus("完成：" + (data.status || "") + " · image_id=" + (data.image_id || ""), false);
+      setDrawingStatus("完成：{status} · image_id={id}", false, { status: data.status || "", id: data.image_id || "" });
       renderDrawingResult();
     } catch (err) {
-      setDrawingStatus("提取失败: " + err.message, true);
+      setDrawingStatus("提取失败: {msg}", true, { msg: err.message });
     }
   }
 
@@ -1039,7 +1215,7 @@
     if (!state.drawing.sessionId || !state.drawing.schema) return;
     var answers = collectDrawingAnswers();
     state.drawing.answers = answers;
-    setDrawingStatus("提交澄清（已回答 " + Object.keys(answers).length + " / " + (state.drawing.schema.controls || []).length + " 条）…", false);
+    setDrawingStatus("提交澄清（已回答 {a} / {b} 条）…", false, { a: Object.keys(answers).length, b: (state.drawing.schema.controls || []).length });
     try {
       var res = await fetch("/api/v2/drawing/clarify", jsonPost({
         session_id: state.drawing.sessionId,
@@ -1048,17 +1224,17 @@
       var data = await res.json().catch(function () { return null; });
       if (!res.ok) {
         var em = (data && data.error && data.error.message) || ("HTTP " + res.status);
-        setDrawingStatus("澄清失败: " + em, true);
+        setDrawingStatus("澄清失败: {msg}", true, { msg: em });
         return;
       }
       var answered = {};
       (data.answered_control_ids || []).forEach(function (cid) { answered[cid] = true; });
       state.drawing.answered = answered;
       state.drawing.result = data;
-      setDrawingStatus("澄清结果：" + (data.status || "") + " · ready=" + (data.ready ? "true" : "false"), false);
+      setDrawingStatus("澄清结果：{status} · ready={ready}", false, { status: data.status || "", ready: data.ready ? "true" : "false" });
       renderDrawingResult();
     } catch (err) {
-      setDrawingStatus("澄清失败: " + err.message, true);
+      setDrawingStatus("澄清失败: {msg}", true, { msg: err.message });
     }
   }
 
@@ -1074,11 +1250,454 @@
     if (!state.view) {
       state.viewer.clear();
       $("viewport-empty").classList.remove("hidden");
-      $("viewport-empty").textContent = "选择项目并生成，或点击左侧版本查看 3D 预览";
+      $("viewport-empty").textContent = T("选择项目并生成，或点击左侧版本查看 3D 预览");
       $("viewport-stats").textContent = "";
     }
   }
 
+  // ------------------------------------------------------------------ refresh dynamic text after language switch
+  function refreshDynamicText() {
+    var wf = $("btn-wireframe");
+    if (wf) wf.textContent = state.wireframe ? T("实体着色") : T("线框");
+    $("viewer-backend").textContent = backendLabel();
+    renderHealthPills();
+    renderProjectList();
+    renderQuickTemplates();
+    renderAll();
+    if (state.stlStats) $("viewport-stats").textContent = T("三角面 {n} · bbox {bbox} mm", state.stlStats);
+    if (state.drawing.result) renderDrawingResult();
+    updateVoiceButton();
+    renderVoiceStatus();
+    renderC1Caps();
+    renderLog();
+    var panel = $("bottom-log-panel");
+    var expanded = !!(panel && panel.classList.contains("expanded"));
+    var t2 = $("btn-log-toggle-2");
+    if (t2) t2.textContent = expanded ? T("折叠") : T("展开");
+    if (state.lastActionRes) renderRunStatus(state.lastActionRes);
+    Object.keys(statusMsgs).forEach(function (id) {
+      statusRender(id);
+    });
+  }
+
+  // ------------------------------------------------------------------ quick templates (left column)
+  function renderQuickTemplates() {
+    var host = $("quick-template-list");
+    if (!host) return;
+    var list = state.quickTemplates || [];
+    clear(host);
+    if (!list.length) {
+      host.appendChild(el("div", "muted small", T("暂无模板")));
+      return;
+    }
+    var en = window.AISI18N && window.AISI18N.getLang() === "en";
+    list.slice(0, 10).forEach(function (t) {
+      var btn = el("button", "quick-tpl-item");
+      btn.type = "button";
+      btn.setAttribute("data-tpl-id", t.id);
+      btn.appendChild(el("span", "qt-name", (en && t.name_en) ? t.name_en : (t.name || t.id)));
+      btn.appendChild(el("span", "qt-id", t.id));
+      btn.title = (t.summary || "") + " · " + T("跳转 ⑧ 模板与知识库并查看参数 schema");
+      btn.addEventListener("click", function () {
+        if (window.AISPanels && typeof window.AISPanels.openTemplate === "function") {
+          window.AISPanels.openTemplate(t.id);
+        } else {
+          var fallback = document.querySelector('#tabbar .tab-btn[data-tab="templates"]');
+          if (fallback) fallback.click();
+        }
+      });
+      host.appendChild(btn);
+    });
+  }
+
+  async function loadQuickTemplates() {
+    var host = $("quick-template-list");
+    if (!host) return;
+    try {
+      var doc = await api("/api/v2/templates");
+      state.quickTemplates = (doc && doc.templates) || [];
+      renderQuickTemplates();
+    } catch (err) {
+      clear(host);
+      host.appendChild(el("div", "muted small", T("模板列表加载失败: {msg}", { msg: err.message })));
+    }
+  }
+
+  // ------------------------------------------------------------------ voice input (browser Web Speech API)
+  function detectSpeech() {
+    var Ctor = null;
+    var name = "";
+    try {
+      if (typeof window.SpeechRecognition === "function") {
+        Ctor = window.SpeechRecognition;
+        name = "SpeechRecognition";
+      } else if (typeof window.webkitSpeechRecognition === "function") {
+        Ctor = window.webkitSpeechRecognition;
+        name = "webkitSpeechRecognition";
+      }
+    } catch (e) {
+      Ctor = null;
+    }
+    voiceState.ctor = Ctor;
+    voiceState.supported = !!Ctor;
+    voiceState.ctorName = name;
+  }
+
+  function updateVoiceButton() {
+    var btn = $("btn-voice");
+    if (!btn) return;
+    var label = $("voice-btn-label");
+    if (!voiceState.supported) {
+      btn.disabled = true;
+      btn.classList.add("voice-unsupported");
+      btn.classList.remove("listening");
+      btn.setAttribute("aria-pressed", "false");
+      btn.title = T("当前浏览器不支持 Web Speech API（Firefox / 部分 WebView 常见）· 已诚实降级，不会伪造转写");
+      if (label) label.textContent = "🎙️ " + T("语音输入（不可用）");
+      return;
+    }
+    btn.disabled = false;
+    btn.classList.toggle("listening", !!voiceState.recognizing);
+    btn.setAttribute("aria-pressed", voiceState.recognizing ? "true" : "false");
+    btn.title = T("浏览器端 Web Speech API 语音输入（可能外发厂商云端，非完全离线）");
+    if (label) label.textContent = voiceState.recognizing ? "⏹ " + T("停止语音") : "🎙️ " + T("语音输入");
+  }
+
+  function renderVoiceStatus() {
+    if (!voiceState.supported) {
+      statusSet(
+        "voice-status",
+        "语音输入不可用：当前浏览器未提供 SpeechRecognition / webkitSpeechRecognition 接口（Firefox / 部分 WebView 常见）。已诚实禁用按钮，不会伪造任何转写文字。",
+        false
+      );
+      return;
+    }
+    statusSet(
+      "voice-status",
+      "语音输入可用（{name} · 浏览器端 Web Speech API）：点击开始、再次点击停止；识别文字只追加到输入框，需你确认后才生成。提示：Chromium 系可能将音频发往浏览器厂商云端服务，非完全离线。",
+      false,
+      { name: voiceState.ctorName }
+    );
+  }
+
+  function voiceErrorDetail(code) {
+    var map = {
+      "not-allowed": "麦克风权限被拒绝",
+      "service-not-allowed": "浏览器禁止语音识别服务",
+      "no-speech": "没有检测到语音",
+      "audio-capture": "没有可用麦克风",
+      "network": "浏览器语音服务网络不可达（浏览器端识别依赖厂商服务）",
+      "aborted": "语音识别已中止",
+      "language-not-supported": "当前语言不受支持",
+    };
+    return T(map[code] || "浏览器返回错误（见错误码）");
+  }
+
+  function onVoiceClick() {
+    if (!voiceState.supported || !voiceState.ctor) return;
+    if (voiceState.recognizing && voiceState.recog) {
+      try { voiceState.recog.stop(); } catch (e) { /* noop */ }
+      return;
+    }
+    var rec = null;
+    try {
+      rec = new voiceState.ctor();
+    } catch (e) {
+      statusSet("voice-status", "语音识别初始化失败: {msg}；未写入任何文字。", true, { msg: e.message || String(e) });
+      logVoiceEvent("start", { status: 0, code: "VOICE_INIT_FAILED" });
+      return;
+    }
+    rec.lang = (window.AISI18N && window.AISI18N.getLang() === "en") ? "en-US" : "zh-CN";
+    rec.continuous = false;
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    rec.onresult = function (ev) {
+      var text = "";
+      try {
+        for (var i = ev.resultIndex || 0; i < ev.results.length; i++) {
+          var alt = ev.results[i][0];
+          if (alt && alt.transcript) text += alt.transcript;
+        }
+      } catch (e) { text = ""; }
+      text = String(text || "").trim();
+      if (!text) {
+        logVoiceEvent("result", { status: 0, code: "EMPTY_TRANSCRIPT" });
+        return;
+      }
+      var box = $("design-text");
+      if (box) {
+        box.value = (box.value ? box.value.replace(/\s+$/, "") + " " : "") + text;
+        box.dispatchEvent(new Event("input"));
+      }
+      statusSet("voice-status", "已收到浏览器端转写（{n} 字），已追加到输入框；请核对文字后自行点击「生成」。", false, { n: text.length });
+      logVoiceEvent("result", { status: 200, code: null });
+    };
+    rec.onerror = function (ev) {
+      var code = (ev && ev.error) ? String(ev.error) : "unknown";
+      voiceState.recognizing = false;
+      voiceState.recog = null;
+      updateVoiceButton();
+      statusSet("voice-status", "语音识别不可用 [{code}]：{detail}。未写入任何文字，也不会伪造转写；可改用文字输入。", true, { code: code, detail: voiceErrorDetail(code) });
+      logVoiceEvent("error", { status: 0, code: code });
+    };
+    rec.onend = function () {
+      voiceState.recognizing = false;
+      voiceState.recog = null;
+      updateVoiceButton();
+    };
+    voiceState.recog = rec;
+    try {
+      rec.start();
+      voiceState.recognizing = true;
+      updateVoiceButton();
+      statusSet("voice-status", "正在监听（浏览器端识别，可能外发厂商云端）… 再次点击停止。", false);
+      logVoiceEvent("start", { status: 200, code: null });
+    } catch (e) {
+      voiceState.recognizing = false;
+      voiceState.recog = null;
+      updateVoiceButton();
+      statusSet("voice-status", "语音识别启动失败 [{code}]：{msg}。未写入任何文字。", true, { code: "start_failed", msg: e.message || String(e) });
+      logVoiceEvent("error", { status: 0, code: "start_failed" });
+    }
+  }
+
+  // ------------------------------------------------------------------ C1 multimodal intake (honest probes + uploads)
+  function capBadge(ok, labelOk, labelNo) {
+    return el("span", "badge " + (ok ? "pass" : "unavail"), ok ? labelOk : labelNo);
+  }
+
+  function capGrid(pairs) {
+    var box = el("div", "c1-cap-grid");
+    pairs.forEach(function (pair) {
+      if (pair[1] === undefined || pair[1] === null || pair[1] === "") return;
+      box.appendChild(el("span", null, pair[0] + "=" + String(pair[1])));
+    });
+    return box;
+  }
+
+  function renderC1Caps() {
+    var host = $("c1-capabilities");
+    if (!host) return;
+    clear(host);
+    var caps = c1State.caps;
+    if (!caps) {
+      host.appendChild(el("div", "muted small", T("尚未探测，点击上方按钮读取 GET /api/v2/intake/capabilities。")));
+      return;
+    }
+    var pdf = caps.pdf || {};
+    var mv = caps.multiview || {};
+    var sk = caps.sketch || {};
+    var vo = caps.voice || {};
+
+    var pdfCard = el("div", "c1-cap-card");
+    var pdfTitle = el("div", "c1-cap-title");
+    pdfTitle.appendChild(el("span", null, "PDF"));
+    pdfTitle.appendChild(capBadge(!!pdf.available, "available", "unavailable"));
+    pdfTitle.appendChild(el("span", "badge mut", "can_render_png=" + (pdf.can_render_png ? "true" : "false")));
+    pdfCard.appendChild(pdfTitle);
+    pdfCard.appendChild(capGrid([
+      ["renderer", pdf.renderer || "null"],
+      ["parser", pdf.page_parser || "null"],
+      ["text_extractor", pdf.text_extractor || "null"],
+      ["reasons", (pdf.reasons || []).join(",") || "[]"],
+    ]));
+    if ((pdf.notes || []).length) pdfCard.appendChild(el("div", "c1-cap-note", pdf.notes[0]));
+    host.appendChild(pdfCard);
+
+    var mvCard = el("div", "c1-cap-card");
+    var mvTitle = el("div", "c1-cap-title");
+    mvTitle.appendChild(el("span", null, "Multi-view"));
+    mvTitle.appendChild(el("span", "badge unavail", String(mv.reconstruction_status || "not_executed")));
+    mvTitle.appendChild(el("span", "badge mut", "geometry_generated=" + (mv.geometry_generated ? "true" : "false")));
+    mvCard.appendChild(mvTitle);
+    mvCard.appendChild(capGrid([
+      ["views", (mv.min_views || "?") + "–" + (mv.max_views || "?")],
+      ["roles", (mv.roles || []).join(",")],
+      ["sharpness", mv.sharpness_available ? ("available:" + (mv.sharpness_backend || "?")) : "unavailable"],
+      ["multi_view_vlm_connected", mv.multi_view_vlm_connected ? "true" : "false"],
+      ["reasons", (mv.reasons || []).join(",") || "[]"],
+    ]));
+    if ((mv.notes || []).length) mvCard.appendChild(el("div", "c1-cap-note", mv.notes[0]));
+    host.appendChild(mvCard);
+
+    var skCard = el("div", "c1-cap-card");
+    var skTitle = el("div", "c1-cap-title");
+    skTitle.appendChild(el("span", null, "Sketch"));
+    skTitle.appendChild(capBadge(!!sk.available, "available", "unavailable"));
+    skTitle.appendChild(el("span", "badge unavail", "dimension_recognition=" + (sk.dimension_recognition ? "true" : "false")));
+    skCard.appendChild(skTitle);
+    skCard.appendChild(capGrid([
+      ["pixel_analysis", sk.pixel_analysis_available ? (sk.pixel_analysis_backend || "available") : "unavailable"],
+      ["dimension_recognition_reason", sk.dimension_recognition_reason || "—"],
+      ["reasons", (sk.reasons || []).join(",") || "[]"],
+    ]));
+    if (sk.notice) skCard.appendChild(el("div", "c1-cap-note", sk.notice));
+    host.appendChild(skCard);
+
+    var voCard = el("div", "c1-cap-card");
+    var voTitle = el("div", "c1-cap-title");
+    voTitle.appendChild(el("span", null, "Voice"));
+    voTitle.appendChild(el("span", "badge unavail", "backend_connected=" + (vo.backend_connected ? "true" : "false")));
+    voTitle.appendChild(el("span", "badge mut", "browser_web_speech_api_eval_only=" + (vo.browser_web_speech_api_eval_only ? "true" : "false")));
+    voCard.appendChild(voTitle);
+    voCard.appendChild(capGrid([
+      ["cloud_speech_api_called", vo.cloud_speech_api_called ? "true" : "false"],
+      ["audio_upload_supported", vo.audio_upload_supported ? "true" : "false"],
+      ["speech_endpoints_mounted", vo.speech_endpoints_mounted ? "true" : "false"],
+      ["local_whisper_ready", vo.local_whisper_ready ? "true" : "false"],
+      ["reasons", (vo.reasons || []).join(",") || "[]"],
+    ]));
+    voCard.appendChild(el("div", "c1-cap-note", T("语音后端未接入（backend_connected=false）；本页的 🎙️ 按钮只调用浏览器原生 Web Speech API，可能外发厂商云端、非完全离线。")));
+    host.appendChild(voCard);
+  }
+
+  async function loadC1Capabilities() {
+    statusSet("c1-probe-status", "探测中…", false);
+    try {
+      var caps = await api("/api/v2/intake/capabilities");
+      c1State.caps = caps;
+      statusSet("c1-probe-status", "已读取真实能力契约（{v} · external_calls_made={e}）", false, { v: caps.contract_version || "—", e: caps.external_calls_made ? "true" : "false" });
+      renderC1Caps();
+    } catch (err) {
+      c1State.caps = null;
+      statusSet("c1-probe-status", "探测失败: {msg}", true, { msg: err.message });
+      renderC1Caps();
+    }
+  }
+
+  function c1SummaryBox(hostId, lines) {
+    var host = $(hostId);
+    if (!host) return;
+    clear(host);
+    lines.forEach(function (it) {
+      var row = el("div", "c1-result-row");
+      row.appendChild(el("span", "badge " + (it[0] || "mut"), it[1]));
+      row.appendChild(el("span", "small", " " + it[2]));
+      host.appendChild(row);
+    });
+  }
+
+  async function onC1Pdf() {
+    var input = $("c1-pdf-file");
+    var f = input && input.files && input.files[0];
+    if (!f) {
+      statusSet("c1-pdf-status", "请先选择一个 PDF 文件", true);
+      return;
+    }
+    statusSet("c1-pdf-status", "上传校验中（POST /api/v2/intake/pdf）…", false);
+    var fd = new FormData();
+    fd.append("file", f, f.name);
+    fd.append("include_png", "0");
+    try {
+      var res = await fetch("/api/v2/intake/pdf", { method: "POST", body: fd });
+      var data = await res.json().catch(function () { return null; });
+      c1State.pdf = data;
+      if (!res.ok) {
+        var e = (data && data.error) || {};
+        statusSet("c1-pdf-status", "PDF 返回不可用/失败 [{code}] HTTP {status}：{msg}；reasons={reasons}", true, {
+          code: e.code || "—",
+          status: res.status,
+          msg: e.message || "",
+          reasons: JSON.stringify(e.reasons || (data && data.reasons) || []),
+        });
+        c1SummaryBox("c1-pdf-result", [["unavail", "unavailable", T("未生成任何页面图像 / 几何（诚实降级）")]]);
+        return;
+      }
+      statusSet("c1-pdf-status", "完成：status={status} · pages={n}", false, { status: data.status || "—", n: (data.pages_rendered || data.page_metadata || []).length });
+      var capPdf = (c1State.caps && c1State.caps.pdf) || {};
+      var lines = [
+        [
+          data.status === "rendered" ? "pass" : "warn",
+          String(data.status || "—"),
+          T("page_count={n} · renderer={r}", { n: data.page_count || (data.page_metadata || []).length, r: data.renderer || capPdf.renderer || "—" }),
+        ],
+      ];
+      if (data.text && data.text.total_chars !== undefined) lines.push(["mut", "text", T("text.total_chars={n}（仅内存抽取，不落盘）", { n: data.text.total_chars })]);
+      lines.push(["unavail", "not_executed", T("未做 OCR、未接 VLM、未生成 3D 几何")]);
+      c1SummaryBox("c1-pdf-result", lines);
+    } catch (err) {
+      statusSet("c1-pdf-status", "PDF 上传失败: {msg}", true, { msg: err.message });
+    }
+  }
+
+  async function onC1Multiview() {
+    var input = $("c1-mv-files");
+    var files = input && input.files ? Array.prototype.slice.call(input.files) : [];
+    if (files.length < 2) {
+      statusSet("c1-mv-status", "多视图需要 2–6 张图片（当前 {n} 张）", true, { n: files.length });
+      return;
+    }
+    if (files.length > 6) {
+      statusSet("c1-mv-status", "多视图最多 6 张（当前 {n} 张）", true, { n: files.length });
+      return;
+    }
+    statusSet("c1-mv-status", "上传校验中（POST /api/v2/intake/multiview）…", false);
+    var fd = new FormData();
+    files.forEach(function (f) { fd.append("files", f, f.name); });
+    try {
+      var res = await fetch("/api/v2/intake/multiview", { method: "POST", body: fd });
+      var data = await res.json().catch(function () { return null; });
+      c1State.mv = data;
+      if (!res.ok) {
+        var e = (data && data.error) || {};
+        statusSet("c1-mv-status", "多视图校验失败 [{code}] HTTP {status}：{msg}", true, { code: e.code || "—", status: res.status, msg: e.message || "" });
+        return;
+      }
+      statusSet("c1-mv-status", "完成：view_count={n} · reconstruction_status={s}", false, { n: data.view_count || files.length, s: data.reconstruction_status || "not_executed" });
+      var lines = [
+        ["unavail", String(data.reconstruction_status || "not_executed"), T("未接入多视图 VLM 重建，不生成 3D 几何")],
+        ["mut", "view_count=" + (data.view_count || files.length), T("roles_present={r}", { r: (data.roles_present || []).join(",") || "—" })],
+        ["mut", "hard_checks_passed=" + (data.hard_checks_passed ? "true" : "false"), T("all_checks_passed={a} · has_warnings={w}", { a: data.all_checks_passed ? "true" : "false", w: data.has_warnings ? "true" : "false" })],
+        ["mut", "geometry_generated=" + (data.geometry_generated ? "true" : "false"), T("multi_view_vlm_connected={c}", { c: data.multi_view_vlm_connected ? "true" : "false" })],
+      ];
+      (data.warnings || []).slice(0, 4).forEach(function (w) {
+        lines.push(["warn", String(w.code || "warning"), String(w.message || w.view || "")]);
+      });
+      c1SummaryBox("c1-mv-result", lines);
+    } catch (err) {
+      statusSet("c1-mv-status", "多视图上传失败: {msg}", true, { msg: err.message });
+    }
+  }
+
+  async function onC1Sketch() {
+    var input = $("c1-sketch-file");
+    var f = input && input.files && input.files[0];
+    if (!f) {
+      statusSet("c1-sketch-status", "请先选择一张草图图片（PNG/JPEG/WebP）", true);
+      return;
+    }
+    statusSet("c1-sketch-status", "预检中（POST /api/v2/intake/sketch）…", false);
+    var fd = new FormData();
+    fd.append("file", f, f.name);
+    try {
+      var res = await fetch("/api/v2/intake/sketch", { method: "POST", body: fd });
+      var data = await res.json().catch(function () { return null; });
+      c1State.sketch = data;
+      if (!res.ok) {
+        var e = (data && data.error) || {};
+        statusSet("c1-sketch-status", "草图预检失败 [{code}] HTTP {status}：{msg}", true, { code: e.code || "—", status: res.status, msg: e.message || "" });
+        return;
+      }
+      var dr = data.dimension_recognition || {};
+      var q = data.quality || {};
+      statusSet("c1-sketch-status", "完成：status={s} · dimension_recognition.executed={e}", false, { s: data.status || "—", e: dr.executed ? "true" : "false" });
+      var lines = [
+        ["unavail", "dimension_recognition.executed=" + (dr.executed ? "true" : "false"), T("不识别任何尺寸（{r}）", { r: dr.reason || "hand_drawn_dimension_recognition_not_implemented" })],
+        ["mut", "status=" + (data.status || "—"), T("quality.verdict={v} · backend={b}", { v: q.verdict || "—", b: q.backend || "—" })],
+        ["mut", "geometry_generated=" + (data.geometry_generated ? "true" : "false"), T("vlm_connected={c}", { c: data.vlm_connected ? "true" : "false" })],
+      ];
+      (data.warnings || []).slice(0, 4).forEach(function (w) {
+        lines.push(["warn", String(w.code || "warning"), String(w.message || "")]);
+      });
+      var notice = (data.clarification && data.clarification.notice) || data.notice;
+      if (notice) lines.push(["warn", "notice", String(notice)]);
+      c1SummaryBox("c1-sketch-result", lines);
+    } catch (err) {
+      statusSet("c1-sketch-status", "草图上传失败: {msg}", true, { msg: err.message });
+    }
+  }
+
+  // ------------------------------------------------------------------ events
   function bindEvents() {
     $("new-project-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();
@@ -1090,7 +1709,7 @@
         await refreshProjects();
         await selectProject(created.project.project_id);
       } catch (err) {
-        setRunStatus("新建项目失败: " + err.message, true);
+        setRunStatus("新建项目失败: {msg}", true, { msg: err.message });
       }
     });
     var drawingForm = $("drawing-form");
@@ -1113,23 +1732,75 @@
       state.wireframe = !state.wireframe;
       state.viewer.setWireframe(state.wireframe);
       $("btn-wireframe").classList.toggle("active", state.wireframe);
-      $("btn-wireframe").textContent = state.wireframe ? "实体着色" : "线框";
+      $("btn-wireframe").textContent = state.wireframe ? T("实体着色") : T("线框");
     });
+
+    // language switch: i18n.js applies static text, this re-renders dynamic text
+    document.addEventListener("ais:langchange", refreshDynamicText);
+
+    // workspace dock + quick nav chips reuse the real tab buttons (single switchTab source of truth)
+    var jumpers = document.querySelectorAll("[data-jump-tab]");
+    for (var j = 0; j < jumpers.length; j++) {
+      (function (jumpBtn) {
+        jumpBtn.addEventListener("click", function () {
+          var name = jumpBtn.getAttribute("data-jump-tab");
+          var real = document.querySelector('#tabbar .tab-btn[data-tab="' + name + '"]');
+          if (real) real.click();
+        });
+      })(jumpers[j]);
+    }
+
+    // bottom live log panel: expand / collapse / clear
+    function toggleLog() {
+      var panel = $("bottom-log-panel");
+      setLogExpanded(!(panel && panel.classList.contains("expanded")));
+    }
+    var logToggle = $("btn-log-toggle");
+    if (logToggle) logToggle.addEventListener("click", toggleLog);
+    var logToggle2 = $("btn-log-toggle-2");
+    if (logToggle2) logToggle2.addEventListener("click", toggleLog);
+    var logClear = $("btn-log-clear");
+    if (logClear) logClear.addEventListener("click", function () {
+      LOG.entries = [];
+      renderLog();
+    });
+
+    // voice input button (browser Web Speech API, zero backend voice API)
+    var voiceBtn = $("btn-voice");
+    if (voiceBtn) voiceBtn.addEventListener("click", onVoiceClick);
+
+    // C1 multimodal intake (capabilities + uploads; honest not_executed / unavailable boundaries)
+    var probeBtn = $("c1-probe-btn");
+    if (probeBtn) probeBtn.addEventListener("click", loadC1Capabilities);
+    var pdfBtn = $("c1-pdf-run");
+    if (pdfBtn) pdfBtn.addEventListener("click", onC1Pdf);
+    var mvBtn = $("c1-mv-run");
+    if (mvBtn) mvBtn.addEventListener("click", onC1Multiview);
+    var skBtn = $("c1-sketch-run");
+    if (skBtn) skBtn.addEventListener("click", onC1Sketch);
   }
 
   async function init() {
     try {
       state.viewer = new window.AISViewer($("viewport"));
     } catch (err) {
-      $("viewport-empty").textContent = "3D 预览初始化失败: " + err.message;
+      $("viewport-empty").textContent = T("3D 预览初始化失败: {msg}", { msg: err.message });
       state.viewer = { loadStl: function () { throw err; }, clear: function () {}, setWireframe: function () {}, resetView: function () {}, render: function () {}, backend: { name: "none" } };
     }
     $("viewer-backend").textContent = backendLabel();
     bindEvents();
+    detectSpeech();
+    updateVoiceButton();
+    renderVoiceStatus();
+    renderLog();
+    setLogExpanded(false);
+    renderC1Caps();
     await loadHealth();
     await refreshProjects();
     renderAll();
     if (state.viewer) state.viewer.render();
+    loadQuickTemplates();
+    loadC1Capabilities();
   }
 
   document.addEventListener("DOMContentLoaded", init);

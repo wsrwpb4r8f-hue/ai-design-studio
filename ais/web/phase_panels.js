@@ -2887,5 +2887,20 @@
     window.__AIS_PANELS_READY__ = true;
   }
 
+  // Expose minimal navigation API for the four-pane workbench (quick templates + workspace dock).
+  window.AISPanels = {
+    switchTab: switchTab,
+    openTemplate: function (id) {
+      switchTab("templates");
+      if (!P.tpl.doc) {
+        loadTemplates(true).then(function () {
+          if (id) return loadTemplateDetail(id);
+        });
+      } else if (id) {
+        return loadTemplateDetail(id);
+      }
+    }
+  };
+
   document.addEventListener("DOMContentLoaded", init);
 })();

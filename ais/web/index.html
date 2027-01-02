@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AI Design Studio — 本地 CAD 工作台</title>
+  <title data-i18n>AI Design Studio — 本地 CAD 工作台</title>
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
@@ -12,124 +12,219 @@
     <div class="brand">
       <span class="logo">◆</span>
       <span class="brand-name">AI DESIGN STUDIO</span>
-      <span class="brand-sub">Phase 1 · M3+M4 · 本地离线 · PartSpec → build123d → 沙箱 → C1–C5</span>
+      <span class="brand-sub" data-i18n>Phase 1 · M3+M4 · 本地离线 · PartSpec → build123d → 沙箱 → C1–C5</span>
     </div>
-    <div class="top-status">
-      <span id="health-engine" class="pill">引擎 …</span>
-      <span id="health-llm" class="pill">LLM …</span>
-      <span id="health-sandbox" class="pill">沙箱 …</span>
+    <div class="top-right">
+      <div class="top-status">
+        <span id="health-engine" class="pill">引擎 …</span>
+        <span id="health-llm" class="pill">LLM …</span>
+        <span id="health-sandbox" class="pill">沙箱 …</span>
+      </div>
+      <div id="lang-switch" class="lang-switch" role="group" aria-label="语言切换 / Language">
+        <button id="btn-lang-zh" class="lang-btn active" type="button" data-lang="zh" aria-pressed="true">中</button>
+        <button id="btn-lang-en" class="lang-btn" type="button" data-lang="en" aria-pressed="false">EN</button>
+      </div>
     </div>
   </header>
 
   <nav class="tabbar" id="tabbar" role="tablist" aria-label="功能面板">
-    <button class="tab-btn active" type="button" role="tab" data-tab="workbench" aria-selected="true">① 建模工作台</button>
-    <button class="tab-btn" type="button" role="tab" data-tab="advisor" aria-selected="false">② 工程顾问</button>
-    <button class="tab-btn" type="button" role="tab" data-tab="compare" aria-selected="false">③ 多方案对比</button>
-    <button class="tab-btn" type="button" role="tab" data-tab="interference" aria-selected="false">④ 装配干涉检查</button>
-    <button class="tab-btn" type="button" role="tab" data-tab="drawing-svg" aria-selected="false">⑤ 二维工程图 SVG</button>
-    <button class="tab-btn" type="button" role="tab" data-tab="bom" aria-selected="false">⑥ BOM 物料清单</button>
-    <button class="tab-btn" type="button" role="tab" data-tab="bridge" aria-selected="false">⑦ CAD 桥接</button>
-    <button class="tab-btn" type="button" role="tab" data-tab="templates" aria-selected="false">⑧ 模板与知识库</button>
-    <button class="tab-btn" type="button" role="tab" data-tab="estimate" aria-selected="false">⑨ 工程估算与对比</button>
-    <button class="tab-btn" type="button" role="tab" data-tab="tolerance" aria-selected="false">⑩ 公差与配合</button>
-    <button class="tab-btn" type="button" role="tab" data-tab="render" aria-selected="false">⑪ 渲染 / Blender &amp; GLB</button>
+    <button class="tab-btn active" type="button" role="tab" data-tab="workbench" aria-selected="true" data-i18n>① 建模工作台</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="advisor" aria-selected="false" data-i18n>② 工程顾问</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="compare" aria-selected="false" data-i18n>③ 多方案对比</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="interference" aria-selected="false" data-i18n>④ 装配干涉检查</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="drawing-svg" aria-selected="false" data-i18n>⑤ 二维工程图 SVG</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="bom" aria-selected="false" data-i18n>⑥ BOM 物料清单</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="bridge" aria-selected="false" data-i18n>⑦ CAD 桥接</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="templates" aria-selected="false" data-i18n>⑧ 模板与知识库</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="estimate" aria-selected="false" data-i18n>⑨ 工程估算与对比</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="tolerance" aria-selected="false" data-i18n>⑩ 公差与配合</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="render" aria-selected="false" data-i18n>⑪ 渲染 / Blender &amp; GLB</button>
   </nav>
 
+  <div class="tab-host" id="tab-host">
   <main class="workbench tab-page" id="tab-workbench" data-tab-page="workbench">
-    <!-- 左栏：项目 / 版本历史 / 下载 -->
-    <aside class="panel left">
+    <!-- ============ 左栏：项目 / 模板快选 / 版本历史 / 导出与格式 ============ -->
+    <aside class="panel left" id="col-left">
+      <div class="col-head">
+        <span class="col-title" data-i18n>左栏 · 项目 / 模板 / 文件</span>
+        <span class="col-tag">LEFT</span>
+      </div>
       <section class="block">
-        <h2>项目</h2>
+        <h2 data-i18n>项目</h2>
         <form id="new-project-form" class="row gap6">
-          <input id="new-project-title" type="text" placeholder="新项目名称…" maxlength="120" autocomplete="off" />
-          <button type="submit" class="tool">新建</button>
+          <input id="new-project-title" type="text" placeholder="新项目名称…" data-i18n-placeholder maxlength="120" autocomplete="off" />
+          <button type="submit" class="tool" data-i18n>新建</button>
         </form>
         <ul id="project-list" class="project-list"></ul>
       </section>
-      <section class="block grow">
-        <h2>版本历史 <span id="version-current-label" class="muted small"></span></h2>
-        <p class="muted small">点击任意版本 = 只读回退查看（旧版本与失败尝试都保留，不覆盖）。</p>
+      <section class="block" id="quick-templates-block">
+        <h2 data-i18n>零件模板快选</h2>
+        <p class="muted small" data-i18n>10 个参数化零件模板（GET /api/v2/templates）：点击跳转 ⑧ 模板与知识库并查看参数 schema 与默认参数试算。</p>
+        <div id="quick-template-list" class="quick-tpl-list"><div class="muted small">加载中…</div></div>
+      </section>
+      <section class="block">
+        <h2 data-i18n>版本历史 <span id="version-current-label" class="muted small"></span></h2>
+        <p class="muted small" data-i18n>点击任意版本 = 只读回退查看（旧版本与失败尝试都保留，不覆盖）。</p>
         <ul id="version-list" class="version-list"></ul>
       </section>
       <section class="block">
-        <h2>导出 / 下载</h2>
+        <h2 data-i18n>导出 / 下载</h2>
         <div id="download-links" class="download-links"></div>
+        <div id="export-formats" class="export-formats">
+          <div class="muted small" data-i18n>导出格式区</div>
+          <div class="row gap6 wrap">
+            <button type="button" class="tool mini-btn" data-jump-tab="render" data-i18n>GLB（⑪ 渲染）</button>
+            <button type="button" class="tool mini-btn" data-jump-tab="drawing-svg" data-i18n>SVG 工程图（⑤）</button>
+            <button type="button" class="tool mini-btn" data-jump-tab="bom" data-i18n>BOM CSV（⑥）</button>
+          </div>
+        </div>
       </section>
     </aside>
 
-    <!-- 中栏：3D 实时预览 -->
-    <section class="panel center">
+    <!-- ============ 中栏：主 3D 预览 + 工程工作区 tabs ============ -->
+    <section class="panel center" id="col-center">
+      <div class="col-head">
+        <span class="col-title" data-i18n>中栏 · 3D 预览 / 工程工作区</span>
+        <span class="col-tag">CENTER</span>
+      </div>
       <div class="viewer-toolbar">
         <span id="viewer-title" class="viewer-title">3D 预览 — 未加载</span>
         <span class="spacer"></span>
-        <button id="btn-wireframe" class="tool" type="button">线框</button>
-        <button id="btn-reset-view" class="tool" type="button">重置视角</button>
+        <button id="btn-wireframe" class="tool" type="button" data-i18n>线框</button>
+        <button id="btn-reset-view" class="tool" type="button" data-i18n>重置视角</button>
         <span id="viewer-backend" class="pill subtle">渲染器 …</span>
       </div>
       <div class="viewport-wrap">
         <canvas id="viewport"></canvas>
         <div id="viewport-empty" class="viewport-empty">选择项目并生成，或点击左侧版本查看 3D 预览</div>
         <div id="viewport-stats" class="viewport-stats"></div>
-        <div class="viewport-hint">左键拖拽旋转 · 滚轮缩放 · 双击重置 · 原生离线渲染（无 CDN）</div>
+        <div class="viewport-hint" data-i18n>左键拖拽旋转 · 滚轮缩放 · 双击重置 · 原生离线渲染（无 CDN）</div>
+      </div>
+      <div class="workspace-dock" id="workspace-dock">
+        <span class="dock-label" data-i18n>工程工作区</span>
+        <div class="dock-tabs" role="group" aria-label="工程工作区 tabs">
+          <button type="button" class="dock-tab" data-jump-tab="workbench" data-i18n>① 建模工作台</button>
+          <button type="button" class="dock-tab" data-jump-tab="advisor" data-i18n>② 工程顾问</button>
+          <button type="button" class="dock-tab" data-jump-tab="compare" data-i18n>③ 多方案对比</button>
+          <button type="button" class="dock-tab" data-jump-tab="interference" data-i18n>④ 装配干涉检查</button>
+          <button type="button" class="dock-tab" data-jump-tab="drawing-svg" data-i18n>⑤ 二维工程图 SVG</button>
+          <button type="button" class="dock-tab" data-jump-tab="bom" data-i18n>⑥ BOM 物料清单</button>
+          <button type="button" class="dock-tab" data-jump-tab="bridge" data-i18n>⑦ CAD 桥接</button>
+          <button type="button" class="dock-tab" data-jump-tab="templates" data-i18n>⑧ 模板与知识库</button>
+          <button type="button" class="dock-tab" data-jump-tab="estimate" data-i18n>⑨ 工程估算与对比</button>
+          <button type="button" class="dock-tab" data-jump-tab="tolerance" data-i18n>⑩ 公差与配合</button>
+          <button type="button" class="dock-tab" data-jump-tab="render" data-i18n>⑪ 渲染 / Blender &amp; GLB</button>
+        </div>
       </div>
     </section>
 
-    <!-- 右栏：设计输入 / 追问 / 动态参数面板 / 自检 / repair_log -->
-    <aside class="panel right">
+    <!-- ============ 右栏：对话 / 工程图输入 / C1 多模态入口 / 参数调整 / 设计顾问 ============ -->
+    <aside class="panel right" id="col-right">
+      <div class="col-head">
+        <span class="col-title" data-i18n>右栏 · 对话 / 图纸输入 / 参数 / 顾问</span>
+        <span class="col-tag">RIGHT</span>
+      </div>
       <section class="block" id="drawing-intake">
-        <h2>工程图 → 3D <span class="muted small">PNG · live 真联网 / replay / mock</span></h2>
-        <p class="muted small">上传工程图 → 适配器（live＝真联网识图，用本机 .env 的 GEMINI_API_KEY；未配置 Key 时后端诚实返回 503 LIVE_VLM_NOT_CONFIGURED，AIS_ENABLE_LIVE_VLM=0 时返回 403 LIVE_VLM_NOT_AUTHORIZED，绝不回退或伪造成功；replay＝回放公开夹具，零外呼；mock＝契约测试）→ PartSpec v2 合同校验 → safe_gate 拒猜拦截 → drawing_to_spec → 互动澄清 → validate_spec → build123d 0.15 沙箱真 3D。</p>
+        <h2 data-i18n>工程图 → 3D <span class="muted small" data-i18n>PNG · live 真联网 / replay / mock</span></h2>
+        <p class="muted small" data-i18n>上传工程图 → 适配器（live＝真联网识图，用本机 .env 的 GEMINI_API_KEY；未配置 Key 时后端诚实返回 503 LIVE_VLM_NOT_CONFIGURED，AIS_ENABLE_LIVE_VLM=0 时返回 403 LIVE_VLM_NOT_AUTHORIZED，绝不回退或伪造成功；replay＝回放公开夹具，零外呼；mock＝契约测试）→ PartSpec v2 合同校验 → safe_gate 拒猜拦截 → drawing_to_spec → 互动澄清 → validate_spec → build123d 0.15 沙箱真 3D。</p>
         <form id="drawing-form" class="row gap6 wrap">
           <input id="drawing-file" type="file" accept="image/png,image/jpeg,image/webp" />
-          <select id="drawing-mode" title="提取模式">
+          <select id="drawing-mode" title="提取模式" aria-label="提取模式" data-i18n-options>
             <option value="live" selected>live（真联网识图 · 用本机 GEMINI_API_KEY）</option>
             <option value="replay">replay（回放夹具 · 零外呼）</option>
             <option value="mock">mock（契约测试）</option>
           </select>
-          <button id="btn-drawing-extract" class="primary" type="submit">上传并提取</button>
+          <button id="btn-drawing-extract" class="primary" type="submit" data-i18n>上传并提取</button>
         </form>
-        <textarea id="drawing-mock-prediction" rows="3" class="hidden" placeholder="mock 模式：粘贴 mock_prediction JSON（夹具 prediction record 或 PartSpec v2）"></textarea>
+        <textarea id="drawing-mock-prediction" rows="3" class="hidden" placeholder="mock 模式：粘贴 mock_prediction JSON（夹具 prediction record 或 PartSpec v2）" data-i18n-placeholder></textarea>
         <div id="drawing-status" class="status-line"></div>
         <div id="drawing-result"></div>
       </section>
 
-      <section class="block">
-        <h2>文字设计输入</h2>
-        <textarea id="design-text" rows="4" placeholder="描述零件，例如：100×60×8 安装板，四角 4×Ø6 通孔（孔心距边 10），四角 R5 圆角"></textarea>
-        <div class="row gap6">
-          <button id="btn-generate" class="primary" type="button">生成（单 Agent 闭环）</button>
+      <section class="block" id="chat-input">
+        <h2 data-i18n>对话 / 文字设计输入</h2>
+        <textarea id="design-text" rows="4" placeholder="描述零件，例如：100×60×8 安装板，四角 4×Ø6 通孔（孔心距边 10），四角 R5 圆角" data-i18n-placeholder></textarea>
+        <div class="row gap6 wrap voice-row">
+          <button id="btn-generate" class="primary" type="button" data-i18n>生成（单 Agent 闭环）</button>
+          <button id="btn-voice" class="tool voice-btn" type="button" aria-pressed="false" title="浏览器端 Web Speech API 语音输入"><span id="voice-btn-label">🎙️ 语音输入</span></button>
         </div>
+        <div id="voice-privacy-note" class="voice-privacy" data-i18n>🔒 语音输入 = 浏览器端识别（Web Speech API）：Chromium 系可能将音频发往浏览器厂商云端服务，非完全离线；Firefox / 部分 WebView 可能不支持；本页面不上传、不保存任何音频，转写文字只填入上方输入框，需你确认后才生成。</div>
+        <div id="voice-status" class="status-line"></div>
         <div id="run-status" class="status-line"></div>
       </section>
 
+      <section class="block" id="c1-intake">
+        <h2 data-i18n>C1 多模态入口 <span class="muted small" data-i18n>PDF · 多视图 · 草图（真实能力探测 + 上传校验）</span></h2>
+        <p class="muted small" data-i18n>只做本地输入校验与真实能力探测：PDF 仅内存解析 / 可选文本层抽取；多视图重建固定 not_executed（未接多视图 VLM，不生成 3D）；草图仅质量预检（dimension_recognition=false，不识别尺寸）；不产生任何几何。</p>
+        <div class="row gap6 wrap">
+          <button id="c1-probe-btn" class="tool" type="button" data-i18n>探测能力 GET /api/v2/intake/capabilities</button>
+          <span id="c1-probe-status" class="muted small">…</span>
+        </div>
+        <div id="c1-capabilities" class="c1-caps"></div>
+        <details class="c1-channel" id="c1-pdf-channel">
+          <summary data-i18n>① PDF 工程图上传校验（POST /api/v2/intake/pdf）</summary>
+          <div class="row gap6 wrap c1-form">
+            <input id="c1-pdf-file" type="file" accept="application/pdf,.pdf" />
+            <button id="c1-pdf-run" class="tool" type="button" data-i18n>校验并解析 PDF</button>
+          </div>
+          <div id="c1-pdf-status" class="status-line"></div>
+          <div id="c1-pdf-result" class="c1-result"></div>
+        </details>
+        <details class="c1-channel" id="c1-mv-channel">
+          <summary data-i18n>② 多视图上传校验（2–6 张，POST /api/v2/intake/multiview）</summary>
+          <div class="row gap6 wrap c1-form">
+            <input id="c1-mv-files" type="file" multiple accept="image/png,image/jpeg,image/webp" />
+            <button id="c1-mv-run" class="tool" type="button" data-i18n>生成 MultiViewBundle</button>
+          </div>
+          <div id="c1-mv-status" class="status-line"></div>
+          <div id="c1-mv-result" class="c1-result"></div>
+        </details>
+        <details class="c1-channel" id="c1-sketch-channel">
+          <summary data-i18n>③ 手绘草图质量预检（POST /api/v2/intake/sketch）</summary>
+          <div class="row gap6 wrap c1-form">
+            <input id="c1-sketch-file" type="file" accept="image/png,image/jpeg,image/webp" />
+            <button id="c1-sketch-run" class="tool" type="button" data-i18n>运行草图预检</button>
+          </div>
+          <div id="c1-sketch-status" class="status-line"></div>
+          <div id="c1-sketch-result" class="c1-result"></div>
+        </details>
+        <div id="c1-honesty" class="c1-honesty muted small" data-i18n>诚实边界：多视图 reconstruction_status=not_executed；草图 dimension_recognition=false；PDF 无本地渲染器时返回 unavailable（503 PDF_RENDERER_UNAVAILABLE）并如实写入 reasons；语音后端 backend_connected=false（仅浏览器端 Web Speech API，见上方隐私说明）。</div>
+      </section>
+
       <section id="clarify-section" class="block hidden">
-        <h2>追问确认 <span class="badge warn">需要确认</span></h2>
-        <p class="muted small">仅在缺少关键尺寸或 critical 级 ai_default 未确认时出现（≤3 个问题）；确认后解锁 SPEC_READY 与代码生成。</p>
+        <h2 data-i18n>追问确认 <span class="badge warn" data-i18n>需要确认</span></h2>
+        <p class="muted small" data-i18n>仅在缺少关键尺寸或 critical 级 ai_default 未确认时出现（≤3 个问题）；确认后解锁 SPEC_READY 与代码生成。</p>
         <div id="clarify-list"></div>
-        <button id="btn-confirm" class="primary" type="button">确认并继续生成</button>
+        <button id="btn-confirm" class="primary" type="button" data-i18n>确认并继续生成</button>
       </section>
 
       <section class="block">
-        <h2>PartSpec 参数 <span id="params-source" class="muted small"></span></h2>
-        <p class="muted small">参数面板完全由 PartSpec.parameters 动态渲染；改参提交走 /params（0-LLM 确定性重算：写回 PartSpec → 语义校验 → 沙箱 → C1–C5）。</p>
+        <h2 data-i18n>PartSpec 参数 <span id="params-source" class="muted small"></span></h2>
+        <p class="muted small" data-i18n>参数面板完全由 PartSpec.parameters 动态渲染；改参提交走 /params（0-LLM 确定性重算：写回 PartSpec → 语义校验 → 沙箱 → C1–C5）。</p>
         <div id="params-list" class="params-list"><div class="muted small">尚无 PartSpec</div></div>
         <div class="row gap6 wrap">
-          <button id="btn-apply-params" class="primary" type="button" disabled>应用改参（0-LLM 重算）</button>
-          <button id="btn-reset-params" class="tool" type="button" disabled>还原</button>
+          <button id="btn-apply-params" class="primary" type="button" disabled data-i18n>应用改参（0-LLM 重算）</button>
+          <button id="btn-reset-params" class="tool" type="button" disabled data-i18n>还原</button>
         </div>
         <div id="params-status" class="status-line"></div>
       </section>
 
       <section class="block">
-        <h2>硬门禁自检 C1–C5 <span id="checks-version" class="muted small"></span></h2>
+        <h2 data-i18n>硬门禁自检 C1–C5 <span id="checks-version" class="muted small"></span></h2>
         <div id="checks-table"></div>
       </section>
 
       <section class="block">
         <details id="repair-details">
-          <summary>修复记录 repair_log.json <span id="repair-count" class="muted small"></span></summary>
+          <summary data-i18n>修复记录 repair_log.json <span id="repair-count" class="muted small"></span></summary>
           <div id="repair-log"></div>
         </details>
+      </section>
+
+      <section class="block" id="advisor-quick-card">
+        <h2 data-i18n>设计顾问</h2>
+        <p class="muted small" data-i18n>材料 / 工艺 / 可制造性分析在 ② 工程顾问面板（真实几何计算 + unavailable 项诚实标注）。</p>
+        <button id="btn-open-advisor" class="tool" type="button" data-jump-tab="advisor" data-i18n>打开 ② 工程顾问 →</button>
       </section>
     </aside>
   </main>
@@ -137,12 +232,12 @@
   <!-- ===================== ② 工程顾问（Phase 2 模块 E） ===================== -->
   <section class="tab-page phase-page hidden" id="tab-advisor" data-tab-page="advisor">
     <div class="page-head">
-      <h1>工程顾问 <span class="muted small">Phase 2 模块 E · GET /api/v2/engineering/materials · POST /api/v2/engineering/analyze</span></h1>
+      <h1 data-i18n>工程顾问 <span class="muted small">Phase 2 模块 E · GET /api/v2/engineering/materials · POST /api/v2/engineering/analyze</span></h1>
       <p class="muted small">真实几何（STEP B-rep / STL 网格）计算体积、表面积、质心、包络与典型质量（含密度参考区间）；FDM / CNC 可制造性检查；未实现项（FEA 应力 / 装配干涉 / 成本估算）诚实标 <span class="badge unavail">unavailable</span>，不编 0、不给假数字。</p>
     </div>
     <div class="phase-grid advisor-grid">
       <aside class="card controls-card">
-        <h2>分析输入</h2>
+        <h2 data-i18n>分析输入</h2>
         <label class="field"><span>几何来源（已存项目版本）</span><select id="adv-project"></select></label>
         <label class="field"><span>材料（密度与机械参考库）</span><select id="adv-material"></select></label>
         <label class="field"><span>工艺 process</span>
@@ -156,7 +251,7 @@
           <textarea id="adv-measurement" rows="3" placeholder='{"volume_mm3": 12000, "bbox_size_mm": [40, 30, 10]}'></textarea>
         </label>
         <div class="row gap6 wrap">
-          <button id="adv-run" class="primary" type="button">运行工程分析</button>
+          <button id="adv-run" class="primary" type="button" data-i18n>运行工程分析</button>
         </div>
         <div id="adv-status" class="status-line"></div>
         <div id="adv-material-info" class="material-info"></div>
@@ -170,7 +265,7 @@
   <!-- ===================== ③ 多方案对比（Phase 2 收口） ===================== -->
   <section class="tab-page phase-page hidden" id="tab-compare" data-tab-page="compare">
     <div class="page-head">
-      <h1>多方案对比 <span class="muted small">Phase 2 · GET /api/v2/variants/families · POST /api/v2/variants/compare</span></h1>
+      <h1 data-i18n>多方案对比 <span class="muted small">Phase 2 · GET /api/v2/variants/families · POST /api/v2/variants/compare</span></h1>
       <p class="muted small">每套方案都真走 build123d 沙箱建模（结构拓扑真不同）；并排展示实测体积 / 重量 / 透明总分 / 权重覆盖率（如 8/11），unavailable 项从分母排除并单列，附 honesty_note。</p>
     </div>
     <div class="card controls-card wide">
@@ -195,7 +290,7 @@
       </div>
       <div class="field"><span>参与对比方案（结构拓扑变体）</span><div id="cmp-variants" class="variant-checks row gap6 wrap"></div></div>
       <div class="row gap6 wrap">
-        <button id="cmp-run" class="primary" type="button">生成并对比（真实沙箱建模）</button>
+        <button id="cmp-run" class="primary" type="button" data-i18n>生成并对比（真实沙箱建模）</button>
         <span id="cmp-family-summary" class="muted small"></span>
       </div>
       <div id="cmp-status" class="status-line"></div>
@@ -206,21 +301,21 @@
   <!-- ===================== ④ 装配干涉检查（Phase 3） ===================== -->
   <section class="tab-page phase-page hidden" id="tab-interference" data-tab-page="interference">
     <div class="page-head">
-      <h1>装配干涉检查 <span class="muted small">Phase 3 · POST /api/v2/assembly/interference</span></h1>
+      <h1 data-i18n>装配干涉检查 <span class="muted small">Phase 3 · POST /api/v2/assembly/interference</span></h1>
       <p class="muted small">两级真实干涉检测：AABB 预筛 + OCCT B-rep 布尔求交 / 最小距离。每对零件状态为 <span class="badge fail">interference</span> 穿透 / <span class="badge warn">contact</span> 贴合或 ≤ 0.05 mm 微间隙 / <span class="badge pass">clear</span> 间隙 &gt; 0.05 mm / <span class="badge unavail">unavailable</span> 缺 STEP 或求交失败（诚实报不可判、不计通过）。</p>
     </div>
     <div class="card controls-card wide">
       <div class="row gap6 wrap">
         <span class="muted small">快速平移 B 件（+X mm，配合 40 mm 长基准件示例）：</span>
-        <button class="tool preset" type="button" data-tx="35">+35（重叠 5 mm）</button>
-        <button class="tool preset" type="button" data-tx="40">+40（贴合 0 mm）</button>
-        <button class="tool preset" type="button" data-tx="40.03">+40.03（接触容差内，真值 0.03 mm）</button>
-        <button class="tool preset" type="button" data-tx="50">+50（间隙 10 mm）</button>
+        <button class="tool preset" type="button" data-tx="35" data-i18n>+35（重叠 5 mm）</button>
+        <button class="tool preset" type="button" data-tx="40" data-i18n>+40（贴合 0 mm）</button>
+        <button class="tool preset" type="button" data-tx="40.03" data-i18n>+40.03（接触容差内，真值 0.03 mm）</button>
+        <button class="tool preset" type="button" data-tx="50" data-i18n>+50（间隙 10 mm）</button>
       </div>
       <div class="parts-editor" id="itf-parts"></div>
       <div class="row gap6 wrap">
-        <button id="itf-add-row" class="tool" type="button">+ 添加零件</button>
-        <button id="itf-run" class="primary" type="button">运行干涉检查</button>
+        <button id="itf-add-row" class="tool" type="button" data-i18n>+ 添加零件</button>
+        <button id="itf-run" class="primary" type="button" data-i18n>运行干涉检查</button>
       </div>
       <div id="itf-status" class="status-line"></div>
     </div>
@@ -230,7 +325,7 @@
   <!-- ===================== ⑤ 自动二维工程图 SVG（Phase 3） ===================== -->
   <section class="tab-page phase-page hidden" id="tab-drawing-svg" data-tab-page="drawing-svg">
     <div class="page-head">
-      <h1>自动二维工程图 SVG <span class="muted small">Phase 3 · POST /api/v2/drawing/svg</span></h1>
+      <h1 data-i18n>自动二维工程图 SVG <span class="muted small">Phase 3 · POST /api/v2/drawing/svg</span></h1>
       <p class="muted small">真实 OCCT HLRBRep（build123d drawing_view）三视图投影 + 自动尺寸 + 标题栏，页面内联展示真实 SVG；支持第一角 / 第三角、比例、材料、图号与 A4 / A3 / A2 图幅。</p>
     </div>
     <div class="card controls-card wide">
@@ -273,8 +368,8 @@
       </div>
       <div class="row gap6 wrap">
         <label class="check-label"><input id="drw-include-iso" type="checkbox" checked /> 包含等轴测视图 include_iso</label>
-        <button id="drw-run" class="primary" type="button">生成二维工程图 SVG</button>
-        <button id="drw-download" class="tool" type="button" disabled>下载 SVG</button>
+        <button id="drw-run" class="primary" type="button" data-i18n>生成二维工程图 SVG</button>
+        <button id="drw-download" class="tool" type="button" disabled data-i18n>下载 SVG</button>
       </div>
       <div id="drw-status" class="status-line"></div>
     </div>
@@ -287,15 +382,15 @@
   <!-- ===================== ⑥ BOM 物料清单（Phase 3） ===================== -->
   <section class="tab-page phase-page hidden" id="tab-bom" data-tab-page="bom">
     <div class="page-head">
-      <h1>BOM 物料清单 <span class="muted small">Phase 3 · POST /api/v2/assembly/bom</span></h1>
+      <h1 data-i18n>BOM 物料清单 <span class="muted small">Phase 3 · POST /api/v2/assembly/bom</span></h1>
       <p class="muted small">同件号 + 同材料 + 同几何的行合并累加数量；单件质量 = 实测体积 × 材料典型参考密度；缺几何 / 未知材料 / 缺材料的行留空不编 0 g，单列 incomplete_items_count 并给出原因。</p>
     </div>
     <div class="card controls-card wide">
       <div class="parts-editor" id="bom-parts"></div>
       <div class="row gap6 wrap">
-        <button id="bom-add-row" class="tool" type="button">+ 添加零件行</button>
-        <button id="bom-run" class="primary" type="button">生成 BOM</button>
-        <button id="bom-csv" class="tool" type="button" disabled>导出 CSV (UTF-8 BOM)</button>
+        <button id="bom-add-row" class="tool" type="button" data-i18n>+ 添加零件行</button>
+        <button id="bom-run" class="primary" type="button" data-i18n>生成 BOM</button>
+        <button id="bom-csv" class="tool" type="button" disabled data-i18n>导出 CSV (UTF-8 BOM)</button>
       </div>
       <div id="bom-status" class="status-line"></div>
     </div>
@@ -306,21 +401,21 @@
   <!-- ===================== ⑦ CAD 桥接（Phase 4） ===================== -->
   <section class="tab-page phase-page hidden" id="tab-bridge" data-tab-page="bridge">
     <div class="page-head">
-      <h1>CAD 桥接 <span class="muted small">Phase 4 · GET /api/v2/bridge/status · POST /api/v2/bridge/plan · POST /api/v2/bridge/export-bundle</span></h1>
+      <h1 data-i18n>CAD 桥接 <span class="muted small">Phase 4 · GET /api/v2/bridge/status · POST /api/v2/bridge/plan · POST /api/v2/bridge/export-bundle</span></h1>
       <p class="muted small">SolidWorks / AutoCAD Local Agent 桥接的诚实探测与 dry-run 计划 / 脚本包导出；执行默认关闭（BRIDGE_DISABLED），本面板不会启动或驱动任何 CAD。</p>
     </div>
 
     <!-- 常驻诚实横幅：明确标注未连接本机 CAD（红色警示） -->
     <div class="bridge-honest-banner" id="bridge-honest-banner" role="alert">
-      <div class="bh-title">⚠ 未连接本机 CAD（仅 dry-run 计划与脚本导出）· SolidWorks / AutoCAD 需 Windows 真机验证</div>
-      <div class="bh-sub">本机探测结果实时来自 GET /api/v2/bridge/status，每张目标卡片独立显示「不可用 / 未连接」红色/琥珀色徽章；执行默认关闭（BRIDGE_DISABLED），本面板不会驱动任何 CAD，也不显示绿灯。</div>
+      <div class="bh-title" data-i18n>⚠ 未连接本机 CAD（仅 dry-run 计划与脚本导出）· SolidWorks / AutoCAD 需 Windows 真机验证</div>
+      <div class="bh-sub" data-i18n>本机探测结果实时来自 GET /api/v2/bridge/status，每张目标卡片独立显示「不可用 / 未连接」红色/琥珀色徽章；执行默认关闭（BRIDGE_DISABLED），本面板不会驱动任何 CAD，也不显示绿灯。</div>
     </div>
 
     <!-- 本机探测状态：SolidWorks / AutoCAD 两张探测卡片 -->
     <div class="card wide" id="bridge-status-card">
       <div class="row between wrap gap6">
-        <h2>本机环境诚实探测 <span id="bridge-status-summary" class="bridge-badge-off">探测中…</span></h2>
-        <button id="bridge-refresh" class="tool" type="button">重新探测</button>
+        <h2 data-i18n>本机环境诚实探测 <span id="bridge-status-summary" class="bridge-badge-off">探测中…</span></h2>
+        <button id="bridge-refresh" class="tool" type="button" data-i18n>重新探测</button>
       </div>
       <div id="bridge-status-meta" class="bridge-meta"></div>
       <div id="bridge-targets" class="bridge-targets"></div>
@@ -329,7 +424,7 @@
 
     <div class="phase-grid bridge-grid">
       <aside class="card controls-card">
-        <h2>dry-run 计划 / 脚本包</h2>
+        <h2 data-i18n>dry-run 计划 / 脚本包</h2>
         <label class="field"><span>目标软件 target（均未连接 / 不可用）</span>
           <select id="bridge-target">
             <option value="solidworks">solidworks · SolidWorks（未连接 / 不可用）</option>
@@ -352,12 +447,12 @@
         <label class="field" id="bridge-project-field"><span>项目版本</span><select id="bridge-project"></select></label>
         <label class="field hidden" id="bridge-path-field"><span id="bridge-path-label">STEP 文件绝对路径 step_path</span><input id="bridge-path" type="text" placeholder="/absolute/path/to/part.step" autocomplete="off" /></label>
         <div class="row gap6 wrap">
-          <button id="bridge-plan-btn" class="primary" type="button">生成 dry-run 计划</button>
-          <button id="bridge-bundle-btn" class="tool" type="button" disabled>一键导出 dry-run 脚本包 (.zip)</button>
+          <button id="bridge-plan-btn" class="primary" type="button" data-i18n>生成 dry-run 计划</button>
+          <button id="bridge-bundle-btn" class="tool" type="button" disabled data-i18n>一键导出 dry-run 脚本包 (.zip)</button>
         </div>
         <div class="row gap6 wrap bridge-exec-row">
           <span class="bridge-exec-wrap" title="BRIDGE_DISABLED：执行默认关闭（仅 dry-run）；本机未连接 CAD，绝不伪造成功">
-            <button id="bridge-exec-btn" class="tool bridge-exec-disabled" type="button" disabled aria-disabled="true" title="BRIDGE_DISABLED：执行默认关闭（仅 dry-run）；本机未连接 CAD，绝不伪造成功">尝试执行（默认禁用 · BRIDGE_DISABLED）</button>
+            <button id="bridge-exec-btn" class="tool bridge-exec-disabled" type="button" disabled aria-disabled="true" title="BRIDGE_DISABLED：执行默认关闭（仅 dry-run）；本机未连接 CAD，绝不伪造成功" data-i18n>尝试执行（默认禁用 · BRIDGE_DISABLED）</button>
           </span>
           <span class="muted small">执行默认关闭：POST /api/v2/bridge/execute 返回 403 BRIDGE_DISABLED（非 Windows 即使打开开关也 503 BRIDGE_UNAVAILABLE），绝不伪造成功。</span>
         </div>
@@ -373,14 +468,14 @@
   <!-- ===================== ⑧ 模板与知识库（选项 B 第三棒） ===================== -->
   <section class="tab-page phase-page hidden" id="tab-templates" data-tab-page="templates">
     <div class="page-head">
-      <h1>模板与知识库 <span class="muted small">GET /api/v2/templates · GET /api/v2/templates/{id} · GET /api/v2/knowledge-base/rules</span></h1>
+      <h1 data-i18n>模板与知识库 <span class="muted small">GET /api/v2/templates · GET /api/v2/templates/{id} · GET /api/v2/knowledge-base/rules</span></h1>
       <p class="muted small">10 个参数化常见零件模板（参数 schema / 默认值 / 硬边界 / 跨参数约束）与 34 条工程规则知识库（FDM / CNC / 钣金 / 装配），均只读展示真实后端返回。模板解析预览为纯数学值、不含建模；规则为离线整理的工程经验参考值，不构成标准条文。</p>
     </div>
     <div class="phase-grid tpl-grid">
       <aside class="card controls-card">
         <div class="row between gap6 wrap">
-          <h2>参数化零件模板 <span id="tpl-count" class="muted small">加载中…</span></h2>
-          <button id="tpl-refresh" class="tool mini-btn" type="button">重新加载</button>
+          <h2 data-i18n>参数化零件模板 <span id="tpl-count" class="muted small">加载中…</span></h2>
+          <button id="tpl-refresh" class="tool mini-btn" type="button" data-i18n>重新加载</button>
         </div>
         <p class="muted small">点击任意模板查看参数 schema / 约束 / 默认参数解析试算。</p>
         <div id="tpl-list" class="tpl-list"><div class="muted small">加载模板列表中…</div></div>
@@ -392,13 +487,13 @@
     </div>
     <div class="card wide kb-card">
       <div class="row between gap6 wrap">
-        <h2>工程规则知识库 <span id="kb-summary" class="muted small">加载中…</span></h2>
+        <h2 data-i18n>工程规则知识库 <span id="kb-summary" class="muted small">加载中…</span></h2>
         <div class="row gap6 wrap" id="kb-filters">
-          <button class="tool preset kb-filter active" type="button" data-kb-cat="">全部</button>
-          <button class="tool preset kb-filter" type="button" data-kb-cat="fdm">FDM</button>
-          <button class="tool preset kb-filter" type="button" data-kb-cat="cnc">CNC</button>
-          <button class="tool preset kb-filter" type="button" data-kb-cat="sheet">钣金</button>
-          <button class="tool preset kb-filter" type="button" data-kb-cat="assembly">装配</button>
+          <button class="tool preset kb-filter active" type="button" data-kb-cat="" data-i18n>全部</button>
+          <button class="tool preset kb-filter" type="button" data-kb-cat="fdm" data-i18n>FDM</button>
+          <button class="tool preset kb-filter" type="button" data-kb-cat="cnc" data-i18n>CNC</button>
+          <button class="tool preset kb-filter" type="button" data-kb-cat="sheet" data-i18n>钣金</button>
+          <button class="tool preset kb-filter" type="button" data-kb-cat="assembly" data-i18n>装配</button>
         </div>
       </div>
       <div id="kb-disclaimer" class="kb-note"></div>
@@ -410,12 +505,12 @@
   <!-- ===================== ⑨ 工程估算与对比（选项 B 第五/六棒） ===================== -->
   <section class="tab-page phase-page hidden" id="tab-estimate" data-tab-page="estimate">
     <div class="page-head">
-      <h1>工程估算与对比 <span class="muted small">POST /api/v2/engineering/cost-estimate · GET /api/v2/engineering/fea-status · POST /api/v2/engineering/analytical-stress · POST /api/v2/variants/compare-matrix</span></h1>
+      <h1 data-i18n>工程估算与对比 <span class="muted small">POST /api/v2/engineering/cost-estimate · GET /api/v2/engineering/fea-status · POST /api/v2/engineering/analytical-stress · POST /api/v2/variants/compare-matrix</span></h1>
       <p class="muted small">成本为公开经验参考估算（非实时商业报价）；应力为一阶材料力学解析参考（未执行 3D 有限元网格求解）；多方案对比矩阵按统一口径展示覆盖率、common_score、帕累托前沿与 honesty_note。</p>
     </div>
 
     <div class="card wide" id="cost-card">
-      <h2>① 成本参考估算 <span class="badge warn">公开经验参考估算 · 非实时商业报价</span></h2>
+      <h2 data-i18n>① 成本参考估算 <span class="badge warn" data-i18n>公开经验参考估算 · 非实时商业报价</span></h2>
       <p class="muted small">调用 POST /api/v2/engineering/cost-estimate（parametric_reference_model，CNY）。任何结果都只是公开经验参考估算，不是报价。</p>
       <div class="inline-fields">
         <label class="field"><span>工艺 process</span>
@@ -433,7 +528,7 @@
         <label class="field"><span>数量 quantity</span><input id="cost-qty" type="number" value="1" step="1" min="1" /></label>
       </div>
       <div class="row gap6 wrap">
-        <button id="cost-run" class="primary" type="button">计算参考成本</button>
+        <button id="cost-run" class="primary" type="button" data-i18n>计算参考成本</button>
         <span class="muted small">FDM 按表面积 × 壳厚 + 默认填充 0.2 估算；CNC 按 bbox 每边 +5 mm 毛坯估算。</span>
       </div>
       <div id="cost-status" class="status-line"></div>
@@ -441,7 +536,7 @@
     </div>
 
     <div class="card wide" id="stress-card">
-      <h2>② 解析应力参考 + FEA 求解器探测 <span class="badge warn">一阶梁理论解析参考 · 未执行 3D 有限元网格求解</span></h2>
+      <h2 data-i18n>② 解析应力参考 + FEA 求解器探测 <span class="badge warn" data-i18n>一阶梁理论解析参考 · 未执行 3D 有限元网格求解</span></h2>
       <div id="fea-status" class="fea-status"><div class="muted small">探测 FEA 求解器中…</div></div>
       <div class="inline-fields">
         <label class="field"><span>工况类型 type</span>
@@ -458,7 +553,7 @@
         <label class="field"><span>材料 material_id</span><select id="stress-material"></select></label>
       </div>
       <div class="row gap6 wrap">
-        <button id="stress-run" class="primary" type="button">计算解析应力参考</button>
+        <button id="stress-run" class="primary" type="button" data-i18n>计算解析应力参考</button>
         <span class="muted small">矩形截面 b×h；仅材料力学闭式公式，不含应力集中 / 屈曲 / 各向异性。</span>
       </div>
       <div id="stress-status" class="status-line"></div>
@@ -466,13 +561,13 @@
     </div>
 
     <div class="card wide" id="matrix-card">
-      <h2>③ 多方案对比矩阵 <span class="badge warn">成本为参考估算 · unavailable 不按 0 分计</span></h2>
+      <h2 data-i18n>③ 多方案对比矩阵 <span class="badge warn" data-i18n>成本为参考估算 · unavailable 不按 0 分计</span></h2>
       <div class="row gap6 wrap">
         <span class="muted small">快速示例：</span>
-        <button class="tool preset mx-preset" type="button" data-family="mounting_plate" data-goal="balanced" data-qty="1">mounting_plate · q=1 · balanced</button>
-        <button class="tool preset mx-preset" type="button" data-family="mounting_plate" data-goal="balanced" data-qty="20">mounting_plate · q=20 · balanced</button>
-        <button class="tool preset mx-preset" type="button" data-family="l_bracket" data-goal="lightweight" data-qty="1">l_bracket · lightweight</button>
-        <button class="tool preset mx-preset" type="button" data-family="l_bracket" data-goal="balanced" data-qty="1">l_bracket · balanced</button>
+        <button class="tool preset mx-preset" type="button" data-family="mounting_plate" data-goal="balanced" data-qty="1" data-i18n>mounting_plate · q=1 · balanced</button>
+        <button class="tool preset mx-preset" type="button" data-family="mounting_plate" data-goal="balanced" data-qty="20" data-i18n>mounting_plate · q=20 · balanced</button>
+        <button class="tool preset mx-preset" type="button" data-family="l_bracket" data-goal="lightweight" data-qty="1" data-i18n>l_bracket · lightweight</button>
+        <button class="tool preset mx-preset" type="button" data-family="l_bracket" data-goal="balanced" data-qty="1" data-i18n>l_bracket · balanced</button>
       </div>
       <div id="mx-status" class="status-line"></div>
       <div id="mx-result" class="result-area"><div class="placeholder muted">点击任意快速示例，真实 build123d 沙箱建模并生成对比矩阵（约数秒）。</div></div>
@@ -482,12 +577,12 @@
   <!-- ===================== ⑩ 公差与配合（选项 B 第七棒） ===================== -->
   <section class="tab-page phase-page hidden" id="tab-tolerance" data-tab-page="tolerance">
     <div class="page-head">
-      <h1>公差与配合 <span class="muted small">GET /api/v2/assembly/iso-fits · POST /api/v2/assembly/tolerance-stack</span></h1>
+      <h1 data-i18n>公差与配合 <span class="muted small">GET /api/v2/assembly/iso-fits · POST /api/v2/assembly/tolerance-stack</span></h1>
       <p class="muted small">ISO 286 常用孔轴配合参考表（公开常用参考值，离线整理未联网复核）；1D 公差尺寸链栈同时给出 Worst-Case 极值区间与 RSS 统计区间、贡献度与判定。</p>
     </div>
     <div class="card wide" id="fit-card">
-      <h2>ISO 286 常用孔轴配合表 <span id="fit-count" class="muted small"></span></h2>
-      <div id="fit-source-note" class="kb-note">ISO 286 公开常用参考值，离线整理未联网复核</div>
+      <h2 data-i18n>ISO 286 常用孔轴配合表 <span id="fit-count" class="muted small"></span></h2>
+      <div id="fit-source-note" class="kb-note" data-i18n>ISO 286 公开常用参考值，离线整理未联网复核</div>
       <div class="inline-fields">
         <label class="field"><span>配合 fit</span>
           <select id="fit-select">
@@ -501,8 +596,8 @@
         </label>
         <label class="field"><span>公称直径 diameter_mm（可留空）</span><input id="fit-diameter" type="number" value="12" step="0.5" min="1" /></label>
         <div class="row gap6 wrap">
-          <button id="fit-run" class="primary" type="button">查询配合</button>
-          <button id="fit-all" class="tool" type="button">显示全部 15 条</button>
+          <button id="fit-run" class="primary" type="button" data-i18n>查询配合</button>
+          <button id="fit-all" class="tool" type="button" data-i18n>显示全部 15 条</button>
         </div>
       </div>
       <div id="fit-status" class="status-line"></div>
@@ -510,7 +605,7 @@
     </div>
 
     <div class="card wide" id="tol-card">
-      <h2>1D / RSS 尺寸链栈 <span class="badge warn">统计参考 · 非合格率承诺</span></h2>
+      <h2 data-i18n>1D / RSS 尺寸链栈 <span class="badge warn" data-i18n>统计参考 · 非合格率承诺</span></h2>
       <p class="muted small">预填示例：Ø12 H7/h6 孔轴间隙（孔 +0.018/0，轴 0/−0.011，目标间隙 0.0035–0.026 mm）——Worst-Case 极值法失败、RSS 统计法通过。支持增删尺寸行。</p>
       <div id="tol-rows" class="tol-rows"></div>
       <div class="inline-fields">
@@ -519,8 +614,8 @@
         <label class="field"><span>σ 水平 sigma_level</span><input id="tol-sigma" type="number" value="3" step="0.1" min="1" /></label>
       </div>
       <div class="row gap6 wrap">
-        <button id="tol-add-row" class="tool" type="button">+ 添加尺寸行</button>
-        <button id="tol-run" class="primary" type="button">计算尺寸链栈</button>
+        <button id="tol-add-row" class="tool" type="button" data-i18n>+ 添加尺寸行</button>
+        <button id="tol-run" class="primary" type="button" data-i18n>计算尺寸链栈</button>
       </div>
       <div id="tol-status" class="status-line"></div>
       <div id="tol-result" class="result-area"><div class="placeholder muted">点击「计算尺寸链栈」查看 WC / RSS 区间、贡献度与判定。</div></div>
@@ -530,17 +625,17 @@
   <!-- ===================== ⑪ 渲染 / Blender & GLB（选项 B 第四/二棒） ===================== -->
   <section class="tab-page phase-page hidden" id="tab-render" data-tab-page="render">
     <div class="page-head">
-      <h1>渲染 / Blender &amp; GLB <span class="muted small">GET /api/v2/render/status · POST /api/v2/render/plan · POST /api/v2/render/export-bundle · POST /api/v2/export/glb</span></h1>
+      <h1 data-i18n>渲染 / Blender &amp; GLB <span class="muted small">GET /api/v2/render/status · POST /api/v2/render/plan · POST /api/v2/render/export-bundle · POST /api/v2/export/glb</span></h1>
       <p class="muted small">本机 Blender 运行时诚实探测 + dry-run 渲染计划 / 工程包导出（未在真机 Blender 运行，不产生任何渲染图 / 视频）；附带轻量化 GLB 导出入口（POST /api/v2/export/glb）。</p>
     </div>
     <div class="render-honest-banner" id="render-honest-banner" role="alert">
-      <div class="bh-title" id="render-honest-title">⚠ 未安装 Blender（仅 dry-run 工程包导出）· 未在真机 Blender 运行，不产生渲染图 / 视频</div>
-      <div class="bh-sub">本机探测结果实时来自 GET /api/v2/render/status：available=false 时永久禁用「执行渲染」按钮；不会伪造渲染 PNG / EXR / MP4，也不显示绿灯。</div>
+      <div class="bh-title" id="render-honest-title" data-i18n>⚠ 未安装 Blender（仅 dry-run 工程包导出）· 未在真机 Blender 运行，不产生渲染图 / 视频</div>
+      <div class="bh-sub" data-i18n>本机探测结果实时来自 GET /api/v2/render/status：available=false 时永久禁用「执行渲染」按钮；不会伪造渲染 PNG / EXR / MP4，也不显示绿灯。</div>
     </div>
     <div class="card wide" id="render-status-card">
       <div class="row between gap6 wrap">
-        <h2>本机 Blender 探测 <span id="render-status-summary" class="render-badge-off">探测中…</span></h2>
-        <button id="render-refresh" class="tool" type="button">重新探测</button>
+        <h2 data-i18n>本机 Blender 探测 <span id="render-status-summary" class="render-badge-off">探测中…</span></h2>
+        <button id="render-refresh" class="tool" type="button" data-i18n>重新探测</button>
       </div>
       <div id="render-status-meta" class="bridge-meta"></div>
       <div id="render-reasons" class="reason-chips"></div>
@@ -548,7 +643,7 @@
     </div>
     <div class="phase-grid render-grid">
       <aside class="card controls-card">
-        <h2>dry-run 渲染计划 / 工程包</h2>
+        <h2 data-i18n>dry-run 渲染计划 / 工程包</h2>
         <label class="field"><span>预设 preset</span>
           <select id="render-preset">
             <option value="studio">studio · 棚拍静帧（单帧，仅无动画）</option>
@@ -571,12 +666,12 @@
           </select>
         </label>
         <div class="row gap6 wrap">
-          <button id="render-plan-btn" class="primary" type="button">生成 dry-run 渲染计划</button>
-          <button id="render-bundle-btn" class="tool" type="button" disabled>一键下载工程包 (.zip)</button>
+          <button id="render-plan-btn" class="primary" type="button" data-i18n>生成 dry-run 渲染计划</button>
+          <button id="render-bundle-btn" class="tool" type="button" disabled data-i18n>一键下载工程包 (.zip)</button>
         </div>
         <div class="row gap6 wrap render-exec-row">
           <span class="bridge-exec-wrap" title="未安装 Blender · execution_enabled=false · 执行接口 403 RENDER_DISABLED / 503 BLENDER_UNAVAILABLE">
-            <button id="render-exec-btn" class="tool bridge-exec-disabled" type="button" disabled aria-disabled="true" title="未安装 Blender / 执行默认关闭：403 RENDER_DISABLED、无 Blender 503 BLENDER_UNAVAILABLE；绝不伪造渲染结果">执行渲染（永久禁用 · 未安装 Blender）</button>
+            <button id="render-exec-btn" class="tool bridge-exec-disabled" type="button" disabled aria-disabled="true" title="未安装 Blender / 执行默认关闭：403 RENDER_DISABLED、无 Blender 503 BLENDER_UNAVAILABLE；绝不伪造渲染结果" data-i18n>执行渲染（永久禁用 · 未安装 Blender）</button>
           </span>
           <span class="muted small">执行接口默认 403 RENDER_DISABLED；无 Blender 时 503 BLENDER_UNAVAILABLE；本面板不显示任何假渲染图 / 假绿灯。</span>
         </div>
@@ -589,7 +684,7 @@
     </div>
 
     <div class="card wide" id="glb-card">
-      <h2>轻量化 GLB 导出 <span class="muted small">POST /api/v2/export/glb</span></h2>
+      <h2 data-i18n>轻量化 GLB 导出 <span class="muted small">POST /api/v2/export/glb</span></h2>
       <p class="muted small">真实 STEP / STL → glTF 2.0 Binary（.glb）。可直接选受控夹具 P01–P10 试导出，或在工程里选择已有 STEP/STL 项目版本导出；显式路径须落在允许根目录内。</p>
       <div class="inline-fields">
         <label class="field"><span>来源 source</span>
@@ -630,7 +725,7 @@
           </select>
         </label>
         <div class="row gap6 wrap">
-          <button id="glb-run" class="primary" type="button">导出 GLB (.glb)</button>
+          <button id="glb-run" class="primary" type="button" data-i18n>导出 GLB (.glb)</button>
         </div>
       </div>
       <div id="glb-status" class="status-line"></div>
@@ -638,6 +733,27 @@
     </div>
   </section>
 
+  </div><!-- /tab-host -->
+
+  <!-- ============ 底栏：可折叠实时日志面板（只记录本会话真实 fetch / 语音操作，绝不伪造后台日志） ============ -->
+  <section id="bottom-log-panel" class="log-panel collapsed" aria-label="实时日志">
+    <div class="log-head">
+      <button id="btn-log-toggle" class="log-toggle" type="button" aria-expanded="false" aria-controls="log-body">
+        <span id="log-caret" class="log-caret">▸</span>
+        <span class="log-title" data-i18n>底栏 · 实时日志</span>
+      </button>
+      <span id="log-count" class="log-count muted small">0</span>
+      <span id="log-summary" class="log-summary muted small"></span>
+      <span class="spacer"></span>
+      <button id="btn-log-clear" class="tool mini-btn" type="button" data-i18n>清空</button>
+      <button id="btn-log-toggle-2" class="tool mini-btn" type="button" data-i18n>展开</button>
+    </div>
+    <div id="log-body" class="log-body hidden" role="log" aria-live="polite">
+      <div id="log-list" class="log-list"></div>
+    </div>
+  </section>
+
+  <script src="/static/i18n.js"></script>
   <script src="/static/viewer.js"></script>
   <script src="/static/app.js"></script>
   <script src="/static/phase_panels.js"></script>
