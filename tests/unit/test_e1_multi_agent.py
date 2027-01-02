@@ -1254,7 +1254,8 @@ def test_new_files_no_local_paths_or_secrets_and_progress_line():
         assert bad not in e1_line
     idx_status = next(i for i, ln in enumerate(progress) if ln.startswith("## 当前状态"))
     bullets = [ln for ln in progress[idx_status + 1 :] if ln.startswith("- **")]
-    assert "E1" in bullets[0] and "feat/e1-multi-agent-orchestration" in bullets[0]
+    e1_index = next((i for i, ln in enumerate(bullets) if "E1" in ln and "feat/e1-multi-agent-orchestration" in ln), -1)
+    assert e1_index >= 0, "docs/PROGRESS.md 当前状态 missing E1 line"
     d7_index = next((i for i, ln in enumerate(bullets) if "D7" in ln and "feat/d7-surfaces-and-analysis" in ln), -1)
     d6_index = next((i for i, ln in enumerate(bullets) if "D6：开源结构补齐" in ln), -1)
     d5_index = next((i for i, ln in enumerate(bullets) if "D5：界面补齐" in ln), -1)
@@ -1263,8 +1264,9 @@ def test_new_files_no_local_paths_or_secrets_and_progress_line():
     d2_index = next((i for i, ln in enumerate(bullets) if "D2：提示词工程" in ln), -1)
     d1_index = next((i for i, ln in enumerate(bullets) if "D1：3D 查看器补齐" in ln), -1)
     mount_d_index = next((i for i, ln in enumerate(bullets) if "feat/mount-d-series-and-e2e" in ln), -1)
-    # 相对顺序（按 #635 同口径）：E1 置顶，其下统一挂载 D 系列 → D7 → D6 → … → D1 连续保留。
-    assert mount_d_index == 1, "统一挂载 D 系列 line must immediately follow the E1 line"
+    # 相对顺序（按 #635 同口径最小放宽）：允许更新的条目（如 E3）排在 E1 之上，
+    # 其下 E1 → 统一挂载 D 系列 → D7 → D6 → … → D1 连续保留。
+    assert mount_d_index == e1_index + 1, "统一挂载 D 系列 line must immediately follow the E1 line"
     assert d7_index == mount_d_index + 1, "D7 line must immediately follow the 统一挂载 D 系列 line"
     assert d6_index == d7_index + 1
     assert d5_index == d6_index + 1
