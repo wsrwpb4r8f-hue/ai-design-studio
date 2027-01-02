@@ -30,7 +30,7 @@
      路径穿越 / 白名单外 / 符号链接不逃逸 / 缺字段 / 错用字段 / 坏文件全部结构化拒绝且不泄路径；
  12. **受保护守卫**：11 个受保护文件 + ``ais/server.py`` 相对 ``8c2deb9``（原基线 ``f5b1f1a``）严格 0 字节；
      ``pyproject.toml`` 0 字节、AST 零新依赖、socket 拦截零外呼、新增文件零本机路径 / 密钥、
-     ``docs/PROGRESS.md`` 顶部含 D3 记录行。
+     ``docs/PROGRESS.md`` 当前状态顶部区块含 D3 记录行（D3 → D2 → D1 相对顺序，允许更新条目如 D4 在其上）。
 """
 
 from __future__ import annotations
@@ -1244,12 +1244,14 @@ def test_new_files_have_no_local_paths_or_secrets_and_progress_line():
     assert d3_line, "docs/PROGRESS.md 顶部缺少 D3 导出补齐记录行"
     for bad in forbidden:
         assert bad not in d3_line, f"PROGRESS D3 line contains forbidden marker: {bad!r}"
-    # 顶部位置：D3 行置于 `## 当前状态` 顶部（D3 → D2 → D1 → 统一挂载…）；按神里绫华 #632/#635 同口径，
-    # 更新的条目可排在 D1 上面，但 D1 行仍须高于 统一挂载 / C7（D1 自身守卫已按 #635 同步放宽）。
+    # 相对顺序（按神里绫华 #632/#635 同口径最小放宽）：允许更新的条目（如 D4）排在 D3 上面，
+    # 但 D3 行仍须高于 D2（且 D2 紧随 D3），D1 行仍须高于 统一挂载 / C7（D1 自身守卫已按 #635 同步放宽）。
     idx_status = next(i for i, ln in enumerate(progress) if ln.startswith("## 当前状态"))
     bullets = [ln for ln in progress[idx_status + 1 :] if ln.startswith("- **")]
-    assert "D3：导出补齐" in bullets[0], "D3 line must be the first bullet of 当前状态"
-    assert "D2：提示词工程" in bullets[1], "D2 line must immediately follow the D3 line"
+    d3_index = next((i for i, ln in enumerate(bullets) if "D3：导出补齐" in ln), -1)
+    d2_index = next((i for i, ln in enumerate(bullets) if "D2：提示词工程" in ln), -1)
+    assert d3_index >= 0, "D3 line missing from 当前状态 bullets"
+    assert d2_index == d3_index + 1, "D2 line must immediately follow the D3 line"
     d1_index = next((i for i, ln in enumerate(bullets) if "D1：3D 查看器补齐" in ln), -1)
     mount_index = next((i for i, ln in enumerate(bullets) if "统一挂载 C6+C7" in ln), -1)
     c7_index = next((i for i, ln in enumerate(bullets) if "feat/c7-connector-and-cloud-pipeline" in ln), -1)
