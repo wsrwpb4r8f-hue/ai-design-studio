@@ -285,10 +285,10 @@ def test_default_search_dirs_use_injected_env():
         "/Users/bao/Library/Fonts",
     ]
 
-    lin = default_search_dirs("linux", env={"HOME": "/home/bao", "XDG_DATA_HOME": "/data/xdg"})
+    lin = default_search_dirs("linux", env={"HOME": "/home/testuser", "XDG_DATA_HOME": "/data/xdg"})
     assert "/usr/share/fonts" in lin
     assert "/data/xdg/fonts" in lin
-    assert "/home/bao/.fonts" in lin
+    assert "/home/testuser/.fonts" in lin
     assert len(lin) == len(set(lin))
 
 
