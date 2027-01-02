@@ -913,8 +913,9 @@ def test_protected_files_and_server_py_zero_byte_diff():
         timeout=30,
     )
     assert status.returncode == 0 and status.stdout.strip() == "", status.stdout
-    # C5（后续棒，神里绫华 #608 批准，与 C3 同口径）：ais/server.py 单列为「只增不删、最多 +3 行」
-    # （C5 挂载 /api/v2/engines/*：1 import + 1 注释 + 1 include_router）；11 个受保护文件仍严格 0 字节。
+    # C5 + C6 + C7（后续棒，神里绫华 #608 批准，与 C3 同口径）：ais/server.py 单列为「只增不删、最多 +9 行」
+    # （C5 挂载 /api/v2/engines/*、C6 挂载 /api/v2/projects/*、C7 挂载 /api/v2/connector/*：每棒 1 import + 1 注释 + 1 include_router = 3 行）；
+    # 11 个受保护文件仍严格 0 字节。
     server_diff = subprocess.run(
         ["git", "diff", "--numstat", BASE_COMMIT, "--", "ais/server.py"],
         cwd=REPO_ROOT,
@@ -926,7 +927,7 @@ def test_protected_files_and_server_py_zero_byte_diff():
     if server_diff.stdout.strip():
         added_s, deleted_s, _rest = server_diff.stdout.strip().split("\t", 2)
         assert int(deleted_s) == 0, f"ais/server.py deleted lines vs {BASE_COMMIT}: {server_diff.stdout}"
-        assert int(added_s) <= 3, f"ais/server.py added more than the allowed 3 C5 mount lines: {server_diff.stdout}"
+        assert int(added_s) <= 9, f"ais/server.py added more than the allowed 9 mount lines (C5 + C6 + C7): {server_diff.stdout}"
 
 
 def test_report_and_progress_documents_are_honest():

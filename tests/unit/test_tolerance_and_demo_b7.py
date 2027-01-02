@@ -1184,8 +1184,9 @@ def test_protected_files_and_server_have_zero_byte_diff_vs_base():
         "pyproject.toml",
         "ais/assembly/drawing_svg.py",
     ]
-    # C1 + C2 + C5（brief）：允许 ais/server.py 仅新增 ≤9 行挂载新路由（C1: 3 行；C2: 3 行；C5: 1 import + 1 注释 + 1 include_router = 3 行）；
-    # 11 个受保护文件仍要求相对基线 0 字节改动，ais/server.py 单列为「只增不删、最多 +9 行」。
+    # C1 + C2 + C5 + C6 + C7（brief）：允许 ais/server.py 仅新增 ≤15 行挂载新路由（C1: 3 行；C2: 3 行；C5: 3 行；
+    # C6: 1 import + 1 注释 + 1 include_router = 3 行；C7: 1 import + 1 注释 + 1 include_router = 3 行）；
+    # 11 个受保护文件仍要求相对基线 0 字节改动，ais/server.py 单列为「只增不删、最多 +15 行」。
     try:
         which = subprocess.run(["git", "cat-file", "-e", BASE_COMMIT + "^{commit}"], cwd=REPO_ROOT, capture_output=True, timeout=20)
     except Exception:  # pragma: no cover - 无 git 环境
@@ -1222,4 +1223,4 @@ def test_protected_files_and_server_have_zero_byte_diff_vs_base():
     if server_diff.stdout.strip():
         added_s, deleted_s, _rest = server_diff.stdout.strip().split("\t", 2)
         assert int(deleted_s) == 0, f"ais/server.py deleted lines vs base: {server_diff.stdout}"
-        assert int(added_s) <= 9, f"ais/server.py added more than the allowed 9 mount lines (C1 + C2 + C5): {server_diff.stdout}"
+        assert int(added_s) <= 15, f"ais/server.py added more than the allowed 15 mount lines (C1 + C2 + C5 + C6 + C7): {server_diff.stdout}"

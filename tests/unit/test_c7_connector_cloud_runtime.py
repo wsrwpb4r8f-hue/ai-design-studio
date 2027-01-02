@@ -17,8 +17,8 @@
   冲正（owner 允许 / editor 权限拒绝 / 防二次冲正）。
 * **诚实与边界**：连接器默认禁用（``enabled=false``、``real_cloud_connected=false``、
   ``real_cad_connected=false``）、禁用时零传输调用、零新依赖（AST）、零外呼、
-  11 个受保护文件相对原基线 ``6412999`` 严格 0 字节改动；``ais/server.py`` 单列为「只增不删、最多 +3 行」
-  （相对原基线 ``6412999`` 仅 C5 已在 ``main`` 的 +3 行挂载，C7 自身相对 ``736a26e`` 0 字节）；新文件无本机路径/密钥。
+  11 个受保护文件相对原基线 ``6412999`` 严格 0 字节改动；``ais/server.py`` 单列为「只增不删、最多 +9 行」
+  （C5 挂载 3 行 + C6 挂载 3 行 + C7 挂载 3 行；统一挂载棒起 ``MOUNTED_IN_SERVER = True``）；新文件无本机路径/密钥。
 """
 
 from __future__ import annotations
@@ -344,11 +344,11 @@ def test_dispatcher_and_api_status_are_honest():
     r = client.get(CONNECTOR_API_PREFIX + "/status")
     assert r.status_code == 200
     body = r.json()
-    assert body["ok"] is True and body["mounted_in_server"] is False
+    assert body["ok"] is True and body["mounted_in_server"] is True
     assert body["real_cloud_connected"] is False and body["real_cad_connected"] is False
     assert body["default_connector_enabled"] is False
     assert body["loopback_only"] is True
-    assert MOUNTED_IN_SERVER is False
+    assert MOUNTED_IN_SERVER is True
     assert CONNECTOR_API_PREFIX == API_PREFIX
 
 
@@ -1707,8 +1707,9 @@ def test_protected_files_and_server_py_zero_byte_diff():
     )
     assert diff.returncode == 0, diff.stderr
     assert diff.stdout.strip() == "", f"C7 must leave protected files byte-identical: {diff.stdout}"
-    # C5（后续棒，已在 main）在 ais/server.py 只新增 3 行挂载 /api/v2/engines/*（1 import + 1 注释 + 1 include_router）；
-    # 按 #606/#608/#609 同口径：server.py 单列为「只增不删、最多 +3 行」，C7 自身未触碰 server.py（相对 736a26e 0 字节）。
+    # C5 + C6 + C7 在 ais/server.py 只新增 9 行挂载 /api/v2/engines/*、/api/v2/projects/*、/api/v2/connector/*
+    # （每棒 1 import + 1 注释 + 1 include_router = 3 行）；
+    # 按 #606/#608/#609 同口径：server.py 单列为「只增不删、最多 +9 行」。
     server_diff = subprocess.run(
         ["git", "diff", "--numstat", BASE_COMMIT, "--", "ais/server.py"],
         cwd=REPO_ROOT,
@@ -1720,7 +1721,7 @@ def test_protected_files_and_server_py_zero_byte_diff():
     if server_diff.stdout.strip():
         added_s, deleted_s, _rest = server_diff.stdout.strip().split("\t", 2)
         assert int(deleted_s) == 0, f"ais/server.py deleted lines vs {BASE_COMMIT}: {server_diff.stdout}"
-        assert int(added_s) <= 3, f"ais/server.py added more than the allowed 3 C5 mount lines: {server_diff.stdout}"
+        assert int(added_s) <= 9, f"ais/server.py added more than the allowed 9 mount lines (C5 + C6 + C7): {server_diff.stdout}"
     status = subprocess.run(
         ["git", "status", "--porcelain", "--", *PROTECTED_FILES, "ais/server.py"],
         cwd=REPO_ROOT,

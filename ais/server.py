@@ -45,6 +45,7 @@ from pydantic import BaseModel, Field
 
 from ais import __version__
 from ais.api_bridge import build_bridge_router
+from ais.api_connector import build_connector_router
 from ais.api_drawing import DrawingSessionStore, build_drawing_router
 from ais.api_export_formats import build_export_formats_router
 from ais.api_engineering import build_engineering_router
@@ -52,6 +53,7 @@ from ais.api_export import build_export_router
 from ais.api_engines import build_engines_router
 from ais.api_multimodal import build_multimodal_router
 from ais.api_phase3 import build_phase3_router
+from ais.api_projects import build_projects_router
 from ais.api_render import build_render_router
 from ais.api_templates import build_templates_router
 from ais.api_variants import VariantManager, build_variants_router
@@ -236,6 +238,10 @@ def create_app(
     app.include_router(build_multimodal_router())
     # C5 多引擎: OpenSCAD / CadQuery 能力契约与隔离执行（默认 fail-closed）
     app.include_router(build_engines_router())
+    # C6 项目 / 版本工作台: 不可变快照、分支、diff、安全回退（本地 JSON，零外呼）
+    app.include_router(build_projects_router())
+    # C7 本地连接器 ↔ 云端任务: 回环 HMAC-SHA256 签名链路（默认禁用、零真实云 / CAD）
+    app.include_router(build_connector_router())
 
     def make_orchestrator() -> SingleAgentOrchestrator:
         return SingleAgentOrchestrator(

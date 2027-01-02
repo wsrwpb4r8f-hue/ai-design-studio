@@ -1,7 +1,7 @@
 """C6 项目 / 版本工作台 HTTP API（独立 router 工厂）。
 
-**本模块在 C6 阶段不挂载进 ``ais/server.py``**（相对基线 0 字节改动，避免与正在
-等审的 C5 产生任何挂载点冲突；C7 再统一评估挂载并跑全端 E2E）。
+**统一挂载棒起已挂载进 ``ais/server.py``**（``MOUNTED_IN_SERVER = True``；
+C6 阶段曾不挂载，挂载棒补齐最小挂载 + 主应用端到端 E2E；**无 C6/C7 专属前端 UI 面板**）。
 
 路由（前缀 ``/api/v2/projects``，纯本地 stdlib JSON 持久化，零外呼、零密钥）::
 
@@ -51,7 +51,7 @@ from ais.projects.workbench import (
 )
 
 ROUTER_PREFIX = "/api/v2/projects"
-MOUNTED_IN_SERVER = False
+MOUNTED_IN_SERVER = True
 
 
 def _success(content: dict[str, Any] | None = None) -> JSONResponse:
@@ -132,7 +132,7 @@ def _get_workbench(request: Request) -> ProjectWorkbench:
 
 
 def build_projects_router() -> APIRouter:
-    """构造项目 / 版本工作台路由（C6 不挂载到 ``ais.server.create_app``）。"""
+    """构造项目 / 版本工作台路由（已由 ``ais.server.create_app`` 挂载到主应用）。"""
     api = APIRouter(prefix=ROUTER_PREFIX, tags=["projects-workbench"])
 
     @api.get("")

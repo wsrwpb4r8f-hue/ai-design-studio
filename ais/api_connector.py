@@ -2,9 +2,10 @@
 
 ⚠️ 性质声明
 ------------
-* **不挂 ``ais/server.py``**：``MOUNTED_IN_SERVER = False``；本模块只提供
-  ``build_connector_router()`` 与独立演示 app ``create_connector_app()``，供
-  ``fastapi.testclient.TestClient`` 离线单测 / 127.0.0.1 回环演示使用。
+* **已挂 ``ais/server.py``**（统一挂载棒起 ``MOUNTED_IN_SERVER = True``）：主应用
+  ``create_app()`` 挂载 ``build_connector_router()``，未显式注入调度器时退化为进程内
+  仅内存空调度器（无租户 / 无连接器 / 默认禁用，敏感动作 fail-closed）；
+  ``create_connector_app()`` 仍保留供离线单测 / 127.0.0.1 回环演示使用。
 * **不假装连上真实云 / 真实 CAD**：``/api/v2/connector/status`` 恒返回
   ``real_cloud_connected=false``、``real_cad_connected=false``、
   ``loopback_only=true``、``default_connector_enabled=false``；执行来源只可能是
@@ -47,7 +48,7 @@ from ais.cloud.connector_runtime import (
 )
 from ais.cloud.models import CloudContractError, Principal, Role
 
-MOUNTED_IN_SERVER = False
+MOUNTED_IN_SERVER = True
 MODULE_NAME = "connector"
 CONNECTOR_API_PREFIX = API_PREFIX
 
@@ -111,7 +112,11 @@ def _dispatcher(request: Request, fallback: CloudJobDispatcher | None) -> CloudJ
 
 
 def build_connector_router(dispatcher: CloudJobDispatcher | None = None) -> APIRouter:
-    """构造独立的连接器路由（不修改 ais/server.py）。"""
+    """构造连接器路由（已挂载进 ``ais/server.py``；未注入调度器时用进程内仅内存空调度器）。"""
+    # 主应用挂载时未显式注入调度器 → 每 app 一个仅内存空调度器（无租户/无连接器，默认禁用），
+    # 不涉及任何网络；显式 app.state.connector_dispatcher 仍优先（测试 / 回环注入点）。
+    if dispatcher is None:
+        dispatcher = CloudJobDispatcher()
     router = APIRouter(prefix=CONNECTOR_API_PREFIX, tags=[MODULE_NAME])
 
     # ------------------------------ 只读 / 运维 ------------------------------ #
