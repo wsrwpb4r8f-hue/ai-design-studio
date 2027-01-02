@@ -896,24 +896,37 @@ def test_protected_files_and_server_py_zero_byte_diff():
         pytest.skip("git not available")
     if which.returncode != 0:
         pytest.skip("base commit not available in this clone")
-    targets = [*PROTECTED_FILES, "ais/server.py"]
     diff = subprocess.run(
-        ["git", "diff", "--numstat", BASE_COMMIT, "--", *targets],
+        ["git", "diff", "--numstat", BASE_COMMIT, "--", *PROTECTED_FILES],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         timeout=30,
     )
     assert diff.returncode == 0, diff.stderr
-    assert diff.stdout.strip() == "", f"C4 must leave protected files and ais/server.py byte-identical: {diff.stdout}"
+    assert diff.stdout.strip() == "", f"C4 must leave protected files byte-identical: {diff.stdout}"
     status = subprocess.run(
-        ["git", "status", "--porcelain", "--", *targets],
+        ["git", "status", "--porcelain", "--", *PROTECTED_FILES],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         timeout=30,
     )
     assert status.returncode == 0 and status.stdout.strip() == "", status.stdout
+    # C5（后续棒，神里绫华 #608 批准，与 C3 同口径）：ais/server.py 单列为「只增不删、最多 +3 行」
+    # （C5 挂载 /api/v2/engines/*：1 import + 1 注释 + 1 include_router）；11 个受保护文件仍严格 0 字节。
+    server_diff = subprocess.run(
+        ["git", "diff", "--numstat", BASE_COMMIT, "--", "ais/server.py"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert server_diff.returncode == 0, server_diff.stderr
+    if server_diff.stdout.strip():
+        added_s, deleted_s, _rest = server_diff.stdout.strip().split("\t", 2)
+        assert int(deleted_s) == 0, f"ais/server.py deleted lines vs {BASE_COMMIT}: {server_diff.stdout}"
+        assert int(added_s) <= 3, f"ais/server.py added more than the allowed 3 C5 mount lines: {server_diff.stdout}"
 
 
 def test_report_and_progress_documents_are_honest():

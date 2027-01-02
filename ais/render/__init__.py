@@ -6,11 +6,12 @@
   * :mod:`ais.render.probe`          Blender 运行时诚实探测（只读、可依赖注入 mock）
   * :mod:`ais.render.blender_export` Blender ``bpy`` 脚本生成 + 确定性 ``.zip`` 工程包
   * :mod:`ais.render.errors`         结构化错误 :class:`RenderError`
+  * :mod:`ais.render.executor`       C5 Blender 真执行链路（无头进程 + 超时强杀进程组 + 输出魔数/尺寸回读校验）
 
-诚实边界：本框架只做场景契约、纯数学动画、脚本与工程包生成（dry-run）；
-**不执行 Blender、不产生任何渲染图像/视频**。真实渲染需要本机安装 Blender（>= 4.2）真机执行；
-没有 Blender 时探测诚实返回 ``available=false, reasons=["blender_not_found"]``，
-真实渲染执行接口默认关闭（fail-closed 403 / 503）。
+诚实边界：默认只做场景契约、纯数学动画、脚本与工程包生成（dry-run）；
+真实渲染由 :func:`ais.render.executor.execute_blender_render` 完成——仅当执行开关打开 **且**
+本机安装真实 Blender（>= 4.2）时才会启动无头进程；失败/超时/输出校验不通过一律 ``executed=false``。
+没有 Blender 时探测诚实返回 ``available=false, reasons=["blender_not_found"]``。
 """
 
 from __future__ import annotations
@@ -39,6 +40,11 @@ from ais.render.blender_export import (
     scan_text_for_leaks,
 )
 from ais.render.errors import RenderError
+from ais.render.executor import (
+    RENDER_EXECUTE_ENV,
+    BlenderExecutionResult,
+    execute_blender_render,
+)
 from ais.render.probe import (
     MINIMUM_SUPPORTED_VERSION,
     BlenderRuntimeStatus,
@@ -75,7 +81,9 @@ __all__ = [
     "MINIMUM_SUPPORTED_VERSION",
     "OUTPUT_FORMATS",
     "RENDER_MODES",
+    "RENDER_EXECUTE_ENV",
     "AnimationTrack",
+    "BlenderExecutionResult",
     "BlenderRuntimeStatus",
     "CameraSpec",
     "Keyframe",
@@ -88,6 +96,7 @@ __all__ = [
     "apply_ease",
     "camera_orbit_animation",
     "evaluate_track",
+    "execute_blender_render",
     "exploded_view_animation",
     "export_blender_bundle_bytes",
     "generate_blender_script",

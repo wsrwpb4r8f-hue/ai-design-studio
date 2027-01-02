@@ -24,11 +24,15 @@ Mounted by ``ais.server.create_app`` under ``/api/v2``（4 endpoints）：
        响应头标明 ``X-AIS-Render-Executed: false``。
 
   POST /api/v2/render/execute
-       默认 **fail-closed**：执行开关关闭 → ``403 RENDER_DISABLED``；
-       即使打开环境变量开关 ``AIS_RENDER_EXECUTION_ENABLED=1``（或 ``app.state.render_execution_enabled``），
-       在无 Blender 的本机只返回 ``503 BLENDER_UNAVAILABLE``；即使探测到 Blender，
-       本轮也只提供 dry-run（``501 RENDER_EXECUTION_NOT_IMPLEMENTED``）。
-       **任何情况下都绝不返回 ``"executed": true``，绝不伪造渲染结果。**
+       **C5：真实无头 Blender 执行链路（fail-closed）**。
+       * 执行开关未开启（``AIS_ENABLE_RENDER_EXECUTE=1`` 未设置，旧名
+         ``AIS_RENDER_EXECUTION_ENABLED`` 仍兼容）→ ``403 RENDER_DISABLED``；
+       * 开关开启但本机没有可用的 Blender（>= 4.2）→ ``503 BLENDER_UNAVAILABLE``；
+       * 开关开启且探测到真实 Blender → 调用 :func:`ais.render.executor.execute_blender_render`
+         真正启动 ``blender --background --python <script> -- ...`` 无头渲染
+         （独立临时目录 + 最小环境变量 + ``timeout_s`` 超时强杀进程组 + 输出 PNG/MP4 魔数与尺寸回读校验）；
+         只有全部校验通过才返回 ``200 {ok:true, executed:true, has_rendered_output:true, outputs:[...]}``；
+         超时 / 非零退出 / 无输出 / 魔数尺寸不符一律诚实报错（``executed:false``），绝不假成功。
 
 错误响应统一信封：``{"ok": false, "executed": false, "dry_run": true,
 "error": {"code", "message", ...}}``（执行端点不带 ``dry_run=true``）。
@@ -62,6 +66,12 @@ from ais.render.blender_export import (
     generate_blender_script,
 )
 from ais.render.errors import RenderError
+from ais.render.executor import (
+    LEGACY_RENDER_EXECUTE_ENV,
+    RENDER_EXECUTE_ENV,
+    BlenderExecutionResult,
+    execute_blender_render,
+)
 from ais.render.probe import BlenderRuntimeStatus, HONESTY_NOTE as PROBE_HONESTY_NOTE, probe_blender
 from ais.render.scene import (
     RenderScene,
@@ -73,18 +83,19 @@ from ais.render.scene import (
 )
 
 MODULE_NAME = "render_blender"
-RENDER_EXECUTION_ENV = "AIS_RENDER_EXECUTION_ENABLED"
+RENDER_EXECUTION_ENV = RENDER_EXECUTE_ENV
+RENDER_EXECUTION_ENV_LEGACY = LEGACY_RENDER_EXECUTE_ENV
 DRY_RUN_NOTE = (
     "只生成 dry-run 渲染计划与 Blender 脚本草案：未执行 Blender，未产生任何渲染图像或视频。"
 )
 EXECUTE_NOTE = (
-    "真实渲染执行默认关闭（fail-closed）：本系统不会假装已经渲染出 PNG/EXR/MP4；"
-    "需在本机安装 Blender 真机执行生成的脚本。"
+    "真实渲染执行默认关闭（fail-closed）：需 AIS_ENABLE_RENDER_EXECUTE=1 且本机安装真实 Blender（>= 4.2）；"
+    "失败/超时/输出校验不通过一律诚实报错（executed=false），绝不伪造渲染结果。"
 )
 HONESTY_NOTE = (
-    "本 API 只做场景契约校验、纯数学动画采样、Blender 脚本/工程包 dry-run 导出与只读运行时探测；"
-    "不执行 Blender、不产生任何渲染结果。没有 Blender 时探测诚实返回 available=false，"
-    "真实渲染执行接口默认 403 / 无 Blender 时 503。"
+    "本 API 做场景契约校验、纯数学动画采样、Blender 脚本/工程包 dry-run 导出、只读运行时探测与"
+    "（开关打开 + 本机有真实 Blender 时的）无头真执行；没有 Blender 时探测诚实返回 available=false，"
+    "真实渲染执行接口默认 403 / 无 Blender 时 503，绝不假渲染。"
 )
 
 MAX_BASE64_CHARS = (MAX_EMBED_FILE_BYTES * 4) // 3 + 64
@@ -110,6 +121,13 @@ _STATUS_BY_CODE: dict[str, int] = {
     "BUNDLE_TOO_LARGE": 413,
     "RENDER_DISABLED": 403,
     "BLENDER_UNAVAILABLE": 503,
+    "INVALID_TIMEOUT": 422,
+    "MISSING_REQUEST": 422,
+    "BLENDER_LAUNCH_FAILED": 502,
+    "RENDER_TIMEOUT": 504,
+    "RENDER_FAILED": 502,
+    "RENDER_NO_OUTPUT": 502,
+    "RENDER_OUTPUT_INVALID": 502,
     "RENDER_EXECUTION_NOT_IMPLEMENTED": 501,
 }
 
@@ -160,7 +178,10 @@ def _probe(request: Request) -> BlenderRuntimeStatus:
 def _switch_enabled(request: Request) -> bool:
     if bool(getattr(request.app.state, "render_execution_enabled", False)):
         return True
-    return os.environ.get(RENDER_EXECUTION_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+    for env_name in (RENDER_EXECUTION_ENV, RENDER_EXECUTION_ENV_LEGACY):
+        if os.environ.get(env_name, "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return False
 
 
 # --------------------------------------------------------------------------- #
@@ -200,6 +221,8 @@ class RenderExecuteIn(BaseModel):
     frames: int | None = None
     mode: str = Field(default="preview", max_length=16)
     animation: dict[str, Any] | None = None
+    assets_b64: dict[str, str] | None = None
+    timeout_s: float | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -210,11 +233,12 @@ def _preset_kwargs(payload: RenderPlanIn) -> dict[str, Any]:
     if payload.material is not None:
         kwargs["material"] = payload.material
     for field in ("fps", "resolution_x", "resolution_y", "samples"):
-        val = getattr(payload, field)
+        val = getattr(payload, field, None)
         if val is not None:
             kwargs[field] = val
-    if payload.output_format is not None:
-        kwargs["output_format"] = payload.output_format
+    output_format = getattr(payload, "output_format", None)
+    if output_format is not None:
+        kwargs["output_format"] = output_format
     return kwargs
 
 
@@ -372,6 +396,8 @@ def build_render_router() -> APIRouter:
                 "execution_enabled": execution_enabled,
                 "execution_switch_enabled": switch,
                 "execution_switch_env": RENDER_EXECUTION_ENV,
+                "execution_switch_env_legacy": RENDER_EXECUTION_ENV_LEGACY,
+                "real_execution_supported": True,
                 "has_rendered_output": False,
                 "honesty_note": HONESTY_NOTE,
             },
@@ -471,17 +497,93 @@ def build_render_router() -> APIRouter:
                 blender=status.to_dict(),
                 honesty_note="未执行任何渲染（fail-closed）。",
             )
-        # 即使执行开关打开且探测到 Blender，本轮交付只包含 dry-run 计划/工程包；
-        # 真实 bpy 渲染执行不在本轮范围，绝不返回 executed=true。
-        return _execute_error(
-            501,
-            "RENDER_EXECUTION_NOT_IMPLEMENTED",
-            "本轮框架只提供 dry-run 计划、Blender 脚本/工程包与诚实探测；真实渲染需在本机用 "
-            "`blender --background --python render_scene.py` 真机执行，本接口未运行任何渲染。",
-            reasons=["real_render_execution_not_implemented"],
-            blender=status.to_dict(),
-            honesty_note="未执行任何渲染（零假成功）。",
-        )
+        if payload is None:
+            return _execute_error(
+                422,
+                "MISSING_REQUEST",
+                "缺少请求体：请提供 scene 或 preset（studio / turntable）等渲染参数。",
+                reasons=["missing_request_body"],
+                blender=status.to_dict(),
+                honesty_note="未执行任何渲染。",
+            )
+        try:
+            scene, tracks = _build_scene_and_tracks(payload)
+            assets = _decode_assets_b64(payload.assets_b64)
+        except RenderError as exc:
+            return _execute_error(
+                _STATUS_BY_CODE.get(exc.code, 422),
+                exc.code,
+                exc.message,
+                reasons=[exc.code.lower()],
+                **exc.details,
+                blender=status.to_dict(),
+                honesty_note="未执行任何渲染（参数校验失败）。",
+            )
+        executor = getattr(request.app.state, "render_executor", None)
+        timeout_s = payload.timeout_s
+        if timeout_s is None:
+            timeout_s = getattr(request.app.state, "render_timeout_s", None)
+        try:
+            if callable(executor):
+                result = executor(scene, tracks, mode=payload.mode, status=status, timeout_s=timeout_s, assets=assets)
+            else:
+                result = execute_blender_render(
+                    scene,
+                    tracks,
+                    mode=payload.mode,
+                    status=status,
+                    timeout_s=timeout_s,
+                    asset_files=assets,
+                )
+        except RenderError as exc:
+            return _execute_error(
+                _STATUS_BY_CODE.get(exc.code, 422),
+                exc.code,
+                exc.message,
+                reasons=[exc.code.lower()],
+                **exc.details,
+                blender=status.to_dict(),
+                honesty_note="未执行任何渲染（参数校验失败）。",
+            )
+        if not isinstance(result, BlenderExecutionResult):
+            return _execute_error(
+                500,
+                "RENDER_EXECUTOR_CONTRACT_ERROR",
+                "注入的执行器未返回 BlenderExecutionResult，诚实判失败。",
+                reasons=["invalid_executor_result"],
+                blender=status.to_dict(),
+                honesty_note="未接受任何渲染结果。",
+            )
+        if not result.ok:
+            status_code = _STATUS_BY_CODE.get(result.error_code or "", 502)
+            body = result.to_dict()
+            return JSONResponse(
+                status_code=status_code,
+                content={
+                    "ok": False,
+                    "executed": False,
+                    "has_rendered_output": False,
+                    "error": {
+                        "code": result.error_code or "RENDER_FAILED",
+                        "message": result.message,
+                        "reasons": list(result.reasons),
+                        "detail": body,
+                        "blender": status.to_dict(),
+                        "honesty_note": result.honesty_note,
+                    },
+                },
+            )
+        body = result.to_dict()
+        png_b64 = result.inline_base64()
+        body["ok"] = True
+        body["executed"] = True
+        body["has_rendered_output"] = True
+        body["dry_run"] = False
+        body["module"] = MODULE_NAME
+        body["blender"] = status.to_dict()
+        body["outputs_base64"] = png_b64
+        body["outputs_base64_included"] = bool(png_b64)
+        return JSONResponse(status_code=200, content=body)
 
     return api
 
@@ -493,6 +595,7 @@ __all__ = [
     "MODULE_NAME",
     "PROBE_HONESTY_NOTE",
     "RENDER_EXECUTION_ENV",
+    "RENDER_EXECUTION_ENV_LEGACY",
     "RenderBundleIn",
     "RenderExecuteIn",
     "RenderPlanIn",

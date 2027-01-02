@@ -11,8 +11,9 @@
   * ``generate_blender_script``：``ast.parse`` 语法校验、关键 bpy 构造、诚实声明、零泄露、确定性；
   * ``export_blender_bundle_bytes``：字节级确定性、zip 结构、manifest 校验摘要、真实 GLB 字节嵌入、
     安全净化 fail-closed、泄露扫描；
-  * HTTP API：status / plan / export-bundle / execute（默认 403，开开关无 Blender 503，
-    mock 可用仍 501 且永不 executed=true）；既有端点不受影响；
+  * HTTP API：status / plan / export-bundle / execute（默认 403，开开关无 Blender 503；
+    C5 起开关打开且探测到 Blender 时真执行——mock 一个不存在的可执行路径诚实失败 502，绝不假成功）；
+    既有端点不受影响；
   * 新文件无本机绝对路径与密钥形态。
 """
 
@@ -1492,7 +1493,7 @@ def test_api_export_bundle_fail_closed_assets_and_errors(api_client):
     assert r.status_code == 422 and r.json()["error"]["code"] == "INVALID_PRESET"
 
 
-def test_api_execute_default_403_and_switch_on_503_and_mock_501(api_client, monkeypatch):
+def test_api_execute_default_403_and_switch_on_503_and_mock_501(api_client, monkeypatch, tmp_path):
     monkeypatch.delenv(RENDER_EXECUTION_ENV, raising=False)
     r = api_client.post("/api/v2/render/execute", json={"preset": "studio", "source_file": "part.glb"})
     assert r.status_code == 403, r.text
@@ -1523,12 +1524,13 @@ def test_api_execute_default_403_and_switch_on_503_and_mock_501(api_client, monk
     assert st["has_rendered_output"] is False
     monkeypatch.delenv(RENDER_EXECUTION_ENV, raising=False)
 
-    # 即使探测到可用 Blender，本轮也只返回 501，绝不 executed=true
+    # C5 起：开关打开且探测到 Blender 会真执行；这里 mock 一个不存在的可执行路径 → 诚实失败（executed=false）
     import ais.api_render as api_render_mod
 
+    fake_exec = str(tmp_path / "no-such-blender-binary")
     fake_status = BlenderRuntimeStatus(
         available=True,
-        executable="blender",
+        executable=fake_exec,
         version="4.2.1",
         reasons=[],
         version_tuple=(4, 2, 1),
@@ -1536,14 +1538,15 @@ def test_api_execute_default_403_and_switch_on_503_and_mock_501(api_client, monk
     monkeypatch.setattr(api_render_mod, "probe_blender", lambda: fake_status)
     monkeypatch.setenv(RENDER_EXECUTION_ENV, "true")
     r3 = api_client.post("/api/v2/render/execute", json={"preset": "studio", "source_file": "part.glb"})
-    assert r3.status_code == 501, r3.text
+    assert r3.status_code == 502, r3.text
     b3 = r3.json()
-    assert b3["executed"] is False and b3["has_rendered_output"] is False
-    assert b3["error"]["code"] == "RENDER_EXECUTION_NOT_IMPLEMENTED"
+    assert b3["ok"] is False and b3["executed"] is False and b3["has_rendered_output"] is False
+    assert b3["error"]["code"] == "BLENDER_LAUNCH_FAILED"
     assert '"executed": true' not in json.dumps(b3) and '"executed":true' not in json.dumps(b3)
     st2 = api_client.get("/api/v2/render/status").json()
     assert st2["blender"]["available"] is True and st2["blender"]["version"] == "4.2.1"
     assert st2["execution_enabled"] is True
+    assert st2["real_execution_supported"] is True
     monkeypatch.delenv(RENDER_EXECUTION_ENV, raising=False)
 
 

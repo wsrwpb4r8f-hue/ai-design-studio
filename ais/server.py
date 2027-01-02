@@ -49,6 +49,7 @@ from ais.api_drawing import DrawingSessionStore, build_drawing_router
 from ais.api_export_formats import build_export_formats_router
 from ais.api_engineering import build_engineering_router
 from ais.api_export import build_export_router
+from ais.api_engines import build_engines_router
 from ais.api_multimodal import build_multimodal_router
 from ais.api_phase3 import build_phase3_router
 from ais.api_render import build_render_router
@@ -233,6 +234,8 @@ def create_app(
     app.include_router(build_render_router())
     # C1 多模态输入补齐: PDF 工程图 / 多视图 / 手绘草图 / 语音能力声明（零外呼）
     app.include_router(build_multimodal_router())
+    # C5 多引擎: OpenSCAD / CadQuery 能力契约与隔离执行（默认 fail-closed）
+    app.include_router(build_engines_router())
 
     def make_orchestrator() -> SingleAgentOrchestrator:
         return SingleAgentOrchestrator(

@@ -488,11 +488,19 @@ def test_protected_files_and_server_have_zero_byte_diff_vs_c1_base():
         pytest.skip("git not available")
     if probe.returncode != 0:
         pytest.skip("base commit not available in this clone")
-    diff = subprocess.run(["git", "diff", "--numstat", BASE_COMMIT, "--", *protected, "ais/server.py"], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
+    diff = subprocess.run(["git", "diff", "--numstat", BASE_COMMIT, "--", *protected], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
     assert diff.returncode == 0, diff.stderr
-    assert diff.stdout.strip() == "", f"protected files / server.py changed vs {BASE_COMMIT}: {diff.stdout}"
-    status = subprocess.run(["git", "status", "--porcelain", "--", *protected, "ais/server.py"], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
+    assert diff.stdout.strip() == "", f"protected files changed vs {BASE_COMMIT}: {diff.stdout}"
+    status = subprocess.run(["git", "status", "--porcelain", "--", *protected], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
     assert status.returncode == 0
     # __pycache__/untracked artifacts may show up only if outside gitignore; tracked edits must be empty
     dirty_tracked = [ln for ln in status.stdout.splitlines() if not ln.startswith("??")]
-    assert not dirty_tracked, f"protected files / server.py touched: {dirty_tracked}"
+    assert not dirty_tracked, f"protected files touched: {dirty_tracked}"
+    # C5（后续棒）在 ais/server.py 只新增 3 行挂载 /api/v2/engines/*（1 import + 1 注释 + 1 include_router），
+    # 11 个受保护文件仍严格 0 字节；server.py 单列为「只增不删、最多 +3 行」。
+    server_diff = subprocess.run(["git", "diff", "--numstat", BASE_COMMIT, "--", "ais/server.py"], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
+    assert server_diff.returncode == 0, server_diff.stderr
+    if server_diff.stdout.strip():
+        added_s, deleted_s, _rest = server_diff.stdout.strip().split("\t", 2)
+        assert int(deleted_s) == 0, f"ais/server.py deleted lines vs {BASE_COMMIT}: {server_diff.stdout}"
+        assert int(added_s) <= 3, f"ais/server.py added more than the allowed 3 C5 mount lines: {server_diff.stdout}"

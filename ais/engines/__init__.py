@@ -1,4 +1,4 @@
-"""CAD engine adapters. Phase 1 implements Build123dAdapter only."""
+"""CAD engine adapters: build123d 主引擎 + C5 多引擎契约（CadQuery / OpenSCAD）。"""
 
 from ais.engines.base import (
     BuildResult,
@@ -9,6 +9,7 @@ from ais.engines.base import (
     ValidationReport,
 )
 from ais.engines.build123d_adapter import ENGINE_AVAILABLE, ENGINE_VERSION, Build123dAdapter
+from ais.engines.contract import EngineCapability, EngineExecutionResult
 
 __all__ = [
     "Build123dAdapter",
@@ -17,6 +18,8 @@ __all__ = [
     "CheckResult",
     "ENGINE_AVAILABLE",
     "ENGINE_VERSION",
+    "EngineCapability",
+    "EngineExecutionResult",
     "MeasurementReport",
     "ParamSpec",
     "ValidationReport",
