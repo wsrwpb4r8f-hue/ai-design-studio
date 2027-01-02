@@ -653,6 +653,12 @@ def test_obj_and_3mf_real_bytes_load_and_fit(stl_set):
     assert r_obj["fit"]["confidence"] == 1.0
 
     raw3 = stl_set["3mf_bytes"]
+    # trimesh 的 3MF 读入依赖可选 XML 后端 lxml（不在 pyproject 运行时依赖里）；
+    # 缺失时诚实 skip（与 tests/unit/test_c2_export_formats.py::test_3mf_trimesh_crossread 同口径）。
+    import importlib.util
+
+    if importlib.util.find_spec("lxml") is None:
+        pytest.skip("trimesh 3MF loader needs optional lxml which is not installed")
     r_3mf = analyze_mesh_bytes(raw3, "box.3mf")
     assert r_3mf["source"]["format"] == "3mf" and r_3mf["source"]["bytes"] == len(raw3)
     assert r_3mf["health"]["watertight"] is True and r_3mf["health"]["face_count"] == 12
