@@ -423,8 +423,15 @@ def test_new_and_modified_files_have_no_local_paths_or_secrets():
 def test_progress_md_d1_line_is_at_the_top_of_current_status():
     lines = (REPO_ROOT / "docs" / "PROGRESS.md").read_text(encoding="utf-8").splitlines()
     idx_status = next(i for i, ln in enumerate(lines) if ln.startswith("## 当前状态"))
-    # first bullet after `## 当前状态` header (skipping blank lines)
-    first_bullet = next(ln for ln in lines[idx_status + 1 :] if ln.startswith("- **"))
-    assert "D1：3D 查看器补齐" in first_bullet, f"top PROGRESS bullet is not the D1 line: {first_bullet[:80]}"
+    # D1 line must sit inside the `## 当前状态` bullets; newer entries (D2, D3, ...) may sit above it,
+    # but D1 must stay above the older 统一挂载 / C7 entries (神里绫华 #635, same口径 as #608/#609).
+    bullets = [ln for ln in lines[idx_status + 1 :] if ln.startswith("- **")]
+    d1_index = next((i for i, ln in enumerate(bullets) if "D1：3D 查看器补齐" in ln), -1)
+    assert d1_index >= 0, "PROGRESS.md 当前状态区块缺少 D1 行"
+    mount_index = next((i for i, ln in enumerate(bullets) if "统一挂载 C6+C7" in ln), -1)
+    c7_index = next((i for i, ln in enumerate(bullets) if "feat/c7-connector-and-cloud-pipeline" in ln), -1)
+    assert mount_index >= 0 and c7_index >= 0, "PROGRESS.md missing 统一挂载 / C7 lines"
+    assert d1_index < mount_index and d1_index < c7_index, f"D1 line must stay above 统一挂载 / C7: d1={d1_index}, mount={mount_index}, c7={c7_index}"
+    first_bullet = bullets[d1_index]
     for token in ("feat/d1-viewer-features", "461d5fd", "ais/server.py", "0 字节", "verify_d1_viewer_e2e.py", "test_d1_viewer_features.py", "137/137"):
         assert token in first_bullet, f"PROGRESS D1 line missing token: {token}"
