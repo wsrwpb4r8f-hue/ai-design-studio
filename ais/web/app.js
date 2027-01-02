@@ -1004,13 +1004,22 @@
       }
       fd.append("mock_prediction", mockText);
     }
-    setDrawingStatus("上传中… 适配器=" + mode + "（replay/mock 零外呼）", false);
+    setDrawingStatus("上传中… 适配器=" + mode + (mode === "live" ? "（真联网 · 用本机 / .env 的 GEMINI_API_KEY；未配置 Key 会返回 503）" : "（replay/mock 零外呼）"), false);
     try {
       var res = await fetch("/api/v2/drawing/extract", { method: "POST", body: fd });
       var data = await res.json().catch(function () { return null; });
       if (!res.ok) {
+        var ecode = data && data.error && data.error.code;
         var em = (data && data.error && data.error.message) || ("HTTP " + res.status);
-        setDrawingStatus("提取失败: " + em, true);
+        if (ecode === "LIVE_VLM_NOT_CONFIGURED") {
+          setDrawingStatus("提取失败 [503 LIVE_VLM_NOT_CONFIGURED]：本机未配置视觉 Key（GEMINI_API_KEY），live 识图未发出任何请求；请先在 .env 配置 Key，或改用 replay 回放。", true);
+          return;
+        }
+        if (ecode === "LIVE_VLM_NOT_AUTHORIZED") {
+          setDrawingStatus("提取失败 [403 LIVE_VLM_NOT_AUTHORIZED]：live 已被 AIS_ENABLE_LIVE_VLM=0 关闭，未发出任何请求；设为 1 并重启后端后可启用。", true);
+          return;
+        }
+        setDrawingStatus("提取失败" + (ecode ? " [" + ecode + "]" : "") + ": " + em, true);
         return;
       }
       state.drawing.sessionId = data.session_id;
