@@ -1183,8 +1183,9 @@ def test_protected_files_and_server_have_zero_byte_diff_vs_base():
         "docs/schema/cloud_contract.v1_2.schema.json",
         "pyproject.toml",
         "ais/assembly/drawing_svg.py",
-        "ais/server.py",
     ]
+    # C1 多模态输入补齐（brief）：允许 ais/server.py 仅新增 ≤3 行挂载新路由（1 import + 1 注释 + 1 include_router）；
+    # 11 个受保护文件仍要求相对基线 0 字节改动，ais/server.py 单列为「只增不删、最多 +3 行」。
     try:
         which = subprocess.run(["git", "cat-file", "-e", BASE_COMMIT + "^{commit}"], cwd=REPO_ROOT, capture_output=True, timeout=20)
     except Exception:  # pragma: no cover - 无 git 环境
@@ -1210,3 +1211,15 @@ def test_protected_files_and_server_have_zero_byte_diff_vs_base():
     )
     assert changed.returncode == 0
     assert changed.stdout.strip() == "", f"protected files touched: {changed.stdout}"
+    server_diff = subprocess.run(
+        ["git", "diff", "--numstat", BASE_COMMIT, "--", "ais/server.py"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert server_diff.returncode == 0, server_diff.stderr
+    if server_diff.stdout.strip():
+        added_s, deleted_s, _rest = server_diff.stdout.strip().split("\t", 2)
+        assert int(deleted_s) == 0, f"ais/server.py deleted lines vs base: {server_diff.stdout}"
+        assert int(added_s) <= 3, f"ais/server.py added more than the allowed 3 mount lines: {server_diff.stdout}"

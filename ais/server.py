@@ -48,6 +48,7 @@ from ais.api_bridge import build_bridge_router
 from ais.api_drawing import DrawingSessionStore, build_drawing_router
 from ais.api_engineering import build_engineering_router
 from ais.api_export import build_export_router
+from ais.api_multimodal import build_multimodal_router
 from ais.api_phase3 import build_phase3_router
 from ais.api_render import build_render_router
 from ais.api_templates import build_templates_router
@@ -227,6 +228,8 @@ def create_app(
     app.include_router(build_templates_router())
     # 选项 B 第四棒: 动画 / 渲染 / Blender 导出框架(dry-run)
     app.include_router(build_render_router())
+    # C1 多模态输入补齐: PDF 工程图 / 多视图 / 手绘草图 / 语音能力声明（零外呼）
+    app.include_router(build_multimodal_router())
 
     def make_orchestrator() -> SingleAgentOrchestrator:
         return SingleAgentOrchestrator(
