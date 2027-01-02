@@ -245,8 +245,14 @@ def test_capabilities_contract_and_honest_states():
     assert "freecad_not_found" in idx["fcstd"]["reasons"]
     mp4_entry = next(f for f in doc["formats"] if f["format"] == "mp4")
     assert "ffmpeg" in mp4_entry["probe"] and "blender" in mp4_entry["probe"]
-    # ffmpeg 是本机真实存在的独立编码器（如实记录，但不代表有渲染器链路）
-    assert env["ffmpeg"]["found"] is True and env["ffmpeg"]["h264_encoder"] == "libx264"
+    # ffmpeg 是独立编码器，探测结果必须如实反映运行环境（aisvenv 本机存在且带 libx264；无 ffmpeg 的 CI runner 为 found=false + ffmpeg_not_found）
+    ff_info = env["ffmpeg"]
+    assert isinstance(ff_info["found"], bool)
+    if ff_info["found"]:
+        assert ff_info["h264_encoder"] == "libx264"
+    else:
+        assert ff_info["h264_encoder"] is None and "ffmpeg_not_found" in ff_info["reasons"]
+        assert "ffmpeg_not_found" in idx["mp4"]["reasons"]
 
 
 def test_capabilities_honest_when_backends_missing():
@@ -541,7 +547,12 @@ def test_mp4_capability_and_post_honest_unavailable(api_env):
     assert probe["reason"] == "mp4_render_pipeline_not_implemented"
     assert "blender_not_found" in probe["reasons"]
     assert probe["probe"]["blender"]["available"] is False
-    assert probe["probe"]["ffmpeg"]["found"] is True
+    ff_probe = probe["probe"]["ffmpeg"]
+    assert isinstance(ff_probe["found"], bool)
+    if ff_probe["found"]:
+        assert ff_probe["h264_encoder"] == "libx264"
+    else:
+        assert "ffmpeg_not_found" in probe["reasons"] and "ffmpeg_not_found" in ff_probe["reasons"]
     assert "占位" in probe["note"] or "placeholder" in probe["note"].lower() or "绝不" in probe["note"]
 
     r = api_env["tc"].post("/api/v2/export-d3/mp4", json={})
@@ -554,7 +565,7 @@ def test_mp4_capability_and_post_honest_unavailable(api_env):
     assert "mp4_render_pipeline_not_implemented" in err["reasons"]
     assert "blender_not_found" in err["reasons"]
     assert err["produced_bytes"] == 0
-    assert err["probe"]["ffmpeg"]["found"] is True
+    assert err["probe"]["ffmpeg"]["found"] is ff_probe["found"] and err["probe"]["ffmpeg"]["h264_encoder"] == ff_probe["h264_encoder"]
     # 响应绝不是 mp4 字节
     assert r.content[:4] != b"\x00\x00\x00\x1c" and b"ftyp" not in r.content[:64]
 
@@ -851,7 +862,12 @@ def test_api_capabilities_and_error_envelope(api_env):
     assert idx["blender_py"]["kind"] == "source_script"
     entry_map = {f["format"]: f for f in doc["formats"]}
     assert entry_map["mp4"]["probe"]["blender"]["available"] is False
-    assert entry_map["mp4"]["probe"]["ffmpeg"]["found"] is True
+    ff_cap = entry_map["mp4"]["probe"]["ffmpeg"]
+    assert isinstance(ff_cap["found"], bool)
+    if ff_cap["found"]:
+        assert ff_cap["h264_encoder"] == "libx264"
+    else:
+        assert "ffmpeg_not_found" in idx["mp4"]["reasons"] and "ffmpeg_not_found" in ff_cap["reasons"]
     assert "cli_verified" in entry_map["scad"] and entry_map["scad"]["cli_verified"] is False
     assert entry_map["scad"]["verified_in_env"] is True
 
