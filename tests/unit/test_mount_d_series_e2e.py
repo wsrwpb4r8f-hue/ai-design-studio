@@ -715,7 +715,13 @@ def test_api_md_and_progress_record_d_series_mount(tmp_path: Path):
     progress = (REPO_ROOT / "docs" / "PROGRESS.md").read_text(encoding="utf-8").splitlines()
     idx_status = next(i for i, ln in enumerate(progress) if ln.startswith("## 当前状态"))
     bullets = [ln for ln in progress[idx_status + 1 :] if ln.startswith("- **")]
-    top = bullets[0]
+    # 按 #635 同口径最小放宽：允许更新的条目（如 E1 多智能体编排）排在统一挂载 D 系列之上，
+    # 但本条目须仍在 `## 当前状态` bullets 内、位于 D7 之上；token 断言不变。
+    mount_idx = next((i for i, ln in enumerate(bullets) if "feat/mount-d-series-and-e2e" in ln), -1)
+    assert mount_idx >= 0, "PROGRESS 当前状态 missing 统一挂载 D 系列 line"
+    top = bullets[mount_idx]
+    d7_idx = next((i for i, ln in enumerate(bullets) if "feat/d7-surfaces-and-analysis" in ln), -1)
+    assert d7_idx > mount_idx, "统一挂载 D 系列 line must stay above the D7 line"
     for token in (
         "统一挂载 D2+D3+D4+D7",
         "feat/mount-d-series-and-e2e",
