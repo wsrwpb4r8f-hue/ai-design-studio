@@ -1173,6 +1173,14 @@ def _git(*args: str) -> subprocess.CompletedProcess:
 
 
 def test_protected_files_and_server_py_zero_byte_diff():
+    # CI 浅克隆（actions/checkout 默认 fetch-depth=1）拿不到基线对象时，按仓内全部同类守卫
+    # （D1/D2/D3 / C1–C7 等）同口径诚实 skip；本地完整克隆照常严格断言。
+    try:
+        which = subprocess.run(["git", "cat-file", "-e", BASE_COMMIT + "^{commit}"], cwd=str(REPO_ROOT), capture_output=True, timeout=20)
+    except Exception:  # pragma: no cover
+        pytest.skip("git not available")
+    if which.returncode != 0:
+        pytest.skip("base commit not available in this clone")
     targets = [*PROTECTED_11, "ais/server.py"]
     res = _git("diff", "--numstat", BASE_COMMIT, "--", *targets)
     assert res.returncode == 0, res.stderr
