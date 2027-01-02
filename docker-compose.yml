@@ -1,0 +1,38 @@
+# AI Design Studio — local-first compose file (health endpoint: GET /api/health)
+# docker_runtime_verified: false — authored in an environment without a docker CLI;
+# only static YAML/Dockerfile checks were run (see docs/PROGRESS.md D6 entry).
+services:
+  ais:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ai-design-studio:local
+    ports:
+      # Loopback-only by default: the API is a local-first tool with no built-in auth.
+      - "127.0.0.1:8000:8000"
+    environment:
+      AIS_DATA_DIR: /data
+      # Paid / external-call switches stay OFF unless you deliberately turn them on.
+      AIS_ENABLE_LIVE_VLM: "0"
+      AIS_ENABLE_MULTI_ENGINE_EXECUTE: "0"
+      AIS_ENABLE_RENDER_EXECUTE: "0"
+      # Optional keys (leave unset for a fully offline container):
+      # AIS_LLM_PROVIDER: "mock"
+      # AIS_LLM_API_KEY: "your-key-here"
+      # GEMINI_API_KEY: "your-gemini-key-here"
+    volumes:
+      - ais-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  ais-data:

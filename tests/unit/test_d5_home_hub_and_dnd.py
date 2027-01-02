@@ -615,7 +615,9 @@ def test_progress_md_d5_line_sits_on_top_and_d2_d1_pair_intact():
     d3_index = next((i for i, ln in enumerate(bullets) if "D3：导出补齐" in ln), -1)
     d2_index = next((i for i, ln in enumerate(bullets) if "D2：提示词工程" in ln), -1)
     d1_index = next((i for i, ln in enumerate(bullets) if "D1：3D 查看器补齐" in ln), -1)
-    assert d5_index == 0, f"D5 line must be the first bullet under 当前状态, got {d5_index}"
+    # 相对顺序（按神里绫华 #635 同口径最小放宽）：允许更新的条目（如 D6）排在 D5 上面，
+    # 但 D5 行仍须高于 D4 且 D5→D4→D3→D2→D1 链保持连续。
+    assert d5_index >= 0, f"D5 line missing under 当前状态"
     assert d4_index == d5_index + 1 and d3_index == d4_index + 1 and d2_index == d3_index + 1 and d1_index == d2_index + 1, (
         f"D5→D4→D3→D2→D1 chain broken: d5={d5_index}, d4={d4_index}, d3={d3_index}, d2={d2_index}, d1={d1_index}")
     line = bullets[d5_index]
