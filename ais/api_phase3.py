@@ -1,6 +1,6 @@
 """HTTP API for Phase 3 第一棒：装配体干涉检查 + 二维工程图 SVG + BOM。
 
-Mounted by ``ais.server.create_app`` under ``/api/v2`` (3 endpoints):
+Mounted by ``ais.server.create_app`` under ``/api/v2`` (5 endpoints):
 
   POST /api/v2/assembly/interference
        装配体两级真实干涉检测（AABB 预筛 + OCCT B-rep 求交 / 最小距离）
@@ -16,8 +16,21 @@ Mounted by ``ais.server.create_app`` under ``/api/v2`` (3 endpoints):
        + 可选 part_name / material_id / material / scale / drawing_number /
          projection ("third"|"first") / include_iso / date / page。
 
+  POST /api/v2/assembly/tolerance-stack  （选项 B 第七棒）
+       1D 公差尺寸链栈分析（Worst-Case 极值法 + RSS 统计法 + 目标间隙判定 + 越界概率估算）。
+       请求体: {"dimensions": [{"name", "nominal_mm", "plus_tol_mm", "minus_tol_mm",
+       "sign"(±1, 可选), "distribution"(normal|uniform|custom, 可选), "cpk"(可选)}],
+       "target_min_mm"?: number, "target_max_mm"?: number, "sigma_level"?: number}。
+       非法尺寸/目标/σ 水平 → 422 结构化错误（error.code = ToleranceInputError.code）。
+
+  GET /api/v2/assembly/iso-fits  （选项 B 第七棒）
+       ISO 286 常用孔轴配合查询表（H7/g6、H7/h6、H7/k6、H7/p6、H8/f7 × 10–50 mm 三段）。
+       查询参数: fit?（如 H7/h6）、diameter_mm?（公称直径 mm）。
+       未知配合 → 404 UNKNOWN_FIT；已知配合 + 未收录轴径段 → 422 DIAMETER_OUT_OF_RANGE；
+       非法直径 → 422 INVALID_DIAMETER。
+
 错误码：400 INVALID_ARTIFACT_REQUEST；404 PROJECT_NOT_FOUND / VERSION_NOT_FOUND /
-GEOMETRY_NOT_FOUND / STEP_NOT_FOUND / STEP_FILE_NOT_FOUND；422 MISSING_GEOMETRY_INPUT /
+GEOMETRY_NOT_FOUND / STEP_NOT_FOUND / STEP_FILE_NOT_FOUND / UNKNOWN_FIT；422 MISSING_GEOMETRY_INPUT /
 INVALID_REQUEST / INVALID_PROJECT_REFERENCE / INVALID_PART / INVALID_PARAMETER /
 UNKNOWN_MATERIAL / GEOMETRY_LOAD_FAILED；503 STORE_UNAVAILABLE。
 """
@@ -34,6 +47,11 @@ from pydantic import BaseModel, Field
 from ais.assembly.bom import bom_to_csv, bom_to_json, build_bom
 from ais.assembly.drawing_svg import DrawingSvgError, generate_drawing_svg
 from ais.assembly.interference import check_interference
+from ais.assembly.tolerance import (
+    ToleranceInputError,
+    analyze_tolerance_stack,
+    query_iso_fits,
+)
 
 
 def _error(status_code: int, code: str, message: str, **extra: Any) -> JSONResponse:
@@ -69,6 +87,15 @@ class DrawingSvgIn(BaseModel):
     include_iso: bool = True
     date: str | None = Field(default=None, max_length=32)
     page: str = Field(default="A3", max_length=8)
+
+
+class ToleranceStackIn(BaseModel):
+    """选项 B 第七棒：公差尺寸链栈请求体（字段保持 Any，交给 ToleranceInputError 结构化校验）。"""
+
+    dimensions: Any = None
+    target_min_mm: Any = None
+    target_max_mm: Any = None
+    sigma_level: Any = 3.0
 
 
 def _resolve_project_artifacts(
@@ -275,7 +302,39 @@ def build_phase3_router() -> APIRouter:
 
         return JSONResponse(status_code=200, content=json.loads(json.dumps(result, ensure_ascii=False)))
 
+    @api.post("/assembly/tolerance-stack")
+    def assembly_tolerance_stack(payload: ToleranceStackIn) -> JSONResponse:
+        """1D 公差尺寸链栈分析（Worst-Case + RSS），非法输入 422 结构化错误。"""
+        try:
+            result = analyze_tolerance_stack(
+                payload.dimensions,
+                target_min_mm=payload.target_min_mm,
+                target_max_mm=payload.target_max_mm,
+                sigma_level=payload.sigma_level,
+            )
+        except ToleranceInputError as exc:
+            extra: dict[str, Any] = {}
+            if exc.field is not None:
+                extra["field"] = exc.field
+            if exc.index is not None:
+                extra["index"] = exc.index
+            return _error(422, exc.code, exc.message, **extra)
+        return JSONResponse(status_code=200, content=json.loads(json.dumps(result, ensure_ascii=False)))
+
+    @api.get("/assembly/iso-fits")
+    def assembly_iso_fits(fit: str | None = None, diameter_mm: str | None = None) -> JSONResponse:
+        """ISO 286 常用孔轴配合查询表（仅收少量典型配合，离线参考值）。"""
+        try:
+            doc = query_iso_fits(fit_id=fit, diameter_mm=diameter_mm)
+        except ToleranceInputError as exc:
+            status = 404 if exc.code == "UNKNOWN_FIT" else 422
+            extra: dict[str, Any] = {}
+            if exc.field is not None:
+                extra["field"] = exc.field
+            return _error(status, exc.code, exc.message, **extra)
+        return JSONResponse(status_code=200, content=json.loads(json.dumps(doc, ensure_ascii=False)))
+
     return api
 
 
-__all__ = ["InterferenceIn", "BomIn", "DrawingSvgIn", "build_phase3_router"]
+__all__ = ["InterferenceIn", "BomIn", "DrawingSvgIn", "ToleranceStackIn", "build_phase3_router"]
