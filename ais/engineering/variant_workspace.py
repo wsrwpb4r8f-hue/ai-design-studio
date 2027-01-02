@@ -269,6 +269,7 @@ class VariantWorkspace:
         step_path = str(Path(build.step_path).resolve())
         stl_path = str(Path(build.stl_path).resolve())
         part_spec = make_part_spec(self.family, params)
+        analysis_opts = self.data.get("analysis_options") if isinstance(self.data.get("analysis_options"), Mapping) else {}
         try:
             measurement = adapter.measure(step_path).to_dict()
             report = analyze(
@@ -278,6 +279,10 @@ class VariantWorkspace:
                 process=process,
                 part_spec=part_spec,
                 sandbox_config=self.sandbox_config,
+                include_estimates=bool(analysis_opts.get("include_estimates", False)),
+                cost_quantity=int(analysis_opts.get("cost_quantity", 1) or 1),
+                load_case=analysis_opts.get("load_case"),
+                mating_parts=analysis_opts.get("mating_parts"),
             )
             scoring = score_advisor_report(report, goal=goal, family=self.family, params=params)
         except Exception as exc:
@@ -669,6 +674,10 @@ class VariantManager:
         goal: str = "balanced",
         material_id: str | None = None,
         process: str | None = None,
+        include_estimates: bool = False,
+        cost_quantity: int = 1,
+        load_case: Mapping[str, Any] | None = None,
+        mating_parts: Any | None = None,
     ) -> VariantWorkspace:
         if family not in FAMILIES:
             raise VariantError("UNKNOWN_FAMILY", f"unknown family {family!r}; allowed: {sorted(FAMILIES)}", 422)
@@ -694,10 +703,23 @@ class VariantManager:
                     raise VariantError("INVALID_PARAMETER_VALUE", f"parameter {k!r} must be a finite number, got {v!r}", 422)
                 merged[k] = float(v)
 
+        if isinstance(cost_quantity, bool) or not isinstance(cost_quantity, int) or cost_quantity < 1:
+            raise VariantError("INVALID_QUANTITY", f"cost_quantity must be an integer >= 1, got {cost_quantity!r}", 422)
+        if load_case is not None and not isinstance(load_case, Mapping):
+            raise VariantError("INVALID_LOAD_CASE", "load_case must be an object (see stress.ANALYTICAL_CASES)", 422)
+        if mating_parts is not None and (isinstance(mating_parts, (str, bytes, Mapping)) or not isinstance(mating_parts, (list, tuple))):
+            raise VariantError("INVALID_MATING_PART", "mating_parts must be a list of part objects or strings", 422)
         wid = self._new_workspace_id()
         data = VariantWorkspace._new_data(
             wid, family=family, variant_id=variant_id, goal=goal, material_id=mat, process=proc
         )
+        if include_estimates or cost_quantity != 1 or load_case is not None or mating_parts is not None:
+            data["analysis_options"] = {
+                "include_estimates": bool(include_estimates),
+                "cost_quantity": int(cost_quantity),
+                "load_case": copy.deepcopy(dict(load_case)) if load_case is not None else None,
+                "mating_parts": copy.deepcopy(list(mating_parts)) if mating_parts is not None else None,
+            }
         ws = VariantWorkspace(self.root_dir, data, sandbox_config=self.sandbox_config)
         self._cache[wid] = ws
         errors = validate_params(family, variant_id, merged)
@@ -839,6 +861,19 @@ class VariantManager:
             failed = [e["variant_id"] for e in entries if e["status"] != "passed"]
             result["failed_variants"] = failed
         return result
+
+    # ------------------------------------------------------------- compare deep (B6)
+    def compare_deep(self, **kwargs: Any) -> dict[str, Any]:
+        """Option B round 6: same-part deep comparison (unified metrics, coverage, Pareto)."""
+        from ais.engineering.variant_compare_deep import compare_deep
+
+        return compare_deep(self, **kwargs)
+
+    def compare_deep_profiles(self, **kwargs: Any) -> dict[str, Any]:
+        """Option B round 6: build once, score under multiple weight profiles side by side."""
+        from ais.engineering.variant_compare_deep import compare_deep_profiles
+
+        return compare_deep_profiles(self, **kwargs)
 
     @staticmethod
     def _variant_entry(ws: VariantWorkspace, rec: Mapping[str, Any], *, include_advisor_report: bool) -> dict[str, Any]:
