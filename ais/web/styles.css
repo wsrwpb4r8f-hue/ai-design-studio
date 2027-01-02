@@ -561,6 +561,116 @@ table.data td:first-child, table.data th:first-child { white-space: nowrap; }
 }
 
 /* ==========================================================================
+ * Option B round 8 panels (⑧ 模板与知识库 / ⑨ 工程估算与对比 / ⑩ 公差与配合 / ⑪ 渲染 & GLB)
+ * ========================================================================== */
+.kb-note { font-size: 11.5px; color: var(--warn); margin: 4px 0 8px; overflow-wrap: anywhere; }
+.kb-card { margin-top: 12px; }
+.kb-filter.active { border-color: var(--accent); color: var(--accent-2); background: rgba(91, 157, 255, 0.12); }
+.tpl-list { display: flex; flex-direction: column; gap: 6px; max-height: 520px; overflow-y: auto; padding-right: 2px; }
+.tpl-item {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 8px;
+  background: #0e141e;
+  cursor: pointer;
+  text-align: left;
+  white-space: normal;
+  width: 100%;
+  min-width: 0;
+}
+.tpl-item:hover { border-color: var(--border-2); }
+.tpl-item.active { border-color: var(--accent); background: #101c2e; }
+.tpl-item-name { font-weight: 700; color: var(--text); overflow-wrap: anywhere; }
+.tpl-item-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); overflow-wrap: anywhere; }
+.tpl-item-desc { font-size: 11px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
+.tag-chip {
+  display: inline-block;
+  font-size: 10.5px;
+  padding: 1px 5px;
+  margin: 2px 3px 0 0;
+  border-radius: 4px;
+  border: 1px solid var(--border-2);
+  color: var(--accent-2);
+  background: #0f1621;
+  white-space: nowrap;
+}
+.tpl-section-title { font-weight: 700; color: var(--accent-2); font-size: 12px; margin: 10px 0 4px; }
+.tpl-notes { margin: 4px 0 0 16px; padding: 0; font-size: 12px; color: var(--muted); }
+.tpl-notes li { margin: 2px 0; overflow-wrap: anywhere; }
+.code-preview {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  background: #070b11;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  white-space: pre;
+  overflow: auto;
+  max-height: 300px;
+  color: #a9b8cc;
+}
+.fea-status { margin-bottom: 8px; overflow-wrap: anywhere; }
+.fea-status .reason-chip { color: #ffb3b6; }
+.tol-rows { display: flex; flex-direction: column; gap: 8px; margin: 8px 0; }
+.tol-row-card { border: 1px solid var(--border); border-radius: 6px; padding: 8px; background: #0e141e; min-width: 0; }
+.tol-row-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }
+.tol-row-title { font-weight: 700; color: var(--accent-2); font-family: var(--mono); font-size: 12px; }
+.tol-row-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: 6px 8px; align-items: end; }
+.tol-row-grid .field { margin-bottom: 0; }
+.contrib-list { display: flex; flex-direction: column; gap: 8px; margin: 8px 0 12px; }
+.contrib-row { border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; background: #0e141e; min-width: 0; }
+.contrib-name { font-family: var(--mono); font-size: 12px; color: var(--text); overflow-wrap: anywhere; }
+.contrib-line { display: flex; align-items: center; gap: 8px; margin-top: 4px; min-width: 0; }
+.contrib-label { flex: 0 0 96px; font-size: 11px; color: var(--muted); }
+.contrib-bar { flex: 1 1 auto; height: 10px; border-radius: 3px; background: #0a0f16; border: 1px solid var(--border); overflow: hidden; min-width: 40px; }
+.contrib-fill { height: 100%; }
+.contrib-fill.wc { background: var(--accent); }
+.contrib-fill.rss { background: var(--warn); }
+.contrib-pct { flex: 0 0 auto; font-family: var(--mono); font-size: 11px; color: var(--text); white-space: nowrap; }
+.render-honest-banner {
+  border: 1px solid rgba(242, 102, 107, 0.65);
+  border-left: 4px solid var(--fail);
+  background: rgba(242, 102, 107, 0.1);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 0 0 12px;
+  overflow-wrap: anywhere;
+}
+.render-honest-banner .bh-title { font-weight: 700; color: #ffb3b6; font-size: 13.5px; }
+.render-honest-banner .bh-sub { color: var(--muted); font-size: 11.5px; margin-top: 3px; }
+.render-badge-off {
+  display: inline-block;
+  padding: 1px 7px;
+  margin-left: 4px;
+  border-radius: 4px;
+  border: 1px solid rgba(242, 102, 107, 0.6);
+  background: rgba(242, 102, 107, 0.12);
+  color: #ff9da1;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.render-badge-warn {
+  display: inline-block;
+  padding: 1px 7px;
+  margin-left: 4px;
+  border-radius: 4px;
+  border: 1px solid rgba(240, 180, 41, 0.55);
+  background: rgba(240, 180, 41, 0.1);
+  color: var(--warn);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.render-exec-row { margin-top: 8px; align-items: center; }
+#glb-card { margin-top: 12px; }
+@media (max-width: 760px) {
+  .contrib-label { flex-basis: 72px; }
+  .tpl-list { max-height: none; }
+}
+
+/* ==========================================================================
  * Phase 4 CAD bridge panel (⑦ CAD 桥接) — 诚实 unavailable，无绿灯样式
  * ========================================================================== */
 .bridge-honest-banner {

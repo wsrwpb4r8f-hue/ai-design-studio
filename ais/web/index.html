@@ -29,6 +29,10 @@
     <button class="tab-btn" type="button" role="tab" data-tab="drawing-svg" aria-selected="false">⑤ 二维工程图 SVG</button>
     <button class="tab-btn" type="button" role="tab" data-tab="bom" aria-selected="false">⑥ BOM 物料清单</button>
     <button class="tab-btn" type="button" role="tab" data-tab="bridge" aria-selected="false">⑦ CAD 桥接</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="templates" aria-selected="false">⑧ 模板与知识库</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="estimate" aria-selected="false">⑨ 工程估算与对比</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="tolerance" aria-selected="false">⑩ 公差与配合</button>
+    <button class="tab-btn" type="button" role="tab" data-tab="render" aria-selected="false">⑪ 渲染 / Blender &amp; GLB</button>
   </nav>
 
   <main class="workbench tab-page" id="tab-workbench" data-tab-page="workbench">
@@ -362,6 +366,274 @@
       <div class="result-col">
         <div id="bridge-result" class="result-area"><div class="placeholder muted">选择目标软件 / 操作 / 源后点击「生成 dry-run 计划」；本机未连接 CAD 也可生成 dry-run 计划与脚本包（executed=false）。</div></div>
       </div>
+    </div>
+  </section>
+
+  <!-- ===================== ⑧ 模板与知识库（选项 B 第三棒） ===================== -->
+  <section class="tab-page phase-page hidden" id="tab-templates" data-tab-page="templates">
+    <div class="page-head">
+      <h1>模板与知识库 <span class="muted small">GET /api/v2/templates · GET /api/v2/templates/{id} · GET /api/v2/knowledge-base/rules</span></h1>
+      <p class="muted small">10 个参数化常见零件模板（参数 schema / 默认值 / 硬边界 / 跨参数约束）与 34 条工程规则知识库（FDM / CNC / 钣金 / 装配），均只读展示真实后端返回。模板解析预览为纯数学值、不含建模；规则为离线整理的工程经验参考值，不构成标准条文。</p>
+    </div>
+    <div class="phase-grid tpl-grid">
+      <aside class="card controls-card">
+        <div class="row between gap6 wrap">
+          <h2>参数化零件模板 <span id="tpl-count" class="muted small">加载中…</span></h2>
+          <button id="tpl-refresh" class="tool mini-btn" type="button">重新加载</button>
+        </div>
+        <p class="muted small">点击任意模板查看参数 schema / 约束 / 默认参数解析试算。</p>
+        <div id="tpl-list" class="tpl-list"><div class="muted small">加载模板列表中…</div></div>
+        <div id="tpl-status" class="status-line"></div>
+      </aside>
+      <div class="result-col">
+        <div id="tpl-detail" class="result-area"><div class="placeholder muted">从左侧选择模板。</div></div>
+      </div>
+    </div>
+    <div class="card wide kb-card">
+      <div class="row between gap6 wrap">
+        <h2>工程规则知识库 <span id="kb-summary" class="muted small">加载中…</span></h2>
+        <div class="row gap6 wrap" id="kb-filters">
+          <button class="tool preset kb-filter active" type="button" data-kb-cat="">全部</button>
+          <button class="tool preset kb-filter" type="button" data-kb-cat="fdm">FDM</button>
+          <button class="tool preset kb-filter" type="button" data-kb-cat="cnc">CNC</button>
+          <button class="tool preset kb-filter" type="button" data-kb-cat="sheet">钣金</button>
+          <button class="tool preset kb-filter" type="button" data-kb-cat="assembly">装配</button>
+        </div>
+      </div>
+      <div id="kb-disclaimer" class="kb-note"></div>
+      <div id="kb-result" class="result-area"><div class="placeholder muted">加载规则中…</div></div>
+      <div id="kb-status" class="status-line"></div>
+    </div>
+  </section>
+
+  <!-- ===================== ⑨ 工程估算与对比（选项 B 第五/六棒） ===================== -->
+  <section class="tab-page phase-page hidden" id="tab-estimate" data-tab-page="estimate">
+    <div class="page-head">
+      <h1>工程估算与对比 <span class="muted small">POST /api/v2/engineering/cost-estimate · GET /api/v2/engineering/fea-status · POST /api/v2/engineering/analytical-stress · POST /api/v2/variants/compare-matrix</span></h1>
+      <p class="muted small">成本为公开经验参考估算（非实时商业报价）；应力为一阶材料力学解析参考（未执行 3D 有限元网格求解）；多方案对比矩阵按统一口径展示覆盖率、common_score、帕累托前沿与 honesty_note。</p>
+    </div>
+
+    <div class="card wide" id="cost-card">
+      <h2>① 成本参考估算 <span class="badge warn">公开经验参考估算 · 非实时商业报价</span></h2>
+      <p class="muted small">调用 POST /api/v2/engineering/cost-estimate（parametric_reference_model，CNY）。任何结果都只是公开经验参考估算，不是报价。</p>
+      <div class="inline-fields">
+        <label class="field"><span>工艺 process</span>
+          <select id="cost-process">
+            <option value="cnc_milling">cnc_milling · CNC 铣削</option>
+            <option value="fdm_3d_print">fdm_3d_print · FDM 3D 打印</option>
+          </select>
+        </label>
+        <label class="field"><span>材料 material_id</span><select id="cost-material"></select></label>
+        <label class="field"><span>体积 volume_mm3</span><input id="cost-volume" type="number" value="30000" step="100" min="0.001" /></label>
+        <label class="field"><span>表面积 surface_area_mm2</span><input id="cost-surface" type="number" value="9000" step="100" /></label>
+        <label class="field"><span>bbox X (mm)</span><input id="cost-bx" type="number" value="80" step="1" /></label>
+        <label class="field"><span>bbox Y (mm)</span><input id="cost-by" type="number" value="60" step="1" /></label>
+        <label class="field"><span>bbox Z (mm)</span><input id="cost-bz" type="number" value="10" step="1" /></label>
+        <label class="field"><span>数量 quantity</span><input id="cost-qty" type="number" value="1" step="1" min="1" /></label>
+      </div>
+      <div class="row gap6 wrap">
+        <button id="cost-run" class="primary" type="button">计算参考成本</button>
+        <span class="muted small">FDM 按表面积 × 壳厚 + 默认填充 0.2 估算；CNC 按 bbox 每边 +5 mm 毛坯估算。</span>
+      </div>
+      <div id="cost-status" class="status-line"></div>
+      <div id="cost-result" class="result-area"><div class="placeholder muted">点击「计算参考成本」查看 min / mid / max 与 breakdown。</div></div>
+    </div>
+
+    <div class="card wide" id="stress-card">
+      <h2>② 解析应力参考 + FEA 求解器探测 <span class="badge warn">一阶梁理论解析参考 · 未执行 3D 有限元网格求解</span></h2>
+      <div id="fea-status" class="fea-status"><div class="muted small">探测 FEA 求解器中…</div></div>
+      <div class="inline-fields">
+        <label class="field"><span>工况类型 type</span>
+          <select id="stress-type">
+            <option value="cantilever_end_load">cantilever_end_load · 悬臂梁端部集中力</option>
+            <option value="simply_supported_center_load">simply_supported_center_load · 简支梁跨中集中力</option>
+            <option value="uniaxial_tension">uniaxial_tension · 单轴拉压</option>
+          </select>
+        </label>
+        <label class="field"><span>载荷 load_n (N)</span><input id="stress-load" type="number" value="500" step="10" /></label>
+        <label class="field"><span>长度 length_mm (mm)</span><input id="stress-length" type="number" value="200" step="10" /></label>
+        <label class="field"><span>截面宽 b_mm (mm)</span><input id="stress-b" type="number" value="20" step="1" /></label>
+        <label class="field"><span>截面高 h_mm (mm)</span><input id="stress-h" type="number" value="8" step="1" /></label>
+        <label class="field"><span>材料 material_id</span><select id="stress-material"></select></label>
+      </div>
+      <div class="row gap6 wrap">
+        <button id="stress-run" class="primary" type="button">计算解析应力参考</button>
+        <span class="muted small">矩形截面 b×h；仅材料力学闭式公式，不含应力集中 / 屈曲 / 各向异性。</span>
+      </div>
+      <div id="stress-status" class="status-line"></div>
+      <div id="stress-result" class="result-area"><div class="placeholder muted">点击「计算解析应力参考」查看一阶解析结果。</div></div>
+    </div>
+
+    <div class="card wide" id="matrix-card">
+      <h2>③ 多方案对比矩阵 <span class="badge warn">成本为参考估算 · unavailable 不按 0 分计</span></h2>
+      <div class="row gap6 wrap">
+        <span class="muted small">快速示例：</span>
+        <button class="tool preset mx-preset" type="button" data-family="mounting_plate" data-goal="balanced" data-qty="1">mounting_plate · q=1 · balanced</button>
+        <button class="tool preset mx-preset" type="button" data-family="mounting_plate" data-goal="balanced" data-qty="20">mounting_plate · q=20 · balanced</button>
+        <button class="tool preset mx-preset" type="button" data-family="l_bracket" data-goal="lightweight" data-qty="1">l_bracket · lightweight</button>
+        <button class="tool preset mx-preset" type="button" data-family="l_bracket" data-goal="balanced" data-qty="1">l_bracket · balanced</button>
+      </div>
+      <div id="mx-status" class="status-line"></div>
+      <div id="mx-result" class="result-area"><div class="placeholder muted">点击任意快速示例，真实 build123d 沙箱建模并生成对比矩阵（约数秒）。</div></div>
+    </div>
+  </section>
+
+  <!-- ===================== ⑩ 公差与配合（选项 B 第七棒） ===================== -->
+  <section class="tab-page phase-page hidden" id="tab-tolerance" data-tab-page="tolerance">
+    <div class="page-head">
+      <h1>公差与配合 <span class="muted small">GET /api/v2/assembly/iso-fits · POST /api/v2/assembly/tolerance-stack</span></h1>
+      <p class="muted small">ISO 286 常用孔轴配合参考表（公开常用参考值，离线整理未联网复核）；1D 公差尺寸链栈同时给出 Worst-Case 极值区间与 RSS 统计区间、贡献度与判定。</p>
+    </div>
+    <div class="card wide" id="fit-card">
+      <h2>ISO 286 常用孔轴配合表 <span id="fit-count" class="muted small"></span></h2>
+      <div id="fit-source-note" class="kb-note">ISO 286 公开常用参考值，离线整理未联网复核</div>
+      <div class="inline-fields">
+        <label class="field"><span>配合 fit</span>
+          <select id="fit-select">
+            <option value="">全部（不限配合）</option>
+            <option value="H7/g6">H7/g6</option>
+            <option value="H7/h6">H7/h6</option>
+            <option value="H7/k6">H7/k6</option>
+            <option value="H7/p6">H7/p6</option>
+            <option value="H8/f7">H8/f7</option>
+          </select>
+        </label>
+        <label class="field"><span>公称直径 diameter_mm（可留空）</span><input id="fit-diameter" type="number" value="12" step="0.5" min="1" /></label>
+        <div class="row gap6 wrap">
+          <button id="fit-run" class="primary" type="button">查询配合</button>
+          <button id="fit-all" class="tool" type="button">显示全部 15 条</button>
+        </div>
+      </div>
+      <div id="fit-status" class="status-line"></div>
+      <div id="fit-result" class="result-area"><div class="placeholder muted">加载 ISO 286 配合表…</div></div>
+    </div>
+
+    <div class="card wide" id="tol-card">
+      <h2>1D / RSS 尺寸链栈 <span class="badge warn">统计参考 · 非合格率承诺</span></h2>
+      <p class="muted small">预填示例：Ø12 H7/h6 孔轴间隙（孔 +0.018/0，轴 0/−0.011，目标间隙 0.0035–0.026 mm）——Worst-Case 极值法失败、RSS 统计法通过。支持增删尺寸行。</p>
+      <div id="tol-rows" class="tol-rows"></div>
+      <div class="inline-fields">
+        <label class="field"><span>目标下限 target_min_mm（可留空）</span><input id="tol-tmin" type="number" value="0.0035" step="0.0001" /></label>
+        <label class="field"><span>目标上限 target_max_mm（可留空）</span><input id="tol-tmax" type="number" value="0.026" step="0.0001" /></label>
+        <label class="field"><span>σ 水平 sigma_level</span><input id="tol-sigma" type="number" value="3" step="0.1" min="1" /></label>
+      </div>
+      <div class="row gap6 wrap">
+        <button id="tol-add-row" class="tool" type="button">+ 添加尺寸行</button>
+        <button id="tol-run" class="primary" type="button">计算尺寸链栈</button>
+      </div>
+      <div id="tol-status" class="status-line"></div>
+      <div id="tol-result" class="result-area"><div class="placeholder muted">点击「计算尺寸链栈」查看 WC / RSS 区间、贡献度与判定。</div></div>
+    </div>
+  </section>
+
+  <!-- ===================== ⑪ 渲染 / Blender & GLB（选项 B 第四/二棒） ===================== -->
+  <section class="tab-page phase-page hidden" id="tab-render" data-tab-page="render">
+    <div class="page-head">
+      <h1>渲染 / Blender &amp; GLB <span class="muted small">GET /api/v2/render/status · POST /api/v2/render/plan · POST /api/v2/render/export-bundle · POST /api/v2/export/glb</span></h1>
+      <p class="muted small">本机 Blender 运行时诚实探测 + dry-run 渲染计划 / 工程包导出（未在真机 Blender 运行，不产生任何渲染图 / 视频）；附带轻量化 GLB 导出入口（POST /api/v2/export/glb）。</p>
+    </div>
+    <div class="render-honest-banner" id="render-honest-banner" role="alert">
+      <div class="bh-title" id="render-honest-title">⚠ 未安装 Blender（仅 dry-run 工程包导出）· 未在真机 Blender 运行，不产生渲染图 / 视频</div>
+      <div class="bh-sub">本机探测结果实时来自 GET /api/v2/render/status：available=false 时永久禁用「执行渲染」按钮；不会伪造渲染 PNG / EXR / MP4，也不显示绿灯。</div>
+    </div>
+    <div class="card wide" id="render-status-card">
+      <div class="row between gap6 wrap">
+        <h2>本机 Blender 探测 <span id="render-status-summary" class="render-badge-off">探测中…</span></h2>
+        <button id="render-refresh" class="tool" type="button">重新探测</button>
+      </div>
+      <div id="render-status-meta" class="bridge-meta"></div>
+      <div id="render-reasons" class="reason-chips"></div>
+      <div id="render-status-note" class="muted small bridge-honesty-note"></div>
+    </div>
+    <div class="phase-grid render-grid">
+      <aside class="card controls-card">
+        <h2>dry-run 渲染计划 / 工程包</h2>
+        <label class="field"><span>预设 preset</span>
+          <select id="render-preset">
+            <option value="studio">studio · 棚拍静帧（单帧，仅无动画）</option>
+            <option value="turntable" selected>turntable · 转台动画</option>
+          </select>
+        </label>
+        <label class="field"><span>动画 animation</span>
+          <select id="render-animation">
+            <option value="none">none · 无动画</option>
+            <option value="turntable" selected>turntable · 资产转台</option>
+            <option value="camera_orbit">camera_orbit · 相机环绕</option>
+          </select>
+        </label>
+        <label class="field"><span>帧数 frames（turntable 预设）</span><input id="render-frames" type="number" value="48" min="2" max="100000" step="1" /></label>
+        <label class="field"><span>源文件 source_file（场景内资产 basename）</span><input id="render-source" type="text" value="part.glb" /></label>
+        <label class="field"><span>模式 mode</span>
+          <select id="render-mode">
+            <option value="preview">preview · 预览（采样封顶 16，首帧）</option>
+            <option value="render">render · 完整渲染</option>
+          </select>
+        </label>
+        <div class="row gap6 wrap">
+          <button id="render-plan-btn" class="primary" type="button">生成 dry-run 渲染计划</button>
+          <button id="render-bundle-btn" class="tool" type="button" disabled>一键下载工程包 (.zip)</button>
+        </div>
+        <div class="row gap6 wrap render-exec-row">
+          <span class="bridge-exec-wrap" title="未安装 Blender · execution_enabled=false · 执行接口 403 RENDER_DISABLED / 503 BLENDER_UNAVAILABLE">
+            <button id="render-exec-btn" class="tool bridge-exec-disabled" type="button" disabled aria-disabled="true" title="未安装 Blender / 执行默认关闭：403 RENDER_DISABLED、无 Blender 503 BLENDER_UNAVAILABLE；绝不伪造渲染结果">执行渲染（永久禁用 · 未安装 Blender）</button>
+          </span>
+          <span class="muted small">执行接口默认 403 RENDER_DISABLED；无 Blender 时 503 BLENDER_UNAVAILABLE；本面板不显示任何假渲染图 / 假绿灯。</span>
+        </div>
+        <div id="render-status-line" class="status-line"></div>
+        <div id="render-notice"></div>
+      </aside>
+      <div class="result-col">
+        <div id="render-result" class="result-area"><div class="placeholder muted">选择预设与动画后点击「生成 dry-run 渲染计划」；脚本预览会标注「未在真机 Blender 运行」。</div></div>
+      </div>
+    </div>
+
+    <div class="card wide" id="glb-card">
+      <h2>轻量化 GLB 导出 <span class="muted small">POST /api/v2/export/glb</span></h2>
+      <p class="muted small">真实 STEP / STL → glTF 2.0 Binary（.glb）。可直接选受控夹具 P01–P10 试导出，或在工程里选择已有 STEP/STL 项目版本导出；显式路径须落在允许根目录内。</p>
+      <div class="inline-fields">
+        <label class="field"><span>来源 source</span>
+          <select id="glb-source">
+            <option value="fixture">受控夹具 fixture（P01–P10）</option>
+            <option value="version">已存项目版本（STEP/STL）</option>
+          </select>
+        </label>
+        <label class="field" id="glb-fixture-field"><span>夹具 fixture</span>
+          <select id="glb-fixture">
+            <option value="P01">P01</option>
+            <option value="P02">P02</option>
+            <option value="P03">P03</option>
+            <option value="P04">P04</option>
+            <option value="P05">P05</option>
+            <option value="P06">P06</option>
+            <option value="P07">P07</option>
+            <option value="P08">P08</option>
+            <option value="P09">P09</option>
+            <option value="P10">P10</option>
+          </select>
+        </label>
+        <label class="field hidden" id="glb-project-field"><span>项目版本</span><select id="glb-project"></select></label>
+        <label class="field"><span>PBR 材质 material</span>
+          <select id="glb-material">
+            <option value="aluminum_6061">aluminum_6061</option>
+            <option value="steel_304">steel_304</option>
+            <option value="steel_q235">steel_q235</option>
+            <option value="brass_c360">brass_c360</option>
+            <option value="titanium_gr5">titanium_gr5</option>
+            <option value="pla_matte">pla_matte</option>
+          </select>
+        </label>
+        <label class="field"><span>单位 unit_scale</span>
+          <select id="glb-unit">
+            <option value="0.001">0.001 · mm→m（glTF 约定）</option>
+            <option value="1.0">1.0 · 保留 mm</option>
+          </select>
+        </label>
+        <div class="row gap6 wrap">
+          <button id="glb-run" class="primary" type="button">导出 GLB (.glb)</button>
+        </div>
+      </div>
+      <div id="glb-status" class="status-line"></div>
+      <div id="glb-result" class="result-area"><div class="placeholder muted">点击「导出 GLB」真实调用 POST /api/v2/export/glb 并下载 .glb。</div></div>
     </div>
   </section>
 

@@ -314,8 +314,8 @@ def main() -> int:
             page.wait_for_timeout(400)
 
             # ------------------------------------------------------------------ 0) old 6 tabs + workbench intact
-            check("tabbar has 7 tabs", page.locator("#tabbar .tab-btn").count() == 7, page.locator("#tabbar .tab-btn").count())
-            check("7 tab pages present", page.locator("[data-tab-page]").count() == 7)
+            check("tabbar has at least 7 tabs (B8 added ⑧–⑪; old 7 kept)", page.locator("#tabbar .tab-btn").count() >= 7, page.locator("#tabbar .tab-btn").count())
+            check("at least 7 tab pages present", page.locator("[data-tab-page]").count() >= 7)
             check("7th tab is ⑦ CAD 桥接", "CAD 桥接" in page.inner_text("#tabbar .tab-btn[data-tab='bridge']"))
             check(
                 "workbench project list populated",

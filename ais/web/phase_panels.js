@@ -40,6 +40,10 @@
     cmp: { result: null, busy: false },
     drw: { result: null, busy: false },
     bridge: { status: null, plan: null, planKey: "", busy: false },
+    tpl: { doc: null, detail: null, selected: "", kb: null, kbCat: "", busy: false },
+    est: { cost: null, fea: null, stress: null, matrix: null, busy: false },
+    tol: { rows: [], fits: null, stack: null, busy: false },
+    rend: { status: null, plan: null, planBody: null, busy: false },
   };
 
   function $(id) {
@@ -1912,6 +1916,910 @@
     }
   }
 
+  // ================================================================== ⑧ TEMPLATES & KNOWLEDGE BASE (B3)
+  function numVal(id) {
+    var node = $(id);
+    if (!node) return null;
+    var v = node.value;
+    if (v === "" || v === null || v === undefined) return null;
+    var n = Number(v);
+    return isFinite(n) ? n : null;
+  }
+
+  function renderTemplateList() {
+    var host = $("tpl-list");
+    if (!host) return;
+    wipe(host);
+    var doc = P.tpl.doc;
+    var list = (doc && doc.templates) || [];
+    $("tpl-count").textContent = list.length + " 个模板";
+    if (!list.length) {
+      host.appendChild(mk("div", "muted small", "暂无模板"));
+      return;
+    }
+    list.forEach(function (t) {
+      var item = mk("button", "tpl-item" + (P.tpl.selected === t.id ? " active" : ""));
+      item.type = "button";
+      item.setAttribute("data-tpl-id", t.id);
+      item.appendChild(mk("div", "tpl-item-name", t.name + "（" + t.id + "）"));
+      item.appendChild(mk("div", "tpl-item-sub", (t.name_en || "") + " · " + ((t.process_tags || []).join(", "))));
+      item.appendChild(mk("div", "tpl-item-desc", t.summary || ""));
+      item.addEventListener("click", function () { loadTemplateDetail(t.id); });
+      host.appendChild(item);
+    });
+  }
+
+  async function loadTemplates(keepSelection) {
+    try {
+      var doc = await callJson("/api/v2/templates");
+      P.tpl.doc = doc;
+      if (!keepSelection || !P.tpl.selected) {
+        P.tpl.selected = (doc.templates && doc.templates[0] && doc.templates[0].id) || "";
+      }
+      renderTemplateList();
+      setStatus("tpl-status", "已加载 " + doc.count + " 个参数化模板（" + (doc.title || "part_templates") + "）", false);
+      if (P.tpl.selected) await loadTemplateDetail(P.tpl.selected);
+    } catch (err) {
+      P.tpl.doc = null;
+      wipe($("tpl-list"));
+      $("tpl-list").appendChild(banner("fail", "模板列表加载失败", [err.message + (err.code ? " (" + err.code + ")" : "")]));
+      setStatus("tpl-status", "加载失败：" + err.message, true);
+    }
+  }
+
+  async function loadTemplateDetail(id) {
+    P.tpl.selected = id;
+    var buttons = document.querySelectorAll("#tpl-list .tpl-item");
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].classList.toggle("active", buttons[i].getAttribute("data-tpl-id") === id);
+    }
+    setStatus("tpl-status", "加载模板详情 " + id + " …", false);
+    try {
+      var d = await callJson("/api/v2/templates/" + encodeURIComponent(id));
+      P.tpl.detail = d;
+      renderTemplateDetail(d);
+      var ad = d.analytic_default || {};
+      setStatus("tpl-status", "模板 " + id + " 默认参数已解析试算：bbox " + fmtVec(ad.bbox_size_mm) + " mm · volume " + fmtNum(ad.volume_mm3) + " mm³（纯数学预览，不含建模）", false);
+    } catch (err) {
+      setStatus("tpl-status", "模板详情加载失败：" + err.message + (err.code ? " (" + err.code + ")" : ""), true);
+    }
+  }
+
+  function renderTemplateDetail(d) {
+    var host = $("tpl-detail");
+    wipe(host);
+    var t = d.template || {};
+    host.appendChild(banner("info", "模板 " + (t.name || "") + "（" + (t.id || "") + "）", [
+      t.description || t.summary || "",
+      "解析预览为纯数学值、不含建模（analytic_default 仅用于默认参数核对）；真实建模校验走 build_template，越界或跨参数冲突会返回结构化错误、不静默修数。",
+    ]));
+    host.appendChild(kpiStrip([
+      ["template_id", t.id || "—", t.name_en || "", ""],
+      ["process_tags", (t.process_tags || []).join(", ") || "—", "适用工艺", ""],
+      ["expected_solid_count", String(d.expected_solid_count), "期望实体数", ""],
+      ["analytic volume mm³", fmtNum((d.analytic_default || {}).volume_mm3), "纯数学解析预览", ""],
+    ]));
+    host.appendChild(mk("div", "tpl-section-title", "参数 schema（" + ((t.parameters || []).length) + " 项）"));
+    var prow = (t.parameters || []).map(function (p) {
+      return [p.name, p.label || "—", p.type || "—", p.unit || "—", fmtNum(p.default), fmtNum(p.min), fmtNum(p.max), p.description || ""];
+    });
+    host.appendChild(table([
+      { label: "参数名" }, { label: "标签" }, { label: "类型" }, { label: "单位" },
+      { label: "默认", num: true }, { label: "min", num: true }, { label: "max", num: true }, { label: "说明" },
+    ], prow));
+    host.appendChild(mk("div", "tpl-section-title", "跨参数约束（" + ((t.constraints || []).length) + " 条）"));
+    if ((t.constraints || []).length) {
+      var crow = t.constraints.map(function (c) { return [c.id || "—", c.expr || "—", c.message || ""]; });
+      host.appendChild(table([{ label: "constraint_id" }, { label: "表达式" }, { label: "原因" }], crow));
+    } else {
+      host.appendChild(mk("div", "muted small", "无跨参数约束。"));
+    }
+    host.appendChild(mk("div", "tpl-section-title", "默认参数 default_params（GET /api/v2/templates/" + (t.id || "") + "）"));
+    var dp = [];
+    var defs = d.default_params || {};
+    Object.keys(defs).forEach(function (k) { dp.push([k, fmtNum(defs[k])]); });
+    host.appendChild(kvGrid(dp));
+    host.appendChild(mk("div", "tpl-section-title", "一键校验 / 试算提示"));
+    var ad = d.analytic_default || {};
+    host.appendChild(banner("warn", "校验 / 试算提示（默认参数解析核对，不是真机建模）", [
+      "bbox " + fmtVec(ad.bbox_size_mm) + " mm · volume " + fmtNum(ad.volume_mm3) + " mm³ · solid_count " + fmtNum(ad.solid_count),
+      d.note || "",
+    ]));
+    var recheck = mk("button", "tool", "重新校验 / 试算默认参数");
+    recheck.type = "button";
+    recheck.addEventListener("click", function () { loadTemplateDetail(t.id); });
+    host.appendChild(recheck);
+    host.appendChild(mk("div", "tpl-section-title", "工程说明"));
+    var ul = mk("ul", "tpl-notes");
+    (t.engineering_notes || []).forEach(function (n) { ul.appendChild(mk("li", null, n)); });
+    host.appendChild(ul);
+  }
+
+  async function loadKb(cat) {
+    P.tpl.kbCat = cat || "";
+    var buttons = document.querySelectorAll("#kb-filters .kb-filter");
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].classList.toggle("active", buttons[i].getAttribute("data-kb-cat") === P.tpl.kbCat);
+    }
+    var url = "/api/v2/knowledge-base/rules" + (P.tpl.kbCat ? "?category=" + encodeURIComponent(P.tpl.kbCat) : "");
+    setStatus("kb-status", "加载工程规则知识库" + (P.tpl.kbCat ? "（category=" + P.tpl.kbCat + "）" : "（全部）") + " …", false);
+    try {
+      var doc = await callJson(url);
+      P.tpl.kb = doc;
+      renderKb(doc);
+      setStatus("kb-status", "已加载 " + doc.count + " 条规则（全库 " + doc.total_rules + " 条，可机检 " + doc.checkable_count + " 条）" + (P.tpl.kbCat ? " · 过滤 category=" + P.tpl.kbCat : ""), false);
+    } catch (err) {
+      setStatus("kb-status", "知识库加载失败：" + err.message + (err.code ? " (" + err.code + ")" : ""), true);
+    }
+  }
+
+  function renderKb(doc) {
+    var host = $("kb-result");
+    wipe(host);
+    $("kb-summary").textContent = "当前 " + doc.count + " 条 / 全库 " + doc.total_rules + " 条 · 可机检 " + doc.checkable_count + " 条";
+    $("kb-disclaimer").textContent = "⚠ " + (doc.disclaimer || "") + " " + (doc.note || "");
+    var rows = (doc.rules || []).map(function (r) {
+      var sevCls = r.severity === "critical" ? "fail" : (r.severity === "warn" ? "warn" : "info");
+      var sev = mk("span", "badge " + sevCls, r.severity || "—");
+      return [r.rule_id, sev, r.category || "—", r.title || "—", r.condition_summary || "—", r.recommended_range || "—", r.checkable ? "可机检" : "参考"];
+    });
+    host.appendChild(table([
+      { label: "rule_id" }, { label: "severity" }, { label: "category" }, { label: "标题" },
+      { label: "触发条件" }, { label: "推荐范围" }, { label: "机检" },
+    ], rows));
+  }
+
+  // ================================================================== ⑨ ESTIMATE & COMPARE (B5/B6)
+  function renderCostResult(res) {
+    var host = $("cost-result");
+    wipe(host);
+    host.appendChild(banner("warn", "公开经验参考估算 · 非实时商业报价", [
+      res.disclaimer || "",
+      "is_estimate=" + String(!!res.is_estimate) + " · is_price_quote=" + String(!!res.is_price_quote) + " · basis=" + (res.basis || "—") + " · currency=" + (res.currency || "—"),
+      (res.process_label || res.process || "") + " · material " + (res.material_id || "—") + " · quantity " + fmtNum(res.quantity),
+    ]));
+    var uc = res.unit_cost || {};
+    var tc = res.total_cost || {};
+    host.appendChild(kpiStrip([
+      ["单件参考 mid (CNY)", fmtNum(uc.mid), "min " + fmtNum(uc.min) + " – max " + fmtNum(uc.max), ""],
+      ["总价参考 mid (CNY)", fmtNum(tc.mid), "min " + fmtNum(tc.min) + " – max " + fmtNum(tc.max), ""],
+      ["工艺 process", res.process_label || res.process || "—", "quantity " + fmtNum(res.quantity), ""],
+      ["非实时商业报价", "is_price_quote=false", "公开经验参考估算", "warnv"],
+    ]));
+    var bd = res.breakdown || {};
+    var pu = bd.per_unit || {};
+    host.appendChild(mk("div", "tpl-section-title", "分项 breakdown.per_unit（CNY）"));
+    var puRows = [];
+    Object.keys(pu).forEach(function (k) {
+      var v = pu[k] || {};
+      puRows.push([k, fmtNum(v.min), fmtNum(v.mid), fmtNum(v.max)]);
+    });
+    host.appendChild(table([{ label: "分项" }, { label: "min", num: true }, { label: "mid", num: true }, { label: "max", num: true }], puRows));
+    var ot = bd.one_time || {};
+    if (Object.keys(ot).length) {
+      host.appendChild(mk("div", "tpl-section-title", "一次性费用 breakdown.one_time（CNY）"));
+      var otRows = [];
+      Object.keys(ot).forEach(function (k) {
+        var v = ot[k] || {};
+        otRows.push([k, fmtNum(v.min), fmtNum(v.mid), fmtNum(v.max)]);
+      });
+      host.appendChild(table([{ label: "一次性分项" }, { label: "min", num: true }, { label: "mid", num: true }, { label: "max", num: true }], otRows));
+    }
+    var inter = bd.intermediate || {};
+    if (Object.keys(inter).length) {
+      host.appendChild(mk("div", "tpl-section-title", "中间量 breakdown.intermediate"));
+      var ikv = [];
+      Object.keys(inter).forEach(function (k) {
+        var v = inter[k] || {};
+        ikv.push(["intermediate." + k, "min " + fmtNum(v.min) + " / mid " + fmtNum(v.mid) + " / max " + fmtNum(v.max)]);
+      });
+      host.appendChild(kvGrid(ikv));
+    }
+    host.appendChild(mk("div", "tpl-section-title", "假设 assumptions"));
+    var ul = mk("ul", "tpl-notes");
+    (res.assumptions || []).forEach(function (a) { ul.appendChild(mk("li", null, a)); });
+    host.appendChild(ul);
+    host.appendChild(mk("div", "tpl-section-title", "不确定性 uncertainty / 来源 source_note"));
+    host.appendChild(kvGrid([["uncertainty", res.uncertainty || "—"], ["source_note", res.source_note || "—"], ["formula", bd.formula || "—"]]));
+  }
+
+  async function onCostRun() {
+    if (P.est.busy) return;
+    var body = {
+      process: $("cost-process").value,
+      material_id: $("cost-material").value,
+      volume_mm3: numVal("cost-volume"),
+      surface_area_mm2: numVal("cost-surface"),
+      quantity: Math.max(1, Math.round(numVal("cost-qty") || 1)),
+    };
+    var bx = numVal("cost-bx");
+    var by = numVal("cost-by");
+    var bz = numVal("cost-bz");
+    if (bx !== null && by !== null && bz !== null) body.bbox_size_mm = [bx, by, bz];
+    if (body.process === "fdm_3d_print") {
+      body.infill_fraction = 0.2;
+      body.shell_thickness_mm = 1.2;
+    }
+    P.est.busy = true;
+    $("cost-run").disabled = true;
+    setStatus("cost-status", "估算中：POST /api/v2/engineering/cost-estimate …", false);
+    try {
+      var res = await callJson("/api/v2/engineering/cost-estimate", postEnts(body));
+      P.est.cost = res;
+      renderCostResult(res);
+      setStatus("cost-status", "完成：" + (res.process_label || res.process) + " · 单件 mid " + fmtNum((res.unit_cost || {}).mid) + " " + (res.currency || "CNY") + "（公开经验参考估算，非实时商业报价）", false);
+    } catch (err) {
+      setStatus("cost-status", "估算失败：" + err.message + (err.code ? " (" + err.code + ")" : ""), true);
+    } finally {
+      P.est.busy = false;
+      $("cost-run").disabled = false;
+    }
+  }
+
+  async function loadFeaStatus() {
+    var host = $("fea-status");
+    if (!host) return;
+    try {
+      var st = await callJson("/api/v2/engineering/fea-status");
+      P.est.fea = st;
+      wipe(host);
+      var avail = !!st.available;
+      host.appendChild(banner(avail ? "info" : "warn", "FEA 求解器探测：available=" + String(avail) + " · fea_executed=" + String(!!st.fea_executed) + " · reasons: " + ((st.reasons || []).join(", ") || "(none)"), [
+        "诚实口径：本系统只探测求解器可执行文件是否存在，尚未接入 3D 网格划分/求解管线，绝不冒充已执行有限元分析。",
+        st.execution_note || "",
+        st.disclaimer || "",
+      ]));
+      var chips = mk("div", "reason-chips");
+      (st.reasons || []).forEach(function (r) { chips.appendChild(mk("span", "reason-chip", r)); });
+      host.appendChild(chips);
+    } catch (err) {
+      wipe(host);
+      host.appendChild(banner("fail", "FEA 探测失败", [err.message + (err.code ? " (" + err.code + ")" : "")]));
+    }
+  }
+
+  function renderStressResult(res) {
+    var host = $("stress-result");
+    wipe(host);
+    host.appendChild(banner("warn", "一阶梁理论解析参考 · 未执行 3D 有限元网格求解", [
+      res.disclaimer || "",
+      "status=" + (res.status || "—") + " · solver=" + (res.solver || "—") + " · is_estimate=" + String(!!res.is_estimate) + " · fea_executed=" + String(!!res.fea_executed) + " · fea_solver_available=" + String(!!res.fea_solver_available),
+    ]));
+    var r = res.results || {};
+    var sfCls = (r.safety_factor !== null && r.safety_factor !== undefined && r.safety_factor < 1) ? "bad" : "good";
+    host.appendChild(kpiStrip([
+      ["最大应力 MPa", fmtNum(r.max_stress_mpa), r.stress_type || "", ""],
+      [r.deflection_label || "最大挠度 mm", fmtNum(r.max_deflection_mm), "mm", ""],
+      ["安全系数 safety_factor", fmtNum(r.safety_factor), "对比强度参考值", sfCls],
+      ["assessment", res.assessment || "—", res.load_case_type || "", ""],
+    ]));
+    var mr = res.material_reference || {};
+    host.appendChild(kvGrid([
+      ["status / solver", (res.status || "—") + " / " + (res.solver || "—")],
+      ["max_bending_moment_nmm", fmtNum(r.max_bending_moment_nmm)],
+      ["stress_type", r.stress_type || "—"],
+      ["axial_direction", r.axial_direction || "—"],
+      ["material", (mr.name || "—") + " · E=" + fmtNum(mr.youngs_modulus_mpa) + " MPa · 强度参考=" + fmtNum(mr.strength_mpa) + " MPa"],
+    ]));
+    if ((res.warnings || []).length) {
+      var wb = mk("div", "banner warn");
+      wb.appendChild(mk("div", "banner-title", "警告 warnings"));
+      res.warnings.forEach(function (w) { wb.appendChild(mk("div", null, "· " + w)); });
+      host.appendChild(wb);
+    }
+    host.appendChild(mk("div", "tpl-section-title", "假设 assumptions"));
+    var ul = mk("ul", "tpl-notes");
+    (res.assumptions || []).forEach(function (a) { ul.appendChild(mk("li", null, a)); });
+    host.appendChild(ul);
+    host.appendChild(mk("div", "tpl-section-title", "不确定性 / 结论"));
+    host.appendChild(kvGrid([["uncertainty", res.uncertainty || "—"], ["message", res.message || "—"]]));
+  }
+
+  async function onStressRun() {
+    if (P.est.busy) return;
+    var body = {
+      load_case: {
+        type: $("stress-type").value,
+        load_n: numVal("stress-load"),
+        length_mm: numVal("stress-length"),
+        section: { type: "rectangle", b_mm: numVal("stress-b"), h_mm: numVal("stress-h") },
+        material_id: $("stress-material").value,
+      },
+    };
+    P.est.busy = true;
+    $("stress-run").disabled = true;
+    setStatus("stress-status", "计算中：POST /api/v2/engineering/analytical-stress（一阶解析公式，非 3D FEA）…", false);
+    try {
+      var res = await callJson("/api/v2/engineering/analytical-stress", postEnts(body));
+      P.est.stress = res;
+      renderStressResult(res);
+      var r = res.results || {};
+      setStatus("stress-status", "完成：" + (res.load_case_type || "") + " 名义最大应力 " + fmtNum(r.max_stress_mpa) + " MPa · 安全系数 " + fmtNum(r.safety_factor) + "（analytical_estimate，未执行 3D 有限元网格求解）", false);
+    } catch (err) {
+      setStatus("stress-status", "计算失败：" + err.message + (err.code ? " (" + err.code + ")" : ""), true);
+    } finally {
+      P.est.busy = false;
+      $("stress-run").disabled = false;
+    }
+  }
+
+  function renderMatrixResult(d) {
+    var host = $("mx-result");
+    wipe(host);
+    var proc = d.process || {};
+    host.appendChild(banner("info", "多方案对比矩阵 · " + (d.family_title || d.family) + "（" + d.family + "）· goal=" + (d.goal || "—"), [
+      "材料 " + (d.material_id || "—") + " · 工艺 " + (proc.resolved || "—") + "（" + (proc.label || "—") + "） · 统一数量 quantity=" + fmtNum(d.quantity) + " · goal_label=" + (d.goal_label || "—"),
+      (d.disclaimers || {}).general || "",
+    ]));
+    var variants = d.variants || [];
+    var paretoFront = variants.filter(function (v) { return (v.pareto || {}).is_pareto_optimal; }).map(function (v) { return v.variant_id; });
+    var cov0 = (variants[0] || {}).coverage_ratio || {};
+    host.appendChild(kpiStrip([
+      ["方案数", String(d.variant_count || variants.length), "真实 build123d 建模", ""],
+      ["覆盖率 coverage_ratio", cov0.fraction || "—", "权重 " + fmtNum(cov0.available_weight) + "/" + fmtNum(cov0.total_weight) + " = " + fmtNum(cov0.ratio), ""],
+      ["帕累托前沿", paretoFront.join(", ") || "—", "is_pareto_optimal=true", ""],
+      ["common_score", "见下表", "公平对比：只按共同可用指标", "warnv"],
+    ]));
+    var rows = variants.map(function (v) {
+      var p = v.pareto || {};
+      var pBadge = mk("span", "badge " + (p.is_pareto_optimal ? "pass" : "mut"), p.is_pareto_optimal ? "帕累托前沿" : "被支配");
+      var dom = (p.dominated_by || []).join(", ");
+      var m = v.metrics || {};
+      var dl = v.delta_vs_baseline || {};
+      return [
+        v.variant_id + " · " + (v.label || ""),
+        fmtNum(v.total_score),
+        fmtNum(v.common_score),
+        (v.coverage_ratio || {}).fraction || "—",
+        pBadge,
+        dom || "—",
+        fmtNum(m.mass_g),
+        fmtNum(m.cost_mid_cny),
+        fmtNum(m.total_cost_mid_cny),
+        dl.is_baseline ? "基线" : (dl.mass_delta_pct === null || dl.mass_delta_pct === undefined ? "—" : fmtNum(dl.mass_delta_pct) + "%"),
+        dl.is_baseline ? "基线" : (dl.cost_mid_delta_pct === null || dl.cost_mid_delta_pct === undefined ? "—" : fmtNum(dl.cost_mid_delta_pct) + "%"),
+      ];
+    });
+    host.appendChild(table([
+      { label: "方案 variant" }, { label: "total_score", num: true }, { label: "common_score", num: true }, { label: "覆盖率" },
+      { label: "帕累托" }, { label: "dominated_by" }, { label: "质量 g", num: true }, { label: "单件成本 mid CNY", num: true },
+      { label: "总价 mid CNY", num: true }, { label: "Δ质量", num: true }, { label: "Δ成本", num: true },
+    ], rows));
+    if (d.partial_coverage_warning && d.partial_coverage_warning.present) {
+      host.appendChild(banner("warn", "部分覆盖警告 partial_coverage_warning", [
+        d.partial_coverage_warning.message || "",
+        "共同可用指标 common_metric_keys: " + ((d.common_metric_keys || []).join(", ") || "—"),
+      ]));
+    }
+    host.appendChild(banner("warn", "诚实声明 honesty_note（带筋低分 ≠ 带筋更差）", [d.honesty_note || ""]));
+    var notes = d.honesty_notes || [];
+    if (notes.length) {
+      var ul = mk("ul", "tpl-notes");
+      notes.forEach(function (n) { ul.appendChild(mk("li", null, n)); });
+      host.appendChild(ul);
+    }
+    var dis = d.disclaimers || {};
+    host.appendChild(mk("div", "tpl-section-title", "声明 disclaimers"));
+    host.appendChild(kvGrid([
+      ["cost", dis.cost || "—"],
+      ["stress", dis.stress || "—"],
+      ["coverage", "unavailable 项从分母排除、绝不按 0 分计；每方案覆盖率如 7/13 见上表。"],
+    ]));
+  }
+
+  async function onMatrixRun(preset) {
+    if (P.est.busy) return;
+    var body = { family: preset.family, goal: preset.goal, quantity: preset.qty };
+    P.est.busy = true;
+    var btns = document.querySelectorAll("#matrix-card .mx-preset");
+    for (var i = 0; i < btns.length; i++) btns[i].disabled = true;
+    setStatus("mx-status", "计算中：POST /api/v2/variants/compare-matrix（" + body.family + " · " + body.goal + " · q=" + body.quantity + "，真实 build123d 沙箱建模约数秒）…", false);
+    try {
+      var d = await callJson("/api/v2/variants/compare-matrix", postEnts(body));
+      P.est.matrix = d;
+      renderMatrixResult(d);
+      var front = (d.variants || []).filter(function (v) { return (v.pareto || {}).is_pareto_optimal; }).map(function (v) { return v.variant_id; });
+      setStatus("mx-status", "完成：" + d.family + " · goal=" + d.goal + " · quantity=" + d.quantity + " · 帕累托前沿 [" + front.join(", ") + "] · honesty_note 已展示", false);
+    } catch (err) {
+      setStatus("mx-status", "对比失败：" + err.message + (err.code ? " (" + err.code + ")" : ""), true);
+    } finally {
+      P.est.busy = false;
+      for (var j = 0; j < btns.length; j++) btns[j].disabled = false;
+    }
+  }
+
+  // ================================================================== ⑩ TOLERANCE & FITS (B7)
+  async function loadIsoFits(fit, diameterText) {
+    var url = "/api/v2/assembly/iso-fits";
+    var qs = [];
+    if (fit) qs.push("fit=" + encodeURIComponent(fit));
+    if (diameterText !== null && diameterText !== undefined && String(diameterText).trim() !== "") {
+      var dv = Number(diameterText);
+      if (!isFinite(dv)) {
+        setStatus("fit-status", "直径必须是数字", true);
+        return;
+      }
+      qs.push("diameter_mm=" + encodeURIComponent(String(dv)));
+    }
+    if (qs.length) url += "?" + qs.join("&");
+    setStatus("fit-status", "查询中：GET " + url + " …", false);
+    try {
+      var doc = await callJson(url);
+      P.tol.fits = doc;
+      renderIsoFits(doc);
+      setStatus("fit-status", "完成：返回 " + doc.count + " 条 ISO 286 配合记录（" + (doc.source_note || "ISO 286 公开常用参考值，离线整理未联网复核") + "）", false);
+    } catch (err) {
+      setStatus("fit-status", "查询失败：" + err.message + (err.code ? " (" + err.code + ")" : "") + "（诚实报错，不外推未收录直径）", true);
+      var host = $("fit-result");
+      wipe(host);
+      host.appendChild(banner("fail", "ISO 286 配合查询失败（诚实报错）", [
+        "错误码 " + (err.code || "—") + " · HTTP " + (err.status || "—"),
+        err.message,
+      ]));
+    }
+  }
+
+  function renderIsoFits(doc) {
+    var host = $("fit-result");
+    wipe(host);
+    $("fit-count").textContent = "当前 " + doc.count + " 条 · 可用配合 " + ((doc.fits_available || []).join(", ")) + " · 轴径段 " + ((doc.diameter_steps || []).map(function (s) { return s.label; }).join(" / "));
+    $("fit-source-note").textContent = "⚠ " + (doc.source_note || "ISO 286 公开常用参考值，离线整理未联网复核") + " — " + (doc.disclaimer || "");
+    var rows = (doc.fits || []).map(function (f) {
+      var ftCls = f.fit_type === "clearance" ? "info" : (f.fit_type === "transition" ? "warn" : "fail");
+      var hole = (f.hole_grade || "") + " · ES " + fmtNum(f.hole_es_um) + " / EI " + fmtNum(f.hole_ei_um) + " μm";
+      var shaft = (f.shaft_grade || "") + " · es " + fmtNum(f.shaft_es_um) + " / ei " + fmtNum(f.shaft_ei_um) + " μm";
+      return [f.fit, f.diameter_step, hole, shaft, fmtNum(f.clearance_min_um), fmtNum(f.clearance_max_um), fmtNum(f.clearance_min_mm) + " – " + fmtNum(f.clearance_max_mm) + " mm", mk("span", "badge " + ftCls, f.fit_type || "—"), f.source_note || ""];
+    });
+    host.appendChild(table([
+      { label: "配合 fit" }, { label: "直径段" }, { label: "孔 (H)" }, { label: "轴" },
+      { label: "最小间隙 μm", num: true }, { label: "最大间隙 μm", num: true }, { label: "间隙区间 mm" }, { label: "类型" }, { label: "source_note" },
+    ], rows));
+    if ((doc.warnings || []).length) {
+      var wb = mk("div", "banner warn");
+      wb.appendChild(mk("div", "banner-title", "警告 warnings"));
+      doc.warnings.forEach(function (w) { wb.appendChild(mk("div", null, typeof w === "string" ? w : JSON.stringify(w))); });
+      host.appendChild(wb);
+    }
+  }
+
+  function defaultTolRow(idx) {
+    return { name: "dim_" + (idx + 1), nominal_mm: 10, plus_tol_mm: 0.1, minus_tol_mm: 0.1, sign: 1, distribution: "normal", cpk: 1 };
+  }
+
+  function renderTolRows() {
+    var host = $("tol-rows");
+    if (!host) return;
+    wipe(host);
+    P.tol.rows.forEach(function (row, idx) {
+      var card = mk("div", "tol-row-card");
+      card.setAttribute("data-tol-row", String(idx));
+      var head = mk("div", "tol-row-head");
+      head.appendChild(mk("span", "tol-row-title", "尺寸 #" + (idx + 1)));
+      var rm = mk("button", "tool mini-btn", "删除");
+      rm.type = "button";
+      rm.setAttribute("data-remove-idx", String(idx));
+      if (P.tol.rows.length <= 1) rm.disabled = true;
+      rm.addEventListener("click", function () {
+        if (P.tol.rows.length <= 1) return;
+        P.tol.rows.splice(idx, 1);
+        renderTolRows();
+      });
+      head.appendChild(rm);
+      card.appendChild(head);
+      var grid = mk("div", "tol-row-grid");
+      grid.appendChild(fieldWrap("名称 name", textInput("name", row.name, "尺寸名")));
+      grid.appendChild(fieldWrap("公称 nominal_mm", numInput("nominal_mm", row.nominal_mm, "0.001")));
+      grid.appendChild(fieldWrap("上偏差 +mm", numInput("plus_tol_mm", row.plus_tol_mm, "0.0001")));
+      grid.appendChild(fieldWrap("下偏差 −mm", numInput("minus_tol_mm", row.minus_tol_mm, "0.0001")));
+      grid.appendChild(fieldWrap("方向 sign", makeSelect("sign", [["1", "+1（增环）"], ["-1", "−1（减环）"]])));
+      grid.appendChild(fieldWrap("分布 distribution", makeSelect("distribution", [["normal", "normal"], ["uniform", "uniform"], ["custom", "custom"]])));
+      grid.appendChild(fieldWrap("cpk", numInput("cpk", row.cpk, "0.1")));
+      card.appendChild(grid);
+      var sels = card.querySelectorAll("select[data-f]");
+      for (var s = 0; s < sels.length; s++) {
+        var f = sels[s].getAttribute("data-f");
+        sels[s].value = String(row[f] !== undefined && row[f] !== null ? row[f] : sels[s].value);
+      }
+      attachRowTracking(card, row, null);
+      host.appendChild(card);
+    });
+  }
+
+  async function onTolRun() {
+    if (P.tol.busy) return;
+    var dims = P.tol.rows.map(function (r, i) {
+      var d = {
+        name: String(r.name || "").trim() || ("dim_" + (i + 1)),
+        nominal_mm: Number(r.nominal_mm),
+        plus_tol_mm: Number(r.plus_tol_mm),
+        minus_tol_mm: Number(r.minus_tol_mm),
+        sign: Number(r.sign),
+        distribution: r.distribution || "normal",
+      };
+      if (d.distribution === "normal" || d.distribution === "custom") d.cpk = Number(r.cpk);
+      return d;
+    });
+    var body = { dimensions: dims, sigma_level: numVal("tol-sigma") === null ? 3.0 : numVal("tol-sigma") };
+    var tmin = numVal("tol-tmin");
+    var tmax = numVal("tol-tmax");
+    if (tmin !== null) body.target_min_mm = tmin;
+    if (tmax !== null) body.target_max_mm = tmax;
+    P.tol.busy = true;
+    $("tol-run").disabled = true;
+    setStatus("tol-status", "计算中：POST /api/v2/assembly/tolerance-stack …", false);
+    try {
+      var res = await callJson("/api/v2/assembly/tolerance-stack", postEnts(body));
+      P.tol.stack = res;
+      renderTolResult(res);
+      setStatus("tol-status", "完成：WC 区间 [" + fmtFine(res.wc_min_mm) + ", " + fmtFine(res.wc_max_mm) + "] mm · RSS 区间 [" + fmtFine(res.rss_min_mm) + ", " + fmtFine(res.rss_max_mm) + "] mm · WC " + (res.wc_pass === null ? "未判定" : (res.wc_pass ? "通过" : "失败")) + " · RSS " + (res.rss_pass === null ? "未判定" : (res.rss_pass ? "通过" : "失败")), false);
+    } catch (err) {
+      setStatus("tol-status", "计算失败：" + err.message + (err.code ? " (" + err.code + ")" : ""), true);
+    } finally {
+      P.tol.busy = false;
+      $("tol-run").disabled = false;
+    }
+  }
+
+  function renderTolResult(res) {
+    var host = $("tol-result");
+    wipe(host);
+    host.appendChild(banner("warn", "1D 公差尺寸链栈 · Worst-Case 极值法 + RSS 统计法", [
+      res.disclaimer || "",
+      "sigma_level=" + fmtNum(res.sigma_level) + " · dimension_count=" + fmtNum(res.dimension_count) + " · nominal_gap_mm=" + fmtFine(res.nominal_gap_mm) + " · eccentric_offset_mm=" + fmtFine(res.eccentric_offset_mm),
+    ]));
+    var wcPass = res.wc_pass;
+    var rssPass = res.rss_pass;
+    var wcCls = wcPass === null ? "warnv" : (wcPass ? "good" : "bad");
+    var rssCls = rssPass === null ? "warnv" : (rssPass ? "good" : "bad");
+    var tc = res.target_check || {};
+    host.appendChild(kpiStrip([
+      ["Worst-Case 区间 mm", "[" + fmtFine(res.wc_min_mm) + ", " + fmtFine(res.wc_max_mm) + "]", "wc_tol_mm=" + fmtFine(res.wc_tol_mm), wcCls],
+      ["RSS 区间 mm", "[" + fmtFine(res.rss_min_mm) + ", " + fmtFine(res.rss_max_mm) + "]", "rss_tol_mm=" + fmtFine(res.rss_tol_mm), rssCls],
+      ["WC 判定 wc_pass", wcPass === null ? "未设目标" : (wcPass ? "通过" : "失败"), "Worst-Case 极值法", wcCls],
+      ["RSS 判定 rss_pass", rssPass === null ? "未设目标" : (rssPass ? "通过" : "失败"), "RSS 统计法", rssCls],
+      ["越界估算 ppm", fmtNum(res.estimated_out_of_spec_ppm), res.ppm_basis || "", "warnv"],
+    ]));
+    if (tc.requested) {
+      host.appendChild(banner(wcPass ? "info" : "fail", "目标判定 target_check：目标 [" + fmtFine(tc.target_min_mm) + ", " + fmtFine(tc.target_max_mm) + "] mm → WC " + (tc.wc_pass ? "通过" : "失败") + " / RSS " + (tc.rss_pass ? "通过" : "失败"), [
+        "wc_pass=" + String(tc.wc_pass) + " · rss_pass=" + String(tc.rss_pass) + " · wc_margin_mm=" + fmtFine(tc.wc_margin_mm) + " · rss_margin_mm=" + fmtFine(tc.rss_margin_mm),
+        "estimated_out_of_spec_ppm=" + fmtNum(tc.estimated_out_of_spec_ppm) + "（" + (tc.ppm_basis || res.ppm_basis || "基于独立正态假设的统计参考估算") + "，非合格率承诺）",
+        tc.ppm_method || "",
+      ]));
+    }
+    host.appendChild(mk("div", "tpl-section-title", "贡献度（WC 极值占比 / RSS 方差占比，合计 100%）"));
+    var contrib = mk("div", "contrib-list");
+    (res.dimensions || []).forEach(function (d) {
+      var row = mk("div", "contrib-row");
+      row.appendChild(mk("div", "contrib-name", d.name + " · sign " + fmtNum(d.sign) + " · " + d.distribution + " · σ=" + fmtFine(d.sigma_mm) + " mm"));
+      [["WC 贡献", "wc", d.wc_contribution_pct], ["RSS 贡献", "rss", d.rss_contribution_pct]].forEach(function (spec) {
+        var line = mk("div", "contrib-line");
+        line.appendChild(mk("span", "contrib-label", spec[0]));
+        var bar = mk("div", "contrib-bar");
+        var fill = mk("div", "contrib-fill " + spec[1]);
+        fill.style.width = Math.max(0, Math.min(100, Number(spec[2]) || 0)) + "%";
+        bar.appendChild(fill);
+        line.appendChild(bar);
+        line.appendChild(mk("span", "contrib-pct", fmtNum(spec[2]) + "%"));
+        row.appendChild(line);
+      });
+      contrib.appendChild(row);
+    });
+    host.appendChild(contrib);
+    host.appendChild(mk("div", "tpl-section-title", "尺寸明细"));
+    var rows = (res.dimensions || []).map(function (d) {
+      return [d.name, fmtNum(d.sign), fmtFine(d.nominal_mm), fmtFine(d.plus_tol_mm), fmtFine(d.minus_tol_mm), fmtFine(d.mid_mm), fmtFine(d.half_mm), fmtFine(d.sigma_mm), fmtNum(d.wc_contribution_pct) + "%", fmtNum(d.rss_contribution_pct) + "%"];
+    });
+    host.appendChild(table([
+      { label: "名称" }, { label: "sign", num: true }, { label: "nominal", num: true }, { label: "+", num: true }, { label: "−", num: true },
+      { label: "mid", num: true }, { label: "half", num: true }, { label: "σ", num: true }, { label: "WC %", num: true }, { label: "RSS %", num: true },
+    ], rows));
+    host.appendChild(mk("div", "tpl-section-title", "假设 assumptions"));
+    var ul = mk("ul", "tpl-notes");
+    (res.assumptions || []).forEach(function (a) { ul.appendChild(mk("li", null, a)); });
+    host.appendChild(ul);
+  }
+
+  // ================================================================== ⑪ RENDER / BLENDER & GLB (B4/B2)
+  function renderRenderStatus(st) {
+    var bl = (st && st.blender) || {};
+    var avail = !!bl.available;
+    var summary = $("render-status-summary");
+    if (summary) {
+      summary.textContent = avail ? "检测到 Blender 运行时（仅 dry-run，不执行渲染）" : "未安装 / 不可用";
+      summary.className = avail ? "render-badge-warn" : "render-badge-off";
+    }
+    var meta = $("render-status-meta");
+    if (meta) {
+      wipe(meta);
+      var items = [
+        ["available", String(avail)],
+        ["executable", String(bl.executable || "null")],
+        ["version", String(bl.version || "null")],
+        ["execution_enabled", String(!!(st && st.execution_enabled))],
+        ["execution_switch_enabled", String(!!(st && st.execution_switch_enabled))],
+        ["has_rendered_output", String(!!(st && st.has_rendered_output))],
+        ["minimum_supported_version", String(bl.minimum_supported_version || "—")],
+      ];
+      items.forEach(function (pair) {
+        var sp = mk("span", "bridge-meta-item");
+        sp.appendChild(mk("span", null, pair[0] + ": "));
+        sp.appendChild(mk("b", null, pair[1]));
+        meta.appendChild(sp);
+      });
+    }
+    var reasons = $("render-reasons");
+    if (reasons) {
+      wipe(reasons);
+      (bl.reasons || []).forEach(function (r) { reasons.appendChild(mk("span", "reason-chip", r)); });
+    }
+    var note = $("render-status-note");
+    if (note) note.textContent = ((bl.honesty_note || "") + " " + ((st && st.honesty_note) || "")).trim();
+    var title = $("render-honest-title");
+    if (title) {
+      title.textContent = avail
+        ? "检测到 Blender 运行时（仅 dry-run 计划与工程包 · 未在真机 Blender 运行，不产生渲染图 / 视频）"
+        : "⚠ 未安装 Blender（仅 dry-run 工程包导出）· 未在真机 Blender 运行，不产生渲染图 / 视频";
+    }
+    var execBtn = $("render-exec-btn");
+    if (execBtn) {
+      execBtn.disabled = true;
+      execBtn.setAttribute("aria-disabled", "true");
+    }
+  }
+
+  async function loadRenderStatus() {
+    if (!$("render-status-summary")) return;
+    $("render-status-summary").textContent = "探测中…";
+    $("render-status-summary").className = "render-badge-off";
+    try {
+      var st = await callJson("/api/v2/render/status");
+      P.rend.status = st;
+      renderRenderStatus(st);
+      var bl = st.blender || {};
+      setStatus("render-status-line", "本机探测完成：" + (bl.available ? "检测到 Blender（仅 dry-run）" : "未安装 Blender（available=false · reasons: " + ((bl.reasons || []).join(", ")) + "）") + " · execution_enabled=" + String(!!st.execution_enabled), false);
+    } catch (err) {
+      P.rend.status = null;
+      $("render-status-summary").textContent = "探测失败";
+      setStatus("render-status-line", "读取 Blender 状态失败：" + err.message, true);
+    }
+  }
+
+  function collectRenderPayload() {
+    var preset = $("render-preset").value;
+    var animKind = $("render-animation").value;
+    var body = {
+      preset: preset,
+      source_file: ($("render-source").value || "").trim() || "part.glb",
+      mode: $("render-mode").value || "preview",
+    };
+    if (preset === "turntable") {
+      body.frames = Math.max(2, Math.round(numVal("render-frames") || 48));
+      if (animKind === "turntable") body.animation = { type: "turntable", turns: 1.0 };
+      else if (animKind === "camera_orbit") body.animation = { type: "camera_orbit", target: [0, 0, 0], radius: 0.2, elevation_deg: 25 };
+    }
+    return body;
+  }
+
+  function renderRenderPlan(res) {
+    var host = $("render-result");
+    wipe(host);
+    var sc = res.scene || {};
+    var rd = sc.render || {};
+    host.appendChild(banner("warn", "dry-run 渲染计划（未在真机 Blender 运行 · dry_run=true · executed=false · has_rendered_output=false）", [
+      res.honesty_note || "",
+      "mode=" + (res.mode || "—") + " · scene_id=" + (sc.scene_id || "—") + " · script_sha256=" + (res.script_sha256 || "—"),
+    ]));
+    host.appendChild(kpiStrip([
+      ["scene_id", sc.scene_id || "—", "preset 场景", ""],
+      ["engine", rd.engine || "—", "output " + (rd.output_format || "—"), ""],
+      ["frames", fmtNum(rd.frame_start) + " – " + fmtNum(rd.frame_end), "fps " + fmtNum(rd.fps) + " · " + fmtNum(rd.resolution_x) + "×" + fmtNum(rd.resolution_y), ""],
+      ["动画轨道", String((res.animation_tracks || []).length), "keyframes 采样", ""],
+      ["executed", String(!!res.executed), "未在真机 Blender 运行", res.executed ? "bad" : "warnv"],
+    ]));
+    var assets = sc.assets || [];
+    host.appendChild(kvGrid([
+      ["资产 assets", assets.length ? assets.map(function (a) { return a.asset_id + " · " + (a.source_file || "—") + " · " + (a.material || "—"); }).join(" ; ") : "(无资产)"],
+      ["相机 camera", (sc.camera || {}).id || "—"],
+      ["灯光 lights", String((sc.lights || []).length) + " 盏"],
+      ["samples", fmtNum(rd.samples)],
+    ]));
+    var ss = res.sampling_summary || [];
+    host.appendChild(mk("div", "tpl-section-title", "关键帧采样摘要 sampling_summary（纯数学采样）"));
+    if (ss.length) {
+      var srows = ss.map(function (t) {
+        var frames = (t.samples || []).map(function (s) { return fmtNum(s.frame); }).join(", ");
+        var first = (t.samples || [])[0] || {};
+        return [t.track_id, t.target_id, fmtNum(t.keyframe_count), fmtNum(t.frame_start) + " – " + fmtNum(t.frame_end), frames, fmtVec(first.rotation_deg)];
+      });
+      host.appendChild(table([{ label: "track_id" }, { label: "target_id" }, { label: "keyframes", num: true }, { label: "帧范围" }, { label: "采样帧" }, { label: "首采样 rotation_deg" }], srows));
+    } else {
+      host.appendChild(mk("div", "muted small", "无动画轨道（静帧计划）。"));
+    }
+    host.appendChild(mk("div", "tpl-section-title", "bpy 脚本草案预览（未在真机 Blender 运行 · 需本机 Blender 4.2+ 真机执行）"));
+    var pre = mk("pre", "code-preview", res.script || "");
+    pre.id = "render-script-preview";
+    host.appendChild(pre);
+    host.appendChild(mk("div", "muted small", "真机执行方式：blender --background --python render_scene.py（本面板不运行 Blender、不产生任何渲染图 / 视频）。"));
+  }
+
+  async function onRenderPlan() {
+    if (P.rend.busy) return;
+    var body = collectRenderPayload();
+    P.rend.busy = true;
+    $("render-plan-btn").disabled = true;
+    $("render-bundle-btn").disabled = true;
+    setStatus("render-status-line", "生成 dry-run 渲染计划中（POST /api/v2/render/plan，未执行 Blender）…", false);
+    try {
+      var res = await callJson("/api/v2/render/plan", postEnts(body));
+      P.rend.plan = res;
+      P.rend.planBody = body;
+      renderRenderPlan(res);
+      $("render-bundle-btn").disabled = false;
+      setStatus("render-status-line", "完成：dry-run 计划（scene_id=" + ((res.scene || {}).scene_id || "—") + " · executed=false · dry_run=true · 未在真机 Blender 运行）", false);
+    } catch (err) {
+      setStatus("render-status-line", "计划生成失败：" + err.message + (err.code ? " (" + err.code + ")" : ""), true);
+    } finally {
+      P.rend.busy = false;
+      $("render-plan-btn").disabled = false;
+    }
+  }
+
+  async function onRenderBundle() {
+    if (P.rend.busy) return;
+    var body = P.rend.planBody || collectRenderPayload();
+    P.rend.busy = true;
+    $("render-bundle-btn").disabled = true;
+    setStatus("render-status-line", "打包 Blender 工程包中（POST /api/v2/render/export-bundle，dry-run，未执行 Blender）…", false);
+    try {
+      var res = await fetch("/api/v2/render/export-bundle", postEnts(body));
+      if (!res.ok) {
+        var j = await res.json().catch(function () { return null; });
+        var em = (j && j.error && j.error.message) || ("HTTP " + res.status);
+        var ec = (j && j.error && j.error.code) || "";
+        var err = new Error(em);
+        err.code = ec;
+        err.status = res.status;
+        throw err;
+      }
+      var blob = await res.blob();
+      var cd = res.headers.get("Content-Disposition") || "";
+      var m = /filename="([^"]+)"/.exec(cd);
+      var fname = m ? m[1] : "ais_render_bundle.zip";
+      var entries = (res.headers.get("X-AIS-Render-Bundle-Entries") || "").split(",").filter(function (x) { return !!x; });
+      downloadBlob(blob, fname);
+      var host = $("render-notice");
+      wipe(host);
+      host.appendChild(banner("info", "已导出 Blender 工程包（dry-run）：" + fname, [
+        "大小 " + blob.size + " bytes · 条目：" + entries.join(", "),
+        "X-AIS-Render-Executed: " + (res.headers.get("X-AIS-Render-Executed") || "false") + " · X-AIS-Render-Has-Output: " + (res.headers.get("X-AIS-Render-Has-Output") || "false") + " · SHA-256: " + (res.headers.get("X-AIS-Render-Bundle-Sha256") || "—"),
+        "包内仅有 scene_manifest.json / render_scene.py / README_BLENDER.txt（dry-run 草案），不含任何渲染图 / 视频，也不含本机绝对路径或密钥。",
+      ]));
+      setStatus("render-status-line", "已导出 dry-run 工程包：" + fname + "（" + blob.size + " bytes · " + entries.length + " 个文件：" + entries.join(", ") + " · executed=false）", false);
+    } catch (err2) {
+      setStatus("render-status-line", "导出失败：" + err2.message + (err2.code ? " (" + err2.code + ")" : ""), true);
+    } finally {
+      P.rend.busy = false;
+      $("render-bundle-btn").disabled = !P.rend.plan;
+    }
+  }
+
+  async function onGlbRun() {
+    if (P.rend.busy) return;
+    var source = $("glb-source").value;
+    var body = {
+      material: $("glb-material").value,
+      unit_scale: Number($("glb-unit").value),
+    };
+    if (source === "fixture") {
+      body.fixture = $("glb-fixture").value;
+    } else {
+      var key = $("glb-project").value;
+      if (!key || key.indexOf("::") < 0) {
+        setStatus("glb-status", "请选择已存项目版本（含 STEP/STL）", true);
+        return;
+      }
+      var pp = key.split("::");
+      body.project_id = pp[0];
+      body.version = parseInt(pp[1], 10);
+    }
+    P.rend.busy = true;
+    $("glb-run").disabled = true;
+    setStatus("glb-status", "导出 GLB 中（POST /api/v2/export/glb，真实 STEP/STL → glTF 2.0 Binary）…", false);
+    try {
+      var res = await fetch("/api/v2/export/glb", postEnts(body));
+      if (!res.ok) {
+        var j = await res.json().catch(function () { return null; });
+        var em = (j && j.error && j.error.message) || ("HTTP " + res.status);
+        var ec = (j && j.error && j.error.code) || "";
+        var err = new Error(em);
+        err.code = ec;
+        err.status = res.status;
+        throw err;
+      }
+      var blob = await res.blob();
+      var cd = res.headers.get("Content-Disposition") || "";
+      var m = /filename="([^"]+)"/.exec(cd);
+      var fname = m ? m[1] : "part.glb";
+      downloadBlob(blob, fname);
+      var meta = [
+        ["bytes", res.headers.get("X-AIS-GLB-Bytes") || String(blob.size)],
+        ["sha256", res.headers.get("X-AIS-GLB-Sha256") || "—"],
+        ["vertices", res.headers.get("X-AIS-GLB-Vertices") || "—"],
+        ["triangles", res.headers.get("X-AIS-GLB-Triangles") || "—"],
+        ["material", res.headers.get("X-AIS-GLB-Material") || "—"],
+        ["bbox_mm", res.headers.get("X-AIS-GLB-Bbox-Mm") || "—"],
+      ];
+      var host = $("glb-result");
+      wipe(host);
+      host.appendChild(banner("info", "已导出 GLB：" + fname, ["glTF 2.0 Binary · 真实几何导出（POST /api/v2/export/glb）"]));
+      host.appendChild(kvGrid(meta));
+      setStatus("glb-status", "已导出 GLB：" + fname + "（" + blob.size + " bytes · " + (res.headers.get("X-AIS-GLB-Triangles") || "—") + " 三角面）", false);
+    } catch (err2) {
+      setStatus("glb-status", "导出失败：" + err2.message + (err2.code ? " (" + err2.code + ")" : ""), true);
+    } finally {
+      P.rend.busy = false;
+      $("glb-run").disabled = false;
+    }
+  }
+
+  async function loadB8Data() {
+    fillMaterialSelect($("cost-material"), null, "aluminum_6061_t6");
+    fillMaterialSelect($("stress-material"), null, "aluminum_6061_t6");
+    projectVersionOptions($("glb-project"), { allowEmpty: "— 选择已存项目版本 —" });
+    if (!P.tol.rows.length) {
+      P.tol.rows.push({ name: "bushing_bore_d", nominal_mm: 12.0, plus_tol_mm: 0.018, minus_tol_mm: 0, sign: 1, distribution: "normal", cpk: 1 });
+      P.tol.rows.push({ name: "shaft_journal_d1", nominal_mm: 12.0, plus_tol_mm: 0, minus_tol_mm: 0.011, sign: -1, distribution: "normal", cpk: 1 });
+    }
+    renderTolRows();
+    await Promise.all([loadTemplates(false), loadKb(""), loadFeaStatus(), loadRenderStatus(), loadIsoFits("", null)]);
+  }
+
+  function bindB8Controls() {
+    $("tpl-refresh").addEventListener("click", function () { loadTemplates(true); });
+    var kbf = document.querySelectorAll("#kb-filters .kb-filter");
+    for (var i = 0; i < kbf.length; i++) {
+      (function (btn) {
+        btn.addEventListener("click", function () { loadKb(btn.getAttribute("data-kb-cat")); });
+      })(kbf[i]);
+    }
+    $("cost-run").addEventListener("click", onCostRun);
+    $("stress-run").addEventListener("click", onStressRun);
+    var mxb = document.querySelectorAll("#matrix-card .mx-preset");
+    for (var m = 0; m < mxb.length; m++) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          onMatrixRun({
+            family: btn.getAttribute("data-family"),
+            goal: btn.getAttribute("data-goal"),
+            qty: parseInt(btn.getAttribute("data-qty"), 10) || 1,
+          });
+        });
+      })(mxb[m]);
+    }
+    $("fit-run").addEventListener("click", function () { loadIsoFits($("fit-select").value, $("fit-diameter").value); });
+    $("fit-all").addEventListener("click", function () {
+      $("fit-select").value = "";
+      loadIsoFits("", null);
+    });
+    $("tol-add-row").addEventListener("click", function () {
+      P.tol.rows.push(defaultTolRow(P.tol.rows.length));
+      renderTolRows();
+    });
+    $("tol-run").addEventListener("click", onTolRun);
+    $("render-refresh").addEventListener("click", loadRenderStatus);
+    $("render-plan-btn").addEventListener("click", onRenderPlan);
+    $("render-bundle-btn").addEventListener("click", onRenderBundle);
+    $("render-exec-btn").addEventListener("click", function () {
+      setStatus("render-status-line", "执行渲染永久禁用：本机未安装 Blender，执行接口默认 403 RENDER_DISABLED / 无 Blender 503 BLENDER_UNAVAILABLE；绝不伪造渲染结果。", true);
+    });
+    $("glb-source").addEventListener("change", function () {
+      var isFixture = $("glb-source").value === "fixture";
+      $("glb-fixture-field").classList.toggle("hidden", !isFixture);
+      $("glb-project-field").classList.toggle("hidden", isFixture);
+    });
+    $("glb-run").addEventListener("click", onGlbRun);
+  }
+
   // ================================================================== bind & init
   function bindControls() {
     $("adv-run").addEventListener("click", onAdvisorRun);
@@ -1974,6 +2882,8 @@
     bindTabs();
     bindControls();
     await loadSharedData();
+    bindB8Controls();
+    await loadB8Data();
     window.__AIS_PANELS_READY__ = true;
   }
 

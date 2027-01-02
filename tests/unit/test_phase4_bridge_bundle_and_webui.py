@@ -353,7 +353,8 @@ def test_export_bundle_error_contracts_and_execute_still_disabled(bridge_env):
 # --------------------------------------------------------------------------- #
 def test_index_html_has_seventh_bridge_tab_honest_banner_and_keeps_six_tabs():
     html = INDEX.read_text(encoding="utf-8")
-    assert html.count('class="tab-btn') == 7
+    # 选项 B 第八棒新增 ⑧–⑪ 四个 tab（共 11 个）；原 7 个 tab 逐项保留不回归
+    assert html.count('class="tab-btn') == 11
     for tab in ("workbench", "advisor", "compare", "interference", "drawing-svg", "bom", "bridge"):
         assert f'data-tab="{tab}"' in html, f"missing tab button: {tab}"
         assert f'data-tab-page="{tab}"' in html, f"missing tab page: {tab}"
