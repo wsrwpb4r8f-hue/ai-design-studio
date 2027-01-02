@@ -94,11 +94,102 @@
         <button id="btn-reset-view" class="tool" type="button" data-i18n>重置视角</button>
         <span id="viewer-backend" class="pill subtle">渲染器 …</span>
       </div>
-      <div class="viewport-wrap">
-        <canvas id="viewport"></canvas>
-        <div id="viewport-empty" class="viewport-empty">选择项目并生成，或点击左侧版本查看 3D 预览</div>
-        <div id="viewport-stats" class="viewport-stats"></div>
-        <div class="viewport-hint" data-i18n>左键拖拽旋转 · 滚轮缩放 · 双击重置 · 原生离线渲染（无 CDN）</div>
+      <div class="viewer-body">
+        <aside id="viewer-side" class="viewer-side" aria-label="3D 查看器工具栏与模型分组">
+          <section class="vs-block">
+            <h3 data-i18n>显示模式</h3>
+            <div id="shade-mode" class="seg-row" role="group" aria-label="显示模式">
+              <button type="button" class="seg-btn active" data-shade-mode="solid" data-i18n>实体</button>
+              <button type="button" class="seg-btn" data-shade-mode="wire" data-i18n>线框视图</button>
+              <button type="button" class="seg-btn" data-shade-mode="solid-edge" data-i18n>实体+边线</button>
+            </div>
+          </section>
+          <section class="vs-block vs-tools">
+            <div class="vt-tabs" role="tablist" aria-label="3D 工具">
+              <button type="button" class="vt-tab active" data-vtool="section" data-i18n>剖切</button>
+              <button type="button" class="vt-tab" data-vtool="measure" data-i18n>测量</button>
+              <button type="button" class="vt-tab" data-vtool="material" data-i18n>材质</button>
+              <button type="button" class="vt-tab" data-vtool="light" data-i18n>灯光</button>
+            </div>
+            <div class="vt-pane" id="vt-pane-section">
+              <label class="vs-check"><input id="clip-enabled" type="checkbox" /> <span data-i18n>开启剖切</span></label>
+              <div id="clip-axis" class="seg-row" role="group" aria-label="剖切轴">
+                <button type="button" class="seg-btn active" data-clip-axis="x">X</button>
+                <button type="button" class="seg-btn" data-clip-axis="y">Y</button>
+                <button type="button" class="seg-btn" data-clip-axis="z">Z</button>
+              </div>
+              <input id="clip-slider" type="range" min="0" max="100" step="1" value="50" aria-label="剖切位置" />
+              <label class="vs-check"><input id="clip-flip" type="checkbox" /> <span data-i18n>反转方向</span></label>
+              <div id="clip-readout" class="vs-readout mono" data-i18n>未开启剖切</div>
+            </div>
+            <div class="vt-pane hidden" id="vt-pane-measure">
+              <label class="vs-label" for="measure-preset" data-i18n>测量方式</label>
+              <select id="measure-preset" class="vs-select">
+                <option value="free" data-zh="自由拾取（画布点两点）">自由拾取（画布点两点）</option>
+                <option value="bbox-x" data-zh="整体包围盒：长 X">整体包围盒：长 X</option>
+                <option value="bbox-y" data-zh="整体包围盒：宽 Y">整体包围盒：宽 Y</option>
+                <option value="bbox-z" data-zh="整体包围盒：高 Z">整体包围盒：高 Z</option>
+                <option value="bbox-diag" data-zh="整体包围盒：对角线">整体包围盒：对角线</option>
+                <option value="part-diag" data-zh="选中零件：包围盒对角线">选中零件：包围盒对角线</option>
+                <option value="part-max" data-zh="选中零件：最长外形边">选中零件：最长外形边</option>
+              </select>
+              <div class="row gap4 wrap">
+                <button id="measure-clear" type="button" class="tool mini-btn" data-i18n>清除测量</button>
+              </div>
+              <div id="measure-readout" class="vs-readout mono"></div>
+            </div>
+            <div class="vt-pane hidden" id="vt-pane-material">
+              <label class="vs-label" for="mat-preset" data-i18n>材质预设（选中件 / 未选中=全部）</label>
+              <select id="mat-preset" class="vs-select"></select>
+              <label class="vs-label" for="mat-custom-color" data-i18n>自定义颜色</label>
+              <div class="row gap4">
+                <input id="mat-custom-color" type="color" value="#ff8c42" aria-label="自定义颜色" />
+                <input id="mat-custom-hex" type="text" class="mono vs-hex" value="#ff8c42" maxlength="7" size="8" aria-label="HEX" />
+                <button id="mat-apply-custom" type="button" class="tool mini-btn" data-i18n>应用</button>
+              </div>
+              <div id="mat-readout" class="vs-readout mono"></div>
+            </div>
+            <div class="vt-pane hidden" id="vt-pane-light">
+              <label class="vs-label" for="light-preset" data-i18n>照明预设</label>
+              <select id="light-preset" class="vs-select">
+                <option value="studio" data-zh="工作室">工作室</option>
+                <option value="soft" data-zh="柔和">柔和</option>
+                <option value="contrast" data-zh="高对比">高对比</option>
+                <option value="custom" data-zh="自定义">自定义</option>
+              </select>
+              <label class="vs-label" for="light-key"><span data-i18n>主光强度</span> <span id="light-key-val" class="mono">1.00</span></label>
+              <input id="light-key" type="range" min="0" max="160" step="5" value="100" />
+              <label class="vs-label" for="light-fill"><span data-i18n>补光强度</span> <span id="light-fill-val" class="mono">0.35</span></label>
+              <input id="light-fill" type="range" min="0" max="100" step="5" value="35" />
+              <label class="vs-label" for="light-ambient"><span data-i18n>环境光强度</span> <span id="light-ambient-val" class="mono">0.30</span></label>
+              <input id="light-ambient" type="range" min="0" max="100" step="2" value="30" />
+              <div id="light-readout" class="vs-readout mono"></div>
+            </div>
+          </section>
+          <section class="vs-block">
+            <div class="vs-head">
+              <h3 data-i18n>装配分组</h3>
+              <span id="viewer-group-count" class="muted small mono"></span>
+            </div>
+            <div id="viewer-groups" class="vgroup-list"></div>
+            <div class="row gap4 wrap vs-actions">
+              <button id="btn-viewer-showall" type="button" class="tool mini-btn" data-i18n>显示全部</button>
+              <button id="btn-load-demo" type="button" class="tool mini-btn" data-i18n>载入装配演示</button>
+              <label for="viewer-file" class="tool mini-btn vs-file-btn" data-i18n>打开本地模型</label>
+              <input id="viewer-file" type="file" accept=".stl,.obj,.glb" class="hidden" />
+            </div>
+          </section>
+          <section class="vs-block">
+            <h3 data-i18n>零件属性</h3>
+            <div id="viewer-part-info" class="vpart-info muted small">未选中零件：点击画布或列表选择</div>
+          </section>
+        </aside>
+        <div class="viewport-wrap">
+          <canvas id="viewport"></canvas>
+          <div id="viewport-empty" class="viewport-empty">选择项目并生成，或点击左侧版本查看 3D 预览</div>
+          <div id="viewport-stats" class="viewport-stats"></div>
+          <div class="viewport-hint" data-i18n>左键拖拽旋转 · 滚轮缩放 · 双击重置 · 原生离线渲染（无 CDN）</div>
+        </div>
       </div>
       <div class="workspace-dock" id="workspace-dock">
         <span class="dock-label" data-i18n>工程工作区</span>

@@ -27,6 +27,7 @@
     pendingQuestions: [],
     viewer: null,
     wireframe: false,
+    viewerTool: "section",
     busy: false,
     drawing: { sessionId: null, mode: null, result: null, schema: null, answers: {}, answered: {} },
     lastActionRes: null,
@@ -857,7 +858,13 @@
   function renderViewerTitle() {
     var view = state.view;
     var title = $("viewer-title");
-    if (!view) {
+    var sc = state.viewer && state.viewer.getSceneInfo ? state.viewer.getSceneInfo() : null;
+    var manual = !!(sc && (sc.kind === "demo" || sc.kind === "obj" || sc.kind === "glb"));
+    if (!view || manual) {
+      if (sc && sc.partCount > 0) {
+        title.textContent = T("3D 预览 — {label}", { label: T(sc.label || "") });
+        return;
+      }
       title.textContent = T("3D 预览 — 未加载");
       return;
     }
@@ -900,10 +907,417 @@
 
   function backendLabel() {
     var b = state.viewer && state.viewer.backend ? state.viewer.backend.name : "none";
+    if (b === "softraster") return T("渲染器 Canvas 2D 软光栅 · 离线（零外部请求）");
     if (b === "webgl") return T("渲染器 原生 WebGL · 离线（无 CDN）");
     if (b === "canvas2d") return T("渲染器 Canvas 2D 兜底 · 离线");
     if (b === "three-vendored") return T("渲染器 three.js（本地 vendored）");
     return T("渲染器 {name}", { name: b });
+  }
+
+  // ------------------------------------------------------------------ D1: 3D viewer tools (grouping / section / measure / material / lighting / selection)
+  var VIEWER_TOOLS = ["section", "measure", "material", "light"];
+
+  function viewerReady() {
+    return !!(state.viewer && state.viewer.getSceneInfo && state.viewer.parts);
+  }
+  function viewerI18nLang() {
+    return (window.AISI18N && window.AISI18N.getLang && window.AISI18N.getLang()) || "zh";
+  }
+  function viewerMatName(m) {
+    if (!m) return "—";
+    return viewerI18nLang() === "en" ? (m.nameEn || m.nameZh) : (m.nameZh || m.nameEn);
+  }
+  function viewerOptionLabel(selectId, value) {
+    var sel = $(selectId);
+    if (!sel) return String(value || "");
+    for (var i = 0; i < sel.options.length; i++) {
+      if (sel.options[i].value === value) return sel.options[i].textContent;
+    }
+    return String(value || "");
+  }
+
+  function refreshViewerOptions() {
+    var opts = document.querySelectorAll("#viewer-side select option[data-zh]");
+    for (var i = 0; i < opts.length; i++) {
+      opts[i].textContent = T(opts[i].getAttribute("data-zh"));
+    }
+  }
+
+  function refreshViewerToolPanes() {
+    var tabs = document.querySelectorAll("#viewer-side .vt-tab");
+    for (var i = 0; i < tabs.length; i++) {
+      var on = tabs[i].getAttribute("data-vtool") === state.viewerTool;
+      tabs[i].classList.toggle("active", on);
+      tabs[i].setAttribute("aria-selected", on ? "true" : "false");
+    }
+    for (var j = 0; j < VIEWER_TOOLS.length; j++) {
+      var pane = $("vt-pane-" + VIEWER_TOOLS[j]);
+      if (pane) pane.classList.toggle("hidden", VIEWER_TOOLS[j] !== state.viewerTool);
+    }
+  }
+
+  function viewerSetTool(tool) {
+    if (VIEWER_TOOLS.indexOf(tool) < 0) tool = "section";
+    state.viewerTool = tool;
+    refreshViewerToolPanes();
+    syncViewerMeasureMode();
+  }
+
+  function syncViewerMeasureMode() {
+    if (!viewerReady() || !state.viewer.setMeasureMode) return;
+    var sel = $("measure-preset");
+    var preset = sel ? sel.value : "free";
+    var wantMode = state.viewerTool === "measure" && preset === "free";
+    if (state.viewer.getSceneInfo().measureMode !== wantMode) state.viewer.setMeasureMode(wantMode);
+  }
+
+  function populateMaterialOptions() {
+    var sel = $("mat-preset");
+    if (!sel || !viewerReady() || !state.viewer.getMaterials) return;
+    var mats = state.viewer.getMaterials();
+    var cur = sel.value;
+    clear(sel);
+    mats.forEach(function (m) {
+      var opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = viewerMatName(m) + " " + m.colorHex;
+      sel.appendChild(opt);
+    });
+    if (cur) sel.value = cur;
+  }
+
+  function refreshClipReadout(sec) {
+    var cr = $("clip-readout");
+    if (!cr) return;
+    if (!sec.enabled) {
+      cr.textContent = T("未开启剖切");
+      return;
+    }
+    cr.textContent = T("剖切面 {axis} = {v} mm · 保留 {axis} {op} {v} mm 侧 · 断面环 {loops} · 断面积≈{area} mm²", {
+      axis: String(sec.axis || "").toUpperCase(), v: fmtNum(sec.plane), op: sec.keep, loops: sec.loops, area: fmtNum(Math.round(sec.capArea || 0))
+    });
+  }
+
+  function refreshMeasureReadout() {
+    var box = $("measure-readout");
+    if (!box || !viewerReady() || !state.viewer.getMeasure) return;
+    var m = state.viewer.getMeasure();
+    if (m.error === "no_selection") {
+      box.textContent = T("需要先选中一个零件，再使用该预设测量");
+      return;
+    }
+    if (!m.p1) {
+      box.textContent = m.preset === "free" ? T("测量模式：在画布上依次点击两点（自动吸附最近特征顶点）") : T("选择预设或点击画布拾取两点");
+      return;
+    }
+    if (m.p1 && !m.p2) {
+      box.textContent = T("P1 = ({x}, {y}, {z}) mm · 请点击第二点", { x: fmtNum(m.p1[0]), y: fmtNum(m.p1[1]), z: fmtNum(m.p1[2]) });
+      return;
+    }
+    var dist = T("距离 {d} mm", { d: m.distance.toFixed(2) });
+    var delta = T("ΔX {dx} · ΔY {dy} · ΔZ {dz} mm", { dx: m.dx.toFixed(2), dy: m.dy.toFixed(2), dz: m.dz.toFixed(2) });
+    var coords = T("P1 ({x1}, {y1}, {z1}) → P2 ({x2}, {y2}, {z2}) mm", {
+      x1: fmtNum(m.p1[0]), y1: fmtNum(m.p1[1]), z1: fmtNum(m.p1[2]),
+      x2: fmtNum(m.p2[0]), y2: fmtNum(m.p2[1]), z2: fmtNum(m.p2[2])
+    });
+    box.textContent = (m.preset === "free" ? "" : T("预设 {preset} · ", { preset: viewerOptionLabel("measure-preset", m.preset) })) + dist + " · " + delta + "\n" + coords;
+  }
+
+  function refreshMaterialReadout() {
+    var box = $("mat-readout");
+    if (!box || !viewerReady() || !state.viewer.getParts) return;
+    var sel = state.viewer.getSelectedPart();
+    if (sel) {
+      box.textContent = T("选中零件 {name} → {mat} {hex}", { name: sel.name, mat: viewerMatName({ nameZh: sel.materialNameZh, nameEn: sel.materialNameEn }), hex: sel.colorHex });
+      return;
+    }
+    var parts = state.viewer.getParts();
+    if (!parts.length) { box.textContent = ""; return; }
+    var seen = {}, kinds = 0;
+    parts.forEach(function (p) { var k = p.materialId + "|" + p.colorHex; if (!seen[k]) { seen[k] = true; kinds += 1; } });
+    if (kinds === 1) {
+      var p0 = parts[0];
+      box.textContent = T("全部零件（{n} 件）→ {mat} {hex}", { n: parts.length, mat: viewerMatName({ nameZh: p0.materialNameZh, nameEn: p0.materialNameEn }), hex: p0.colorHex });
+    } else {
+      box.textContent = T("全部零件（{n} 件）→ 混合材质（{k} 种），选择零件可单独改材质 / 颜色", { n: parts.length, k: kinds });
+    }
+  }
+
+  function refreshLightControls() {
+    if (!viewerReady() || !state.viewer.getLighting) return;
+    var li = state.viewer.getLighting();
+    var presetSel = $("light-preset");
+    if (presetSel) presetSel.value = li.preset;
+    var kEl = $("light-key"), fEl = $("light-fill"), aEl = $("light-ambient");
+    if (kEl) kEl.value = String(Math.round(li.key * 100));
+    if (fEl) fEl.value = String(Math.round(li.fill * 100));
+    if (aEl) aEl.value = String(Math.round(li.ambient * 100));
+    if ($("light-key-val")) $("light-key-val").textContent = li.key.toFixed(2);
+    if ($("light-fill-val")) $("light-fill-val").textContent = li.fill.toFixed(2);
+    if ($("light-ambient-val")) $("light-ambient-val").textContent = li.ambient.toFixed(2);
+    if ($("light-readout")) $("light-readout").textContent = T("主光 {key} · 补光 {fill} · 环境光 {ambient} · 预设 {preset}", {
+      key: li.key.toFixed(2), fill: li.fill.toFixed(2), ambient: li.ambient.toFixed(2), preset: viewerOptionLabel("light-preset", li.preset)
+    });
+  }
+
+  function renderViewerGroups(sc) {
+    var host = $("viewer-groups");
+    if (!host || !viewerReady() || !state.viewer.getGroups) return;
+    var groups = state.viewer.getGroups();
+    var parts = state.viewer.getParts();
+    var partMap = {};
+    parts.forEach(function (p) { partMap[p.id] = p; });
+    clear(host);
+    var countNode = $("viewer-group-count");
+    if (countNode) countNode.textContent = T("{p} 零件 · {g} 组", { p: (sc && sc.partCount) || parts.length, g: groups.length });
+    if (!groups.length) {
+      host.appendChild(el("div", "muted small", T("暂无模型：载入装配演示或打开本地模型")));
+      return;
+    }
+    groups.forEach(function (g) {
+      var gWrap = el("div", "vgroup" + (g.collapsed ? " collapsed" : "") + (g.visible ? "" : " hidden-group"));
+      gWrap.setAttribute("data-group-id", g.id);
+      var head = el("div", "vgroup-head");
+      var caret = el("button", "vgroup-caret", g.collapsed ? "▸" : "▾");
+      caret.type = "button";
+      caret.setAttribute("aria-expanded", g.collapsed ? "false" : "true");
+      caret.setAttribute("title", T("展开 / 折叠分组"));
+      caret.setAttribute("data-group-caret", g.id);
+      caret.addEventListener("click", function () { state.viewer.toggleGroupCollapsed(g.id); refreshViewerUI(); });
+      head.appendChild(caret);
+      head.appendChild(el("span", "vgroup-name", g.name + " (" + g.partCount + ")"));
+      var eye = el("button", "vgroup-btn" + (g.visible ? "" : " off"), g.visible ? T("隐藏") : T("显示"));
+      eye.type = "button";
+      eye.setAttribute("data-group-toggle", g.id);
+      eye.addEventListener("click", function () { state.viewer.setGroupVisible(g.id, !g.visible); refreshViewerUI(); });
+      head.appendChild(eye);
+      var iso = el("button", "vgroup-btn", T("隔离"));
+      iso.type = "button";
+      iso.setAttribute("data-group-isolate", g.id);
+      iso.addEventListener("click", function () { state.viewer.isolateGroup(g.id); refreshViewerUI(); });
+      head.appendChild(iso);
+      gWrap.appendChild(head);
+      var bodyEl = el("div", "vgroup-parts");
+      g.partIds.forEach(function (pid) {
+        var p = partMap[pid];
+        if (!p) return;
+        var row = el("div", "vpart-row" + (p.selected ? " selected" : "") + (p.visible ? "" : " part-hidden"));
+        row.setAttribute("data-part-id", p.id);
+        row.setAttribute("role", "button");
+        row.setAttribute("tabindex", "0");
+        var dot = el("span", "vpart-dot");
+        dot.style.background = p.colorHex;
+        row.appendChild(dot);
+        row.appendChild(el("span", "vpart-name", p.name));
+        var pe = el("button", "vpart-eye" + (p.ownVisible ? "" : " off"), p.ownVisible ? T("隐藏") : T("显示"));
+        pe.type = "button";
+        pe.setAttribute("data-part-toggle", p.id);
+        pe.addEventListener("click", function (ev) { ev.stopPropagation(); state.viewer.setPartVisible(p.id, !p.ownVisible); refreshViewerUI(); });
+        row.appendChild(pe);
+        row.addEventListener("click", function () { state.viewer.selectPart(p.id); refreshViewerUI(); });
+        row.addEventListener("keydown", function (ev) {
+          if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); state.viewer.selectPart(p.id); refreshViewerUI(); }
+        });
+        bodyEl.appendChild(row);
+      });
+      gWrap.appendChild(bodyEl);
+      host.appendChild(gWrap);
+    });
+  }
+
+  function renderViewerPartInfo() {
+    var box = $("viewer-part-info");
+    if (!box || !viewerReady() || !state.viewer.getSelectedPart) return;
+    var p = state.viewer.getSelectedPart();
+    clear(box);
+    if (!p) {
+      box.className = "vpart-info muted small";
+      box.textContent = T("未选中零件：点击画布或列表选择");
+      return;
+    }
+    box.className = "vpart-info small";
+    box.appendChild(el("div", "vpi-name", p.name));
+    function addRow(k, v) {
+      var r = el("div", "vpi-row");
+      r.appendChild(el("span", "vpi-k", k));
+      r.appendChild(el("span", "vpi-v", v));
+      box.appendChild(r);
+    }
+    addRow(T("分组"), p.groupName + (p.groupVisible ? "" : " · " + T("组已隐藏")));
+    addRow(T("材质"), viewerMatName({ nameZh: p.materialNameZh, nameEn: p.materialNameEn }) + " " + p.colorHex + (p.customColor ? " · " + T("自定义色") : ""));
+    addRow(T("三角面"), String(p.triangles));
+    addRow(T("包围盒 (mm)"), p.bboxSize.map(function (x) { return fmtNum(Math.round(x * 100) / 100); }).join(" × "));
+    addRow(T("体积（估算）"), fmtNum(Math.round(p.volume)) + " mm³");
+    addRow(T("表面积（估算）"), fmtNum(Math.round(p.area)) + " mm²");
+    addRow(T("状态"), p.visible ? T("显示中") : T("已隐藏"));
+    if (box.scrollIntoView) {
+      try { box.scrollIntoView({ block: "nearest" }); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function refreshViewerUI() {
+    if (!viewerReady()) return;
+    var v = state.viewer;
+    var sc = v.getSceneInfo();
+    renderViewerTitle();
+    if ($("viewer-backend")) $("viewer-backend").textContent = backendLabel();
+    if (sc.partCount > 0) {
+      $("viewport-empty").classList.add("hidden");
+      $("viewport-stats").textContent = T("三角面 {n} · bbox {bbox} mm · 零件 {p} · 组 {g}", {
+        n: sc.triangles, bbox: sc.bbox.map(fmtNum).join(" × "), p: sc.partCount, g: sc.groupCount
+      });
+    } else {
+      $("viewport-stats").textContent = "";
+    }
+    // shade mode segmented control + legacy wireframe button
+    var mode = v.getShadeMode();
+    var shadeBtns = document.querySelectorAll("#shade-mode .seg-btn");
+    for (var i = 0; i < shadeBtns.length; i++) {
+      shadeBtns[i].classList.toggle("active", shadeBtns[i].getAttribute("data-shade-mode") === mode);
+    }
+    state.wireframe = mode === "wire";
+    var wf = $("btn-wireframe");
+    if (wf) {
+      wf.classList.toggle("active", state.wireframe);
+      wf.textContent = state.wireframe ? T("实体着色") : T("线框");
+    }
+    // section controls
+    var sec = v.getSection();
+    if ($("clip-enabled")) $("clip-enabled").checked = !!sec.enabled;
+    if ($("clip-flip")) $("clip-flip").checked = !!sec.flip;
+    if ($("clip-slider") && document.activeElement !== $("clip-slider")) $("clip-slider").value = String(Math.round(sec.t * 100));
+    var axisBtns = document.querySelectorAll("#clip-axis .seg-btn");
+    for (var j = 0; j < axisBtns.length; j++) {
+      axisBtns[j].classList.toggle("active", axisBtns[j].getAttribute("data-clip-axis") === sec.axis);
+    }
+    refreshClipReadout(sec);
+    // measure controls
+    var mSel = $("measure-preset");
+    if (mSel) mSel.value = sc.measurePreset || "free";
+    refreshMeasureReadout();
+    // material controls
+    populateMaterialOptions();
+    var pSel = $("mat-preset");
+    if (pSel) {
+      var selPart = v.getSelectedPart();
+      if (selPart) pSel.value = selPart.materialId;
+      else {
+        var parts = v.getParts();
+        var first = parts.length ? parts[0].materialId : "";
+        var mixed = parts.some(function (p) { return p.materialId !== first; });
+        pSel.value = mixed ? "" : first;
+      }
+    }
+    refreshMaterialReadout();
+    refreshLightControls();
+    renderViewerGroups(sc);
+    renderViewerPartInfo();
+  }
+
+  async function loadViewerDemo() {
+    if (!viewerReady()) return;
+    try {
+      state.viewer.loadDemoAssembly();
+      refreshViewerUI();
+    } catch (err) {
+      $("viewport-empty").classList.remove("hidden");
+      $("viewport-empty").textContent = T("载入装配演示失败: {msg}", { msg: err.message });
+      refreshViewerUI();
+    }
+  }
+
+  async function onViewerFilePicked() {
+    var input = $("viewer-file");
+    if (!input || !input.files || !input.files.length || !viewerReady()) return;
+    var file = input.files[0];
+    var name = file.name || "model";
+    var lower = name.toLowerCase();
+    try {
+      if (lower.slice(-4) === ".stl") {
+        var buf = await file.arrayBuffer();
+        state.viewer.loadStl(buf, { name: name, label: name, groupName: T("模型") });
+      } else if (lower.slice(-4) === ".obj") {
+        var txt = await file.text();
+        state.viewer.loadObj(txt);
+      } else if (lower.slice(-4) === ".glb") {
+        var gbuf = await file.arrayBuffer();
+        state.viewer.loadGlb(gbuf);
+      } else {
+        throw new Error(T("仅支持 .stl / .obj / .glb"));
+      }
+      refreshViewerUI();
+    } catch (err) {
+      var box = $("viewer-part-info");
+      if (box) { box.className = "vpart-info small"; box.textContent = T("本地模型加载失败: {msg}", { msg: err.message }); }
+    }
+    input.value = "";
+  }
+
+  function applyViewerCustomColor() {
+    if (!viewerReady()) return;
+    var hex = String(($("mat-custom-hex") && $("mat-custom-hex").value) || "").trim();
+    if (!/^#?[0-9a-fA-F]{6}$/.test(hex)) {
+      if ($("mat-readout")) $("mat-readout").textContent = T("HEX 颜色格式应为 #RRGGBB");
+      return;
+    }
+    if (hex.charAt(0) !== "#") hex = "#" + hex;
+    var res = state.viewer.applyColor(hex);
+    if (res) {
+      if ($("mat-custom-color")) $("mat-custom-color").value = hex.toLowerCase();
+      if ($("mat-custom-hex")) $("mat-custom-hex").value = hex.toLowerCase();
+    }
+    refreshViewerUI();
+  }
+
+  function bindViewerControls() {
+    var shadeBtns = document.querySelectorAll("#shade-mode .seg-btn");
+    for (var i = 0; i < shadeBtns.length; i++) {
+      (function (btn) {
+        btn.addEventListener("click", function () { state.viewer.setShadeMode(btn.getAttribute("data-shade-mode")); refreshViewerUI(); });
+      })(shadeBtns[i]);
+    }
+    var vtabs = document.querySelectorAll("#viewer-side .vt-tab");
+    for (var j = 0; j < vtabs.length; j++) {
+      (function (tab) {
+        tab.addEventListener("click", function () { viewerSetTool(tab.getAttribute("data-vtool")); refreshViewerUI(); });
+      })(vtabs[j]);
+    }
+    if ($("clip-enabled")) $("clip-enabled").addEventListener("change", function () { state.viewer.setSection({ enabled: $("clip-enabled").checked }); refreshViewerUI(); });
+    if ($("clip-flip")) $("clip-flip").addEventListener("change", function () { state.viewer.setSection({ flip: $("clip-flip").checked }); refreshViewerUI(); });
+    if ($("clip-slider")) $("clip-slider").addEventListener("input", function () { state.viewer.setSection({ enabled: true, t: Number($("clip-slider").value) / 100 }); refreshViewerUI(); });
+    var axisBtns = document.querySelectorAll("#clip-axis .seg-btn");
+    for (var k = 0; k < axisBtns.length; k++) {
+      (function (btn) {
+        btn.addEventListener("click", function () { state.viewer.setSection({ axis: btn.getAttribute("data-clip-axis") }); refreshViewerUI(); });
+      })(axisBtns[k]);
+    }
+    if ($("measure-preset")) $("measure-preset").addEventListener("change", function () {
+      state.viewer.setMeasurePreset($("measure-preset").value);
+      syncViewerMeasureMode();
+      refreshViewerUI();
+    });
+    if ($("measure-clear")) $("measure-clear").addEventListener("click", function () { state.viewer.clearMeasure(); refreshViewerUI(); });
+    if ($("mat-preset")) $("mat-preset").addEventListener("change", function () { state.viewer.applyMaterial($("mat-preset").value); refreshViewerUI(); });
+    if ($("mat-custom-color")) $("mat-custom-color").addEventListener("input", function () { if ($("mat-custom-hex")) $("mat-custom-hex").value = $("mat-custom-color").value; });
+    if ($("mat-apply-custom")) $("mat-apply-custom").addEventListener("click", applyViewerCustomColor);
+    if ($("mat-custom-hex")) $("mat-custom-hex").addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); applyViewerCustomColor(); } });
+    if ($("light-preset")) $("light-preset").addEventListener("change", function () { state.viewer.setLighting({ preset: $("light-preset").value }); refreshViewerUI(); });
+    function bindLightSlider(kind, nodeId) {
+      var node = $(nodeId);
+      if (!node) return;
+      node.addEventListener("input", function () {
+        var patch = { preset: "custom" };
+        patch[kind] = Number(node.value) / 100;
+        state.viewer.setLighting(patch);
+        refreshViewerUI();
+      });
+    }
+    bindLightSlider("key", "light-key");
+    bindLightSlider("fill", "light-fill");
+    bindLightSlider("ambient", "light-ambient");
+    if ($("btn-viewer-showall")) $("btn-viewer-showall").addEventListener("click", function () { state.viewer.showAll(); refreshViewerUI(); });
+    if ($("btn-load-demo")) $("btn-load-demo").addEventListener("click", loadViewerDemo);
+    if ($("viewer-file")) $("viewer-file").addEventListener("change", onViewerFilePicked);
   }
 
   // ------------------------------------------------------------------ drawing intake (工程图 -> 3D)
@@ -1248,10 +1662,13 @@
     renderDownloads();
     renderViewerTitle();
     if (!state.view) {
-      state.viewer.clear();
-      $("viewport-empty").classList.remove("hidden");
-      $("viewport-empty").textContent = T("选择项目并生成，或点击左侧版本查看 3D 预览");
-      $("viewport-stats").textContent = "";
+      var sc0 = state.viewer && state.viewer.getSceneInfo ? state.viewer.getSceneInfo() : null;
+      if (!sc0 || sc0.partCount === 0 || sc0.kind === "stl") {
+        state.viewer.clear();
+        $("viewport-empty").classList.remove("hidden");
+        $("viewport-empty").textContent = T("选择项目并生成，或点击左侧版本查看 3D 预览");
+        $("viewport-stats").textContent = "";
+      }
     }
   }
 
@@ -1278,6 +1695,8 @@
     Object.keys(statusMsgs).forEach(function (id) {
       statusRender(id);
     });
+    refreshViewerOptions();
+    refreshViewerUI();
   }
 
   // ------------------------------------------------------------------ quick templates (left column)
@@ -1783,12 +2202,14 @@
   async function init() {
     try {
       state.viewer = new window.AISViewer($("viewport"));
+      state.viewer.onChange = function () { refreshViewerUI(); };
     } catch (err) {
       $("viewport-empty").textContent = T("3D 预览初始化失败: {msg}", { msg: err.message });
       state.viewer = { loadStl: function () { throw err; }, clear: function () {}, setWireframe: function () {}, resetView: function () {}, render: function () {}, backend: { name: "none" } };
     }
     $("viewer-backend").textContent = backendLabel();
     bindEvents();
+    if (viewerReady()) bindViewerControls();
     detectSpeech();
     updateVoiceButton();
     renderVoiceStatus();
@@ -1798,7 +2219,13 @@
     await loadHealth();
     await refreshProjects();
     renderAll();
+    if (viewerReady() && !state.view)
+      try { state.viewer.loadDemoAssembly(); } catch (err) { /* keep empty viewer */ }
+    refreshViewerOptions();
+    refreshViewerUI();
     if (state.viewer) state.viewer.render();
+    window.__AIS_VIEWER__ = state.viewer;
+    window.__AIS_VIEWER_READY__ = true;
     loadQuickTemplates();
     loadC1Capabilities();
   }
