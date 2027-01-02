@@ -56,6 +56,10 @@
           <button type="submit" class="tool" data-i18n>新建</button>
         </form>
         <ul id="project-list" class="project-list"></ul>
+        <div id="project-empty-hint" class="project-empty-hint hidden">
+          <span data-i18n>暂无项目，点此新建</span>
+          <button id="btn-project-empty-new" type="button" class="tool mini-btn" data-i18n>新建项目</button>
+        </div>
       </section>
       <section class="block" id="quick-templates-block">
         <h2 data-i18n>零件模板快选</h2>
@@ -87,6 +91,50 @@
         <span class="col-title" data-i18n>中栏 · 3D 预览 / 工程工作区</span>
         <span class="col-tag">CENTER</span>
       </div>
+      <!-- ============ D5 首页 · 快速开始（六入口，可一键收起 / 再展开，不遮挡 3D 查看器） ============ -->
+      <section id="home-hub" class="home-hub" aria-label="首页快速开始" data-i18n-aria-label>
+        <div class="home-hub-head">
+          <span class="home-hub-title"><span class="home-hub-ico" aria-hidden="true">🏠</span> <span data-i18n>首页 · 快速开始</span></span>
+          <span class="home-hub-sub muted small" data-i18n>6 个真实入口，点击即用；也可把 STL / OBJ / GLB、图片或 PDF 拖到页面任意位置</span>
+          <button id="btn-home-hub-toggle" class="tool mini-btn home-hub-toggle" type="button" aria-expanded="true" aria-controls="home-hub-body">
+            <span id="home-hub-toggle-collapse" data-i18n>收起</span><span id="home-hub-toggle-expand" class="hidden" data-i18n>展开</span>
+          </button>
+        </div>
+        <div id="home-hub-body" class="home-hub-body">
+          <div id="home-hub-grid" class="home-hub-grid" role="group" aria-label="快速开始入口" data-i18n-aria-label>
+            <button type="button" class="home-card" id="home-card-new-project" data-home-action="new-project">
+              <span class="home-card-ico" aria-hidden="true">📝</span>
+              <span class="home-card-title" data-i18n>新建项目</span>
+              <span class="home-card-desc" data-i18n>新建项目并聚焦名称输入框</span>
+            </button>
+            <button type="button" class="home-card" id="home-card-image" data-home-action="image-intake">
+              <span class="home-card-ico" aria-hidden="true">🖼️</span>
+              <span class="home-card-title" data-i18n>传图识图</span>
+              <span class="home-card-desc" data-i18n>切到工程图识别 / 多视图并选择图片</span>
+            </button>
+            <button type="button" class="home-card" id="home-card-cad" data-home-action="cad-file">
+              <span class="home-card-ico" aria-hidden="true">📦</span>
+              <span class="home-card-title" data-i18n>传 CAD 文件</span>
+              <span class="home-card-desc" data-i18n>选择 STL / OBJ / GLB 直接送入 3D 查看器</span>
+            </button>
+            <button type="button" class="home-card" id="home-card-text" data-home-action="text-generate">
+              <span class="home-card-ico" aria-hidden="true">💬</span>
+              <span class="home-card-title" data-i18n>文本生成</span>
+              <span class="home-card-desc" data-i18n>聚焦自然语言需求输入，示例提示词一键填入</span>
+            </button>
+            <button type="button" class="home-card" id="home-card-concept" data-home-action="concept-image">
+              <span class="home-card-ico" aria-hidden="true">🎨</span>
+              <span class="home-card-title" data-i18n>图片生成 / 概念图</span>
+              <span class="home-card-desc" data-i18n>查看概念图 / 网格路线与诚实能力边界</span>
+            </button>
+            <button type="button" class="home-card" id="home-card-projects" data-home-action="open-project">
+              <span class="home-card-ico" aria-hidden="true">📂</span>
+              <span class="home-card-title" data-i18n>打开项目</span>
+              <span class="home-card-desc" data-i18n>定位项目列表；空列表时诚实提示新建</span>
+            </button>
+          </div>
+        </div>
+      </section>
       <div class="viewer-toolbar">
         <span id="viewer-title" class="viewer-title">3D 预览 — 未加载</span>
         <span class="spacer"></span>
@@ -229,6 +277,7 @@
         </form>
         <textarea id="drawing-mock-prediction" rows="3" class="hidden" placeholder="mock 模式：粘贴 mock_prediction JSON（夹具 prediction record 或 PartSpec v2）" data-i18n-placeholder></textarea>
         <div id="drawing-status" class="status-line"></div>
+        <div id="drawing-picked-hint" class="drop-picked-hint hidden"></div>
         <div id="drawing-result"></div>
       </section>
 
@@ -238,6 +287,13 @@
         <div class="row gap6 wrap voice-row">
           <button id="btn-generate" class="primary" type="button" data-i18n>生成（单 Agent 闭环）</button>
           <button id="btn-voice" class="tool voice-btn" type="button" aria-pressed="false" title="浏览器端 Web Speech API 语音输入"><span id="voice-btn-label">🎙️ 语音输入</span></button>
+        </div>
+        <div id="chat-example-prompts" class="chat-example hidden">
+          <span class="muted small" data-i18n>示例提示词（点击填入）：</span>
+          <div class="row gap4 wrap">
+            <button type="button" class="home-example-chip" id="chat-example-plate" data-example="plate" data-i18n>100×60×8 安装板，四角 4×Ø6 通孔（孔心距边 10），四角 R5 圆角</button>
+            <button type="button" class="home-example-chip" id="chat-example-bracket" data-example="bracket" data-i18n>L 形支架 80×50×60，壁厚 6，底板 2×Ø8 安装孔，竖板 1×Ø12 轴孔</button>
+          </div>
         </div>
         <div id="voice-privacy-note" class="voice-privacy" data-i18n>🔒 语音输入 = 浏览器端识别（Web Speech API）：Chromium 系可能将音频发往浏览器厂商云端服务，非完全离线；Firefox / 部分 WebView 可能不支持；本页面不上传、不保存任何音频，转写文字只填入上方输入框，需你确认后才生成。</div>
         <div id="voice-status" class="status-line"></div>
@@ -252,12 +308,17 @@
           <span id="c1-probe-status" class="muted small">…</span>
         </div>
         <div id="c1-capabilities" class="c1-caps"></div>
+        <div id="home-concept-panel" class="home-concept-panel hidden" role="note">
+          <div class="home-concept-title" data-i18n>图片生成 / 概念图 · 诚实能力边界</div>
+          <p class="muted small" data-i18n>概念图/网格路线详见调研文档，暂未接入自动重建（文档：docs/C4_IMG2MESH_AND_MESH2CAD_REPORT.md；本机没有图生网格（image-to-3D）后端，结论：图生网格只适合外观概念网格，不是精密 CAD）。手绘草图入口仅做质量预检（dimension_recognition=false），不生成 3D。要由图纸得到 3D，请使用上方「工程图 → 3D」上传 PNG / JPEG / WebP。</p>
+        </div>
         <details class="c1-channel" id="c1-pdf-channel">
           <summary data-i18n>① PDF 工程图上传校验（POST /api/v2/intake/pdf）</summary>
           <div class="row gap6 wrap c1-form">
             <input id="c1-pdf-file" type="file" accept="application/pdf,.pdf" />
             <button id="c1-pdf-run" class="tool" type="button" data-i18n>校验并解析 PDF</button>
           </div>
+          <div id="pdf-drop-hint" class="drop-picked-hint hidden"></div>
           <div id="c1-pdf-status" class="status-line"></div>
           <div id="c1-pdf-result" class="c1-result"></div>
         </details>
@@ -825,6 +886,16 @@
   </section>
 
   </div><!-- /tab-host -->
+
+  <!-- ============ D5 全局拖拽浮层（拖入文件时显示，松开后按扩展名真实分流） ============ -->
+  <div id="drop-overlay" class="drop-overlay hidden" role="status" aria-live="polite" aria-label="拖拽导入引导" data-i18n-aria-label>
+    <div class="drop-overlay-card">
+      <div class="drop-overlay-ico" aria-hidden="true">📥</div>
+      <div class="drop-overlay-title" data-i18n>松开导入模型 / 图片 / 图纸</div>
+      <div class="drop-overlay-sub" data-i18n>STL / OBJ / GLB → 直接载入 3D 查看器 · PNG / JPG / WebP → 工程图识别 · PDF → C1 页数预检</div>
+      <div class="drop-overlay-sub" data-i18n>不支持的格式（.dwg / .exe / .txt 等）会被诚实拒收并记入底栏日志</div>
+    </div>
+  </div>
 
   <!-- ============ 底栏：可折叠实时日志面板（只记录本会话真实 fetch / 语音操作，绝不伪造后台日志） ============ -->
   <section id="bottom-log-panel" class="log-panel collapsed" aria-label="实时日志">

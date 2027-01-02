@@ -101,6 +101,31 @@
     });
   }
 
+  function logStatusLabel(e) {
+    if (e.statusText !== undefined) return T(e.statusText, e.statusParams);
+    return (e.status ? String(e.status) : "—") + (e.code ? " [" + e.code + "]" : "");
+  }
+
+  function humanFileSize(bytes) {
+    var n = Number(bytes) || 0;
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / 1024 / 1024).toFixed(2) + " MB";
+  }
+
+  function homeLogFile(method, file, statusText, params, ok) {
+    var name = (file && file.name) || "file";
+    logPush({
+      kind: "file",
+      method: method,
+      path: name + " · " + humanFileSize(file ? file.size : 0),
+      statusText: statusText,
+      statusParams: params || null,
+      ok: !!ok,
+      ms: null,
+    });
+  }
+
   function renderLog() {
     var panel = $("bottom-log-panel");
     if (!panel) return;
@@ -111,7 +136,7 @@
     var last = LOG.entries[LOG.entries.length - 1];
     if (summary) {
       summary.textContent = last
-        ? "· " + logClock(last.ts) + " " + last.method + " " + last.path + " → " + (last.status ? last.status : "—") + (last.code ? " [" + last.code + "]" : "")
+        ? "· " + logClock(last.ts) + " " + last.method + " " + last.path + " → " + logStatusLabel(last)
         : "· " + T("暂无操作记录");
     }
     if (!list) return;
@@ -121,12 +146,12 @@
       return;
     }
     LOG.entries.forEach(function (e) {
-      var ok = e.status >= 200 && e.status < 300 && !e.code;
+      var ok = e.ok !== undefined ? !!e.ok : (e.status >= 200 && e.status < 300 && !e.code);
       var line = el("div", "log-line" + (ok ? " ok" : " err"));
       line.appendChild(el("span", "log-time", "[" + logClock(e.ts) + "]"));
       line.appendChild(el("span", "log-method", e.method));
       line.appendChild(el("span", "log-path", e.path));
-      line.appendChild(el("span", "log-status", (e.status ? String(e.status) : "—") + (e.code ? " [" + e.code + "]" : "")));
+      line.appendChild(el("span", "log-status", logStatusLabel(e)));
       if (e.ms !== null && e.ms !== undefined) line.appendChild(el("span", "log-ms", e.ms + " ms"));
       list.appendChild(line);
     });
@@ -335,6 +360,8 @@
   function renderProjectList() {
     var list = $("project-list");
     clear(list);
+    var emptyHint = $("project-empty-hint");
+    if (emptyHint && state.projects.length) emptyHint.classList.add("hidden");
     if (!state.projects.length) {
       list.appendChild(el("li", "empty", T("还没有项目 —— 在上方新建一个")));
       return;
@@ -1226,12 +1253,16 @@
     }
   }
 
-  async function onViewerFilePicked() {
-    var input = $("viewer-file");
-    if (!input || !input.files || !input.files.length || !viewerReady()) return;
-    var file = input.files[0];
+  async function importViewerFile(file, method) {
+    var mode = method || "FILE";
+    if (!viewerReady()) {
+      homeLogFile(mode, file, "载入失败：3D 查看器不可用", null, false);
+      setLogExpanded(true);
+      return false;
+    }
     var name = file.name || "model";
     var lower = name.toLowerCase();
+    var fmt = lower.slice(-4) === ".stl" ? "STL" : lower.slice(-4) === ".obj" ? "OBJ" : lower.slice(-4) === ".glb" ? "GLB" : "";
     try {
       if (lower.slice(-4) === ".stl") {
         var buf = await file.arrayBuffer();
@@ -1246,11 +1277,418 @@
         throw new Error(T("仅支持 .stl / .obj / .glb"));
       }
       refreshViewerUI();
+      var sc = state.viewer.getSceneInfo();
+      homeLogFile(mode, file, "已载入 {fmt} 模型：三角面 {n} · 零件 {p} · bbox {bbox} mm", {
+        fmt: fmt || "?",
+        n: sc.triangles,
+        p: sc.partCount,
+        bbox: (sc.bbox || []).map(fmtNum).join(" × ")
+      }, true);
+      setLogExpanded(true);
+      return true;
     } catch (err) {
       var box = $("viewer-part-info");
       if (box) { box.className = "vpart-info small"; box.textContent = T("本地模型加载失败: {msg}", { msg: err.message }); }
+      homeLogFile(mode, file, "载入失败：{msg}", { msg: err.message }, false);
+      setLogExpanded(true);
+      return false;
     }
+  }
+
+  async function onViewerFilePicked() {
+    var input = $("viewer-file");
+    if (!input || !input.files || !input.files.length || !viewerReady()) return;
+    var file = input.files[0];
+    await importViewerFile(file, "FILE");
     input.value = "";
+  }
+
+  // ------------------------------------------------------------------ D5: home quick-start hub (6 entries)
+  var homeState = { expanded: true };
+  var HOME_EXAMPLE_PROMPTS = {
+    plate: {
+      zh: "100×60×8 安装板，四角 4×Ø6 通孔（孔心距边 10），四角 R5 圆角",
+      en: "100×60×8 mounting plate, 4×Ø6 through holes at the corners (10 from the edges), R5 fillets on all four corners"
+    },
+    bracket: {
+      zh: "L 形支架 80×50×60，壁厚 6，底板 2×Ø8 安装孔，竖板 1×Ø12 轴孔",
+      en: "L-bracket 80×50×60, wall 6, base plate with 2×Ø8 mounting holes, upright with 1×Ø12 shaft hole"
+    }
+  };
+
+  function switchToTab(name) {
+    if (window.AISPanels && typeof window.AISPanels.switchTab === "function") {
+      window.AISPanels.switchTab(name);
+      return;
+    }
+    var btn = document.querySelector('#tabbar .tab-btn[data-tab="' + name + '"]');
+    if (btn) btn.click();
+  }
+
+  function scrollToEl(node) {
+    if (!node || !node.scrollIntoView) return;
+    try { node.scrollIntoView({ block: "nearest", behavior: "auto" }); } catch (e) { try { node.scrollIntoView(); } catch (e2) { /* ignore */ } }
+  }
+
+  function flashHomeHighlight(node) {
+    if (!node || !node.classList) return;
+    node.classList.add("home-highlight");
+    if (node.__homeHlTimer) clearTimeout(node.__homeHlTimer);
+    node.__homeHlTimer = setTimeout(function () { node.classList.remove("home-highlight"); }, 2400);
+  }
+
+  function setHomeHubExpanded(flag) {
+    homeState.expanded = !!flag;
+    var hub = $("home-hub");
+    if (hub) hub.classList.toggle("collapsed", !homeState.expanded);
+    var toggle = $("btn-home-hub-toggle");
+    if (toggle) toggle.setAttribute("aria-expanded", homeState.expanded ? "true" : "false");
+    var col = $("home-hub-toggle-collapse");
+    if (col) col.classList.toggle("hidden", !homeState.expanded);
+    var exp = $("home-hub-toggle-expand");
+    if (exp) exp.classList.toggle("hidden", homeState.expanded);
+    if (state.viewer && typeof state.viewer.render === "function") {
+      try { state.viewer.render(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function homeActionNewProject() {
+    switchToTab("workbench");
+    setHomeHubExpanded(false);
+    var form = $("new-project-form");
+    flashHomeHighlight(form);
+    scrollToEl(form);
+    var input = $("new-project-title");
+    if (input) {
+      try { input.focus({ preventScroll: true }); } catch (e) { input.focus(); }
+      scrollToEl(input);
+    }
+  }
+
+  function homeActionImageIntake() {
+    switchToTab("workbench");
+    setHomeHubExpanded(false);
+    var box = $("drawing-intake");
+    flashHomeHighlight(box);
+    scrollToEl(box);
+    var input = $("drawing-file");
+    if (input) input.click();
+  }
+
+  function homeActionCadFile() {
+    switchToTab("workbench");
+    setHomeHubExpanded(false);
+    var input = $("viewer-file");
+    if (input) input.click();
+  }
+
+  function homeActionTextGenerate() {
+    switchToTab("workbench");
+    setHomeHubExpanded(false);
+    var box = $("chat-input");
+    var ex = $("chat-example-prompts");
+    if (ex) { ex.classList.remove("hidden"); flashHomeHighlight(ex); }
+    var ta = $("design-text");
+    if (ta) {
+      try { ta.focus({ preventScroll: true }); } catch (e) { ta.focus(); }
+    }
+    scrollToEl(box);
+    if (ta) scrollToEl(ta);
+  }
+
+  function homeActionConceptImage() {
+    switchToTab("workbench");
+    setHomeHubExpanded(false);
+    var panel = $("home-concept-panel");
+    if (panel) panel.classList.remove("hidden");
+    var sk = $("c1-sketch-channel");
+    if (sk) sk.open = true;
+    var c1 = $("c1-intake");
+    flashHomeHighlight(c1);
+    scrollToEl(c1);
+    if (panel) scrollToEl(panel);
+  }
+
+  function homeActionOpenProject() {
+    switchToTab("workbench");
+    setHomeHubExpanded(false);
+    var list = $("project-list");
+    var hint = $("project-empty-hint");
+    flashHomeHighlight(list);
+    scrollToEl(list);
+    if (!state.projects.length) {
+      if (hint) hint.classList.remove("hidden");
+      return;
+    }
+    if (hint) hint.classList.add("hidden");
+    var first = list && list.querySelector(".project-item");
+    if (first) {
+      first.classList.add("home-highlight");
+      try { first.setAttribute("tabindex", "-1"); first.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+      setTimeout(function () { first.classList.remove("home-highlight"); }, 2400);
+    }
+  }
+
+  function setDropOverlay(show) {
+    var ov = $("drop-overlay");
+    if (!ov) return;
+    ov.classList.toggle("hidden", !show);
+    ov.setAttribute("aria-hidden", show ? "false" : "true");
+  }
+
+  function bindHomeHub() {
+    var cards = document.querySelectorAll("#home-hub [data-home-action]");
+    for (var i = 0; i < cards.length; i++) {
+      (function (card) {
+        card.addEventListener("click", function () {
+          var action = card.getAttribute("data-home-action");
+          if (action === "new-project") homeActionNewProject();
+          else if (action === "image-intake") homeActionImageIntake();
+          else if (action === "cad-file") homeActionCadFile();
+          else if (action === "text-generate") homeActionTextGenerate();
+          else if (action === "concept-image") homeActionConceptImage();
+          else if (action === "open-project") homeActionOpenProject();
+        });
+      })(cards[i]);
+    }
+    var toggle = $("btn-home-hub-toggle");
+    if (toggle) toggle.addEventListener("click", function () { setHomeHubExpanded(!homeState.expanded); });
+    var emptyBtn = $("btn-project-empty-new");
+    if (emptyBtn) emptyBtn.addEventListener("click", homeActionNewProject);
+    var chips = document.querySelectorAll(".home-example-chip");
+    for (var j = 0; j < chips.length; j++) {
+      (function (chip) {
+        chip.addEventListener("click", function () {
+          var key = chip.getAttribute("data-example");
+          var item = HOME_EXAMPLE_PROMPTS[key];
+          var ta = $("design-text");
+          if (!item || !ta) return;
+          var lang = window.AISI18N && window.AISI18N.getLang ? window.AISI18N.getLang() : "zh";
+          ta.value = lang === "en" ? item.en : item.zh;
+          try { ta.focus({ preventScroll: true }); } catch (e) { ta.focus(); }
+          flashHomeHighlight(ta);
+        });
+      })(chips[j]);
+    }
+  }
+
+  // ------------------------------------------------------------------ D5: workspace drag & drop (real routing)
+  var DND_MODEL_EXT = [".stl", ".obj", ".glb"];
+  var DND_IMAGE_EXT = [".png", ".jpg", ".jpeg", ".webp"];
+  var dndState = { depth: 0, imageHint: null, pdfHint: null };
+
+  function fileExtOf(name) {
+    var s = String(name || "").toLowerCase();
+    var dot = s.lastIndexOf(".");
+    return dot >= 0 ? s.slice(dot) : "";
+  }
+
+  function hasDragFiles(ev) {
+    var dt = ev && ev.dataTransfer;
+    if (!dt) return false;
+    var types = dt.types;
+    if (!types || !types.length) return false;
+    for (var i = 0; i < types.length; i++) {
+      if (String(types[i]) === "Files" || String(types[i]).indexOf("Files") >= 0) return true;
+    }
+    return false;
+  }
+
+  function readImageDimensions(buf) {
+    try {
+      var u8 = new Uint8Array(buf);
+      if (u8.length >= 24 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47) {
+        var pw = ((u8[16] << 24) | (u8[17] << 16) | (u8[18] << 8) | u8[19]) >>> 0;
+        var ph = ((u8[20] << 24) | (u8[21] << 16) | (u8[22] << 8) | u8[23]) >>> 0;
+        return { w: pw, h: ph };
+      }
+      if (u8.length >= 4 && u8[0] === 0xff && u8[1] === 0xd8) {
+        var i = 2;
+        while (i + 9 < u8.length) {
+          if (u8[i] !== 0xff) { i++; continue; }
+          var m = u8[i + 1];
+          if (m === 0xd8 || m === 0x01 || (m >= 0xd0 && m <= 0xd7)) { i += 2; continue; }
+          if (m === 0xd9 || m === 0xda) break;
+          var len = (u8[i + 2] << 8) | u8[i + 3];
+          if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+            return { h: (u8[i + 5] << 8) | u8[i + 6], w: (u8[i + 7] << 8) | u8[i + 8] };
+          }
+          if (len < 2) break;
+          i += 2 + len;
+        }
+        return null;
+      }
+      if (u8.length >= 30 && u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46 && u8[8] === 0x57 && u8[9] === 0x45 && u8[10] === 0x42 && u8[11] === 0x50) {
+        var c0 = u8[12], c1 = u8[13], c2 = u8[14], c3 = u8[15];
+        if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x20) {
+          return { w: (u8[26] | (u8[27] << 8)) & 0x3fff, h: (u8[28] | (u8[29] << 8)) & 0x3fff };
+        }
+        if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x4c) {
+          var b0 = u8[21], b1 = u8[22], b2 = u8[23], b3 = u8[24];
+          return { w: 1 + (((b1 & 0x3f) << 8) | b0), h: 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6)) };
+        }
+        if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x58) {
+          return { w: 1 + (u8[24] | (u8[25] << 8) | (u8[26] << 16)), h: 1 + (u8[27] | (u8[28] << 8) | (u8[29] << 16)) };
+        }
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function assignInputFile(inputId, file) {
+    var input = $(inputId);
+    if (!input) return false;
+    try {
+      var dt = new DataTransfer();
+      dt.items.add(file);
+      input.files = dt.files;
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function renderDropHints() {
+    var d = $("drawing-picked-hint");
+    if (d) {
+      if (dndState.imageHint) {
+        d.textContent = T(dndState.imageHint.zh, dndState.imageHint.params);
+        d.classList.remove("hidden");
+      } else {
+        d.classList.add("hidden");
+        d.textContent = "";
+      }
+    }
+    var p = $("pdf-drop-hint");
+    if (p) {
+      if (dndState.pdfHint) {
+        p.textContent = T(dndState.pdfHint.zh, dndState.pdfHint.params);
+        p.classList.remove("hidden");
+      } else {
+        p.classList.add("hidden");
+        p.textContent = "";
+      }
+    }
+  }
+
+  function showDrawingPicked(file, dim) {
+    var name = (file && file.name) || "image";
+    if (dim && dim.w && dim.h) {
+      dndState.imageHint = {
+        zh: "已接收图片：{name} · {w}×{h} px · 已切换至工程图识别入口（未自动上传，点击「上传并提取」才会调用 API）",
+        params: { name: name, w: dim.w, h: dim.h }
+      };
+    } else {
+      dndState.imageHint = {
+        zh: "已接收图片：{name} · 尺寸未知 · 已切换至工程图识别入口（未自动上传，点击「上传并提取」才会调用 API）",
+        params: { name: name }
+      };
+    }
+    renderDropHints();
+  }
+
+  async function onDrawingFilePicked() {
+    var input = $("drawing-file");
+    var file = input && input.files && input.files[0];
+    if (!file) return;
+    var dim = null;
+    try { dim = readImageDimensions(await file.arrayBuffer()); } catch (e) { dim = null; }
+    showDrawingPicked(file, dim);
+    flashHomeHighlight($("drawing-intake"));
+    scrollToEl($("drawing-intake"));
+  }
+
+  async function handleDroppedImage(file) {
+    switchToTab("workbench");
+    assignInputFile("drawing-file", file);
+    var dim = null;
+    try { dim = readImageDimensions(await file.arrayBuffer()); } catch (e) { dim = null; }
+    showDrawingPicked(file, dim);
+    var box = $("drawing-intake");
+    flashHomeHighlight(box);
+    scrollToEl(box);
+    if (dim && dim.w && dim.h) {
+      homeLogFile("DROP", file, "已分流至工程图识别：图片 {w}×{h} px（未调用 API）", { w: dim.w, h: dim.h }, true);
+    } else {
+      homeLogFile("DROP", file, "已分流至工程图识别：图片 {name}（尺寸未知，未调用 API）", { name: file.name }, true);
+    }
+    setLogExpanded(true);
+  }
+
+  function handleDroppedPdf(file) {
+    switchToTab("workbench");
+    var details = $("c1-pdf-channel");
+    if (details) details.open = true;
+    assignInputFile("c1-pdf-file", file);
+    var size = humanFileSize(file.size);
+    dndState.pdfHint = {
+      zh: "已识别 PDF 文件：{name}（{size}）— 请在下方「PDF 工程图上传校验」点击「校验并解析 PDF」做页数预检（最多 64 页，单次最多 8 页）",
+      params: { name: file.name, size: size }
+    };
+    renderDropHints();
+    var c1 = $("c1-intake");
+    flashHomeHighlight(c1);
+    scrollToEl(c1);
+    scrollToEl(details);
+    homeLogFile("DROP", file, "已识别 PDF 文件，请在 C1 入口点击「校验并解析 PDF」进行页数预检", null, true);
+    setLogExpanded(true);
+  }
+
+  function rejectDroppedFile(file) {
+    var ext = fileExtOf(file && file.name) || "(no extension)";
+    if (ext === ".dwg") {
+      homeLogFile("DROP", file, "已拒收：暂不支持原生 DWG，请先转为 DXF/STEP", null, false);
+    } else {
+      homeLogFile("DROP", file, "已拒收：不支持的格式 {ext}", { ext: ext }, false);
+    }
+    setLogExpanded(true);
+  }
+
+  function routeDroppedFile(file) {
+    if (!file) return;
+    var ext = fileExtOf(file.name);
+    if (DND_MODEL_EXT.indexOf(ext) >= 0) {
+      switchToTab("workbench");
+      importViewerFile(file, "DROP");
+      return;
+    }
+    if (DND_IMAGE_EXT.indexOf(ext) >= 0) { handleDroppedImage(file); return; }
+    if (ext === ".pdf") { handleDroppedPdf(file); return; }
+    rejectDroppedFile(file);
+  }
+
+  function handleDroppedFiles(fileList) {
+    var files = [];
+    for (var i = 0; i < (fileList ? fileList.length : 0); i++) files.push(fileList[i]);
+    if (!files.length) return;
+    files.forEach(function (f) { routeDroppedFile(f); });
+  }
+
+  function bindWorkspaceDnd() {
+    document.addEventListener("dragenter", function (ev) {
+      if (!hasDragFiles(ev)) return;
+      ev.preventDefault();
+      dndState.depth += 1;
+      setDropOverlay(true);
+    });
+    document.addEventListener("dragover", function (ev) {
+      if (!hasDragFiles(ev)) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) { try { ev.dataTransfer.dropEffect = "copy"; } catch (e) { /* ignore */ } }
+      if (dndState.depth < 1) dndState.depth = 1;
+      setDropOverlay(true);
+    });
+    document.addEventListener("dragleave", function (ev) {
+      if (!hasDragFiles(ev)) return;
+      dndState.depth = Math.max(0, dndState.depth - 1);
+      if (dndState.depth === 0) setDropOverlay(false);
+    });
+    document.addEventListener("drop", function (ev) {
+      if (!hasDragFiles(ev)) return;
+      ev.preventDefault();
+      dndState.depth = 0;
+      setDropOverlay(false);
+      var dt = ev.dataTransfer;
+      handleDroppedFiles(dt && dt.files ? dt.files : []);
+    });
   }
 
   function applyViewerCustomColor() {
@@ -1687,6 +2125,7 @@
     renderVoiceStatus();
     renderC1Caps();
     renderLog();
+    renderDropHints();
     var panel = $("bottom-log-panel");
     var expanded = !!(panel && panel.classList.contains("expanded"));
     var t2 = $("btn-log-toggle-2");
@@ -2133,6 +2572,8 @@
     });
     var drawingForm = $("drawing-form");
     if (drawingForm) drawingForm.addEventListener("submit", onDrawingExtract);
+    var drawingFile = $("drawing-file");
+    if (drawingFile) drawingFile.addEventListener("change", onDrawingFilePicked);
     var drawingMode = $("drawing-mode");
     if (drawingMode) {
       drawingMode.addEventListener("change", function () {
@@ -2209,6 +2650,8 @@
     }
     $("viewer-backend").textContent = backendLabel();
     bindEvents();
+    bindHomeHub();
+    bindWorkspaceDnd();
     if (viewerReady()) bindViewerControls();
     detectSpeech();
     updateVoiceButton();

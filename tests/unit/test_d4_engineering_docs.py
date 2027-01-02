@@ -23,8 +23,8 @@
      ``fixture=P01`` 沙箱真建、路径安全（穿越 / 控制字符 / 相对路径 / 白名单外 / 符号链接逃逸 /
      空文件 / 错误后缀 / 无白名单），错误信封不回显本机路径。
   8. 守卫：11 个受保护文件 + ``ais/server.py`` 相对基线 ``e343214…``（原基线 ``f5b1f1a…``）严格 0 字节；零新依赖
-     AST；零外呼（socket 拦截）；新增文件零本机路径/密钥；``docs/PROGRESS.md`` D4 行置顶
-     （D4 → D3 → D2 → D1 → 统一挂载…）；``ais/api_docs_gen.MOUNTED_IN_SERVER is False`` 且 ``server.py`` 无引用。
+     AST；零外呼（socket 拦截）；新增文件零本机路径/密钥；``docs/PROGRESS.md`` D4 行位于 D3 → D2 → D1 → 统一挂载… 之上
+     （D5 rebase 时按 #635 同口径最小放宽为相对顺序，允许更新的 D5 排在 D4 之上）；``ais/api_docs_gen.MOUNTED_IN_SERVER is False`` 且 ``server.py`` 无引用。
 """
 
 from __future__ import annotations
@@ -1236,20 +1236,24 @@ def test_new_files_no_local_paths_or_secrets_and_progress_line():
         text = f.read_text(encoding="utf-8")
         for bad in forbidden:
             assert bad not in text, f"{f.name} contains forbidden marker {bad!r}"
-    # PROGRESS.md: D4 line at the top of `## 当前状态`（D4 → D3 → D2 → D1 → 统一挂载…）；
-    # D1 line must stay above 统一挂载 / C7 (神里绫华 #635 同口径).
+    # PROGRESS.md: D4 → D3 → D2 → D1 → 统一挂载… relative order; newer entries (D5, ...) may sit above D4
+    # but D4 must stay above D3 → D2 and D1 line must stay above 统一挂载 / C7 (神里绫华 #635 同口径).
     lines = (REPO_ROOT / "docs" / "PROGRESS.md").read_text(encoding="utf-8").splitlines()
     idx_status = next(i for i, ln in enumerate(lines) if ln.startswith("## 当前状态"))
     bullets = [(i, ln) for i, ln in enumerate(lines[idx_status + 1 :], start=idx_status + 1) if ln.startswith("- **")]
-    assert len(bullets) >= 2
-    assert "D4：工程文档补齐" in bullets[0][1], "D4 line must be the first bullet of 当前状态"
-    d4_line = bullets[0][1]
-    assert "D3：导出补齐" in bullets[1][1] and "D2：提示词工程" in bullets[2][1], "D4 line must sit atop D3 → D2"
+    assert len(bullets) >= 3
+    d4_index = next((k for k, (_, ln) in enumerate(bullets) if "D4：工程文档补齐" in ln), -1)
+    d3_index = next((k for k, (_, ln) in enumerate(bullets) if "D3：导出补齐" in ln), -1)
+    d2_index = next((k for k, (_, ln) in enumerate(bullets) if "D2：提示词工程" in ln), -1)
+    assert d4_index >= 0, "PROGRESS.md 当前状态区块缺少 D4 行"
+    d4_line = bullets[d4_index][1]
+    assert d4_index < d3_index == d4_index + 1 and d2_index == d3_index + 1, (
+        f"D4 line must sit atop D3 → D2 (newer entries may sit above): d4={d4_index}, d3={d3_index}, d2={d2_index}")
     d1_index = next((k for k, (_, ln) in enumerate(bullets) if "D1：3D 查看器补齐" in ln), -1)
     mount_index = next((k for k, (_, ln) in enumerate(bullets) if "统一挂载 C6+C7" in ln), -1)
     c7_index = next((k for k, (_, ln) in enumerate(bullets) if "feat/c7-connector-and-cloud-pipeline" in ln), -1)
     assert d1_index >= 0 and mount_index >= 0 and c7_index >= 0, "PROGRESS.md missing D1 / 统一挂载 / C7 lines"
-    assert 0 < d1_index < mount_index and d1_index < c7_index
+    assert d4_index < d1_index < mount_index and d1_index < c7_index
     for token in ("D4", "工程文档补齐", "模块 K", "feat/d4-engineering-docs", "ais/docs_gen", "ais/api_docs_gen.py", "ais/server.py", "0 字节", "MOUNTED_IN_SERVER = False", "test_d4_engineering_docs.py"):
         assert token in d4_line, f"PROGRESS D4 line missing token {token!r}"
     for bad in forbidden:
