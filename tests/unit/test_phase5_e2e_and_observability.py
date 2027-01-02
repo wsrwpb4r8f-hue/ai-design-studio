@@ -1914,6 +1914,8 @@ def test_cloud_package_v3_modules_stdlib_only_and_no_server_wiring():
         "queue_contract.py",
         "observability.py",
         "service_contract.py",
+        # C7：连接器协议运行时（纯 stdlib，零 http/socket/urllib 导入；回环 HTTP 与 build123d 执行器在 ais/ 下独立模块）
+        "connector_runtime.py",
     }
     for path in py_files:
         src = path.read_text(encoding="utf-8")

@@ -1389,6 +1389,8 @@ def test_cloud_package_has_no_network_db_or_runtime_wiring():
         "queue_contract.py",
         "observability.py",
         "service_contract.py",
+        # C7：连接器协议运行时（纯 stdlib，零 http/socket/urllib 导入；回环 HTTP 在 ais/connector_loopback.py）
+        "connector_runtime.py",
     }
     for path in py_files:
         src = path.read_text(encoding="utf-8")

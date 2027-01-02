@@ -1218,6 +1218,7 @@ ALLOWED_IMPORT_ROOTS = {
     "datetime",
     "enum",
     "hashlib",
+    "hmac",  # C7 connector_runtime：纯 stdlib HMAC-SHA256 请求签名
     "json",
     "math",
     "pathlib",
@@ -1268,6 +1269,8 @@ def test_freeze_schema_fingerprints_stdlib_boundary_and_no_server_wiring():
     assert {p.name for p in py_files} == {
         "__init__.py", "models.py", "rbac.py", "metering.py",
         "ledger.py", "queue_contract.py", "observability.py", "service_contract.py",
+        # C7：连接器协议运行时（纯 stdlib；回环 HTTP 在 ais/connector_loopback.py，build123d 执行器在 ais/connector_executors.py）
+        "connector_runtime.py",
     }
     for path in py_files:
         src = path.read_text(encoding="utf-8")
